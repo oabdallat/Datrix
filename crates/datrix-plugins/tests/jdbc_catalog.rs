@@ -41,9 +41,15 @@ fn committed_lock_installs_from_maven_central() {
     }
     assert_eq!(installed_jdbc(&store).len(), defs.len());
 
-    let mut o = [("jdbc_driver", "postgresql"), ("host", "db"), ("port", "5432"), ("database", "app")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let mut o: std::collections::BTreeMap<String, String> = [("jdbc_driver", "postgresql"), ("host", "db"), ("port", "5432"), ("database", "app")].iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+    let plain = o.clone();
     prepare_in(&store, &mut o).unwrap();
-    assert_eq!(o["url"], "jdbc:postgresql://db:5432/app");
+    // TLS is on unless the form says "off" (DTX-108), and then the driver's strictest mode is requested.
+    assert_eq!(o["url"], "jdbc:postgresql://db:5432/app?sslmode=verify-full");
+    let mut off = plain;
+    off.insert("tls".into(), "off".into());
+    prepare_in(&store, &mut off).unwrap();
+    assert!(off["url"].starts_with("jdbc:postgresql://db:5432/app") && !off["url"].contains("verify-full"), "{}", off["url"]);
     assert!(o["jars"].ends_with("postgresql-42.7.14.jar"), "{}", o["jars"]);
 
     // The Java runtime for this platform: download, verify, unpack, and it must actually run.
