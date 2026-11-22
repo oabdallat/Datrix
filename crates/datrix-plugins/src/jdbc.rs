@@ -146,10 +146,7 @@ pub fn install_jdbc(dir: &Path, def: &JdbcDef, catalog_src: &str, p: &Progress) 
         let parent = dir.join(&def.id);
         std::fs::create_dir_all(&parent).map_err(|e| e.to_string())?;
         let dest = parent.join(&def.version);
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest).map_err(|e| format!("cannot replace the installed driver (is it in use?): {e}"))?;
-        }
-        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        crate::install::swap_in(&tmp, &dest)?;
         // One version stays installed; failing to delete an older one (still open) is harmless.
         for e in std::fs::read_dir(&parent).into_iter().flatten().flatten() {
             if e.file_name() != def.version.as_str() {
@@ -166,7 +163,7 @@ pub fn install_jdbc(dir: &Path, def: &JdbcDef, catalog_src: &str, p: &Progress) 
 }
 
 fn version_dir(dir: &Path, id: &str) -> Option<PathBuf> {
-    let mut v: Vec<PathBuf> = std::fs::read_dir(dir.join(id)).ok()?.flatten().map(|e| e.path()).filter(|p| p.join(MANIFEST).is_file()).collect();
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir.join(id)).ok()?.flatten().map(|e| e.path()).filter(|p| !crate::install::is_leftover(p) && p.join(MANIFEST).is_file()).collect();
     // The newest install wins. Names are not comparable as text ("9.4" sorts after "10.1"), and an
     // older folder can linger when it could not be deleted while in use.
     v.sort_by_key(|p| (p.metadata().and_then(|m| m.modified()).ok(), p.clone()));
@@ -235,9 +232,9 @@ pub fn prepare_in(dir: &Path, options: &mut BTreeMap<String, String>) -> Result<
     let get = |o: &BTreeMap<String, String>, k: &str| o.get(k).map(|s| s.trim().to_string()).unwrap_or_default();
     if get(options, "url").is_empty() {
         let mut url = expand_url(&def.url_template, &get(options, "host"), &get(options, "port"), &get(options, "database"))?;
-        if get(options, "tls") == "off" {
-            url.push_str(tls_off_suffix(&id).unwrap_or_default());
-        }
+        // "On" must be explicit: driver defaults range from unverified (pgjdbc `prefer`) to no TLS.
+        let suffix = if get(options, "tls") == "off" { tls_off_suffix(&id) } else { tls_on_suffix(&id) };
+        url.push_str(suffix.unwrap_or_default());
         options.insert("url".into(), url);
     }
     if get(options, "driver_class").is_empty() {
@@ -259,6 +256,16 @@ pub fn tls_off_suffix(id: &str) -> Option<&'static str> {
     }
 }
 
+/// What to append when "Use TLS (verify server certificate)" is on: the driver's strictest mode.
+pub fn tls_on_suffix(id: &str) -> Option<&'static str> {
+    match id {
+        "sqlserver" => Some(";encrypt=true;trustServerCertificate=false"),
+        "postgresql" => Some("?sslmode=verify-full"),
+        "mariadb" => Some("?sslMode=verify-full"),
+        _ => None,
+    }
+}
+
 /// Connect-time fix-up for JDBC connections: catalog drivers become url/class/jars, and a Java that
 /// Datrix downloaded is used when the system has none (the user's own `java` option always wins).
 pub fn prepare(options: &mut BTreeMap<String, String>) -> Result<(), String> {
@@ -274,6 +281,10 @@ pub fn prepare(options: &mut BTreeMap<String, String>) -> Result<(), String> {
     if options.get("java").is_none_or(|j| matches!(j.trim(), "" | "java")) {
         if let Some(j) = crate::java::java_dir().and_then(|d| crate::java::java_for_connect(&d)) {
             options.insert("java".into(), j.to_string_lossy().into_owned());
+        } else if let Some(old) = crate::java::system_java() {
+            if let Some(m) = crate::java::java_major(&old).filter(|m| *m < crate::java::MIN_JAVA) {
+                return Err(format!("Java {m} was found at {} but JDBC drivers need Java {} or newer. Install a runtime from Drivers & plugins.", old.display(), crate::java::MIN_JAVA));
+            }
         }
     }
     Ok(())
@@ -323,6 +334,13 @@ mod tests {
         assert_eq!(tls_off_suffix("sqlserver"), Some(";encrypt=false"));
         assert_eq!(tls_off_suffix("postgresql"), Some("?sslmode=disable"));
         assert_eq!(tls_off_suffix("oracle"), None);
+        assert_eq!(tls_on_suffix("sqlserver"), Some(";encrypt=true;trustServerCertificate=false"));
+        assert_eq!(tls_on_suffix("postgresql"), Some("?sslmode=verify-full"));
+        assert_eq!(tls_on_suffix("mariadb"), Some("?sslMode=verify-full"));
+        assert_eq!(tls_on_suffix("oracle"), None);
+        for id in ["sqlserver", "postgresql", "mariadb"] {
+            assert!(tls_on_suffix(id).is_some() && tls_off_suffix(id).is_some(), "{id}: both switch positions defined");
+        }
         // A driver without a switch keeps its plain URL even if the option is set.
         let root = tmp("tls");
         let src = root.join("src");

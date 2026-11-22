@@ -4,11 +4,11 @@ Only SQLite ships inside Datrix. The other drivers are plugins that the app down
 a **signed catalog**. This is how that catalog is produced and hosted.
 
 ```
-git tag v0.1.0 ──▶ release.yml
+GitHub release v0.0.1 (made by hand, published) ──▶ release.yml
                     ├─ plugins (Windows, Linux, macOS arm64)   build + `datrix-pack entries`   no key
                     └─ publish (Linux)                          `datrix-pack sign` + gh release   key
                                       │
-   GitHub release v0.1.0:  catalog.json, catalog.json.sig, postgres-<platform>-0.1.0[.exe], ...
+   same release gets:  catalog.json, catalog.json.sig, postgres-<platform>-0.0.1[.exe], datrix-0.0.1-<platform>.zip|tar.gz, ...
                                       │
    app:  https://github.com/<owner>/<repo>/releases/latest/download/catalog.json
 ```
@@ -71,7 +71,46 @@ card (install/remove). A Java the user already has always wins.
 * The app verifies the hash, unpacks into `<data dir>/datrix/java/<version>/` (zip-slip and links
   refused), runs `java -version` once, and only then moves it into place. Cancelling leaves nothing.
 
-## One-time setup
+## First release checklist
+Do these once, in order.
+
+**1. Repository**
+- [ ] Create the GitHub repo and push `main` (`git remote add origin ...`, `git push -u origin main`).
+- [ ] Commit the pending work first (ticket fixes, packaging, license). `git status` must show no `.local/`, keys or `dist/`.
+- [ ] Wait for the `ci` workflow on `main` to go green on all three OSes (the JDBC job needs network) and fix what it finds.
+
+**2. Signing key** (the catalog is signed; the app only trusts this key)
+- [ ] On a trusted machine: `cargo run -p datrix-plugins --bin datrix-pack -- keygen release-signing.key`. It prints the **public key**; the file holds the **private key**.
+- [ ] Repo > Settings > Secrets and variables > Actions:
+  - [ ] **Secret** `DATRIX_SIGNING_KEY` = contents of `release-signing.key`.
+  - [ ] **Variable** (not a secret) `DATRIX_PUBLISHER_KEY` = the printed public key.
+- [ ] Put `release-signing.key` in a password manager, then delete the local file. Losing it means shipping a new app build with a new public key.
+- [ ] Never use `~/.datrix-dev/signing.key` for a release; release builds refuse the dev key.
+
+**3. Locks** (the release job re-checks them against the network)
+- [ ] `datrix-pack jdbc-lock --verify catalog/jdbc-drivers.json catalog/jdbc-lock.json` passes.
+- [ ] `datrix-pack jre-lock --verify 21 catalog/jre-lock.json` passes (if Temurin moved on, re-run `jre-lock 21 ...` and commit).
+
+**4. Version**
+- [ ] `version` in `Cargo.toml` `[workspace.package]` is the number you are releasing (first: `0.0.1`); `cargo check --locked` is clean; committed and pushed.
+
+**5. Release (by hand)**
+- [ ] GitHub > Releases > Draft a new release > new tag `v0.0.1` on `main` > notes > **Publish release** (a draft triggers nothing).
+- [ ] Actions > `release`: `version`, `plugins` (3 OSes), `publish` and `app` (3 OSes) are green. If one fails, fix it and re-run the failed jobs (uploads use `--clobber`).
+
+**6. Verify the release**
+- [ ] Files attached: `catalog.json`, `catalog.json.sig`, plugin files per OS, `datrix-0.0.1-windows-x64.zip`, `-linux-x64.tar.gz`, `-macos-arm64.tar.gz`, `-windows-x64-setup.exe`, `-macos-arm64.dmg`, `-linux-x86_64.AppImage`.
+- [ ] Windows: install the setup `.exe` (SmartScreen will warn: unsigned), launch, uninstall.
+- [ ] macOS: open the `.dmg`, drag to Applications, right-click > Open the first time.
+- [ ] Linux: `chmod +x` the AppImage and run it (needs FUSE, or `--appimage-extract-and-run`).
+- [ ] In the installed app: New connection > PostgreSQL > install the driver. This proves the compiled-in key and catalog URL work end to end.
+- [ ] The release is not marked pre-release (`latest` skips those, so drivers would not be found).
+
+**7. Afterwards**
+- [ ] Note what broke and what you changed in the vault (`plans/roadmap.md`, M5) and tick the items there.
+- [ ] Still open: code signing and notarisation, a checksums file, update check (DTX-078).
+
+## One-time setup (detail)
 
 1. Generate the production key on a trusted machine (never commit it):
 
@@ -86,26 +125,42 @@ card (install/remove). A Java the user already has always wins.
 3. Delete the local `release-signing.key` after storing it in a password manager.
 
 The dev key in `~/.datrix-dev/signing.key` and the fallback public key in `main.rs` are for local
-work only. A release build that does not set `DATRIX_PUBLISHER_KEY` would trust the dev key.
+work only. A release build (`--release`) now fails to compile unless `DATRIX_PUBLISHER_KEY` and
+`DATRIX_CATALOG_URL` are set, and refuses the dev key (compile-time asserts in `main.rs`).
 
 ## Releasing
 
-1. `git tag v0.1.0 && git push origin v0.1.0` publishes the plugins and the catalog.
-2. Build the app with the two compile-time settings (the app packaging job, M5, should do this):
+Versions start at **0.0.1** and live in one place: `[workspace.package] version` in `Cargo.toml` (every crate
+inherits it). Nothing is released by pushing a tag. You do it by hand:
 
-   ```
-   DATRIX_PUBLISHER_KEY=<public key> \
-   DATRIX_CATALOG_URL=https://github.com/<owner>/<repo>/releases/latest/download/catalog.json \
-   cargo build --release -p datrix-app
-   ```
+1. Bump `version` in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), commit, push to `main`.
+2. On GitHub create a release: tag `v<version>` (exactly the Cargo.toml version, e.g. `v0.0.1`) on that
+   commit, write the notes, **Publish release**.
+3. Publishing triggers `release.yml`, which first fails if the tag differs from `Cargo.toml`, then builds
+   everything and **attaches** it to your release (it never creates or tags one):
+   * the driver plugins for Windows, Linux and macOS, plus the signed `catalog.json` / `catalog.json.sig`;
+   * the app per OS: a portable archive (`datrix-<version>-<platform>.zip|tar.gz`) **and an installer**,
+     built by the scripts in `packaging/`: Windows `datrix-<v>-windows-x64-setup.exe` (Inno Setup, per-user
+     by default, Start-menu entry, uninstaller), macOS `datrix-<v>-macos-arm64.dmg` (drag to Applications),
+     Linux `datrix-<v>-linux-x86_64.AppImage` (appimagetool pinned by SHA-256). The app is built with the
+     two compile-time settings a release needs: `DATRIX_PUBLISHER_KEY` (repo variable) and
+     `DATRIX_CATALOG_URL` (set by the workflow to `.../releases/latest/download/catalog.json`).
+4. Installers are **not code-signed yet**: Windows SmartScreen and macOS Gatekeeper will warn (macOS:
+   right-click > Open). Signing/notarisation and a checksums file are the remaining M5 items.
 
-   At runtime `DATRIX_CATALOG=<path or https URL>` overrides the built-in URL (private mirrors,
-   air-gapped installs, testing a catalog before release).
+Re-running the workflow on the same release is safe (`--clobber`). To build the app locally:
+
+```
+DATRIX_PUBLISHER_KEY=<public key> DATRIX_CATALOG_URL=https://github.com/<owner>/<repo>/releases/latest/download/catalog.json cargo build --release -p datrix-app
+```
+
+At runtime `DATRIX_CATALOG=<path or https URL>` overrides the built-in URL (private mirrors, air-gapped
+installs, testing a catalog before release).
 
 ## Local rehearsal
 
 ```
-datrix-pack entries out 0.1.0 "postgres|PostgreSQL|desc|target/release/datrix-plugin-postgres.exe"
+datrix-pack entries out 0.0.1 "postgres|PostgreSQL|desc|target/release/datrix-plugin-postgres.exe"
 datrix-pack sign out ~/.datrix-dev/signing.key
 DATRIX_CATALOG=out/catalog.json datrix-app
 ```

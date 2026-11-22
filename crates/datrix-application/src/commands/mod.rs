@@ -8,6 +8,18 @@ pub mod insert_row;
 use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet, Value};
 
+/// Refuses a keyed write that would hit more or fewer than one row. Counting first matters: checking the
+/// affected count after the write (as `run_one` does) is too late, autocommit has already changed all of them.
+pub(crate) fn ensure_one_row(conn: &mut dyn Connection, d: Dialect, table: &str, wh: &str) -> Result<()> {
+    let rs = conn.execute(&format!("SELECT count(*) FROM {} WHERE {wh}", d.quote_table(table)), 1)?;
+    let n = rs.rows.first().and_then(|r| r.first()).map(|v| v.to_string()).and_then(|s| s.trim().parse::<u64>().ok());
+    match n {
+        Some(1) => Ok(()),
+        Some(n) => Err(format!("this key matches {n} rows, not 1: nothing was changed").into()),
+        None => Err("could not verify that the key matches exactly one row: nothing was changed".into()),
+    }
+}
+
 /// Runs a write that must touch exactly one row.
 pub(crate) fn run_one(conn: &mut dyn Connection, sql: &str) -> Result<()> {
     tracing::debug!(%sql, "single-row write");

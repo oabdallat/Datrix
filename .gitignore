@@ -12,3 +12,4 @@ rustc-ice-*.txt
 
 .local/
 graphify-out/
+/dist

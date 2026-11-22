@@ -45,7 +45,7 @@ mod tests {
 
     #[test]
     fn pages_are_contiguous_and_end_empty() {
-        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", 1).unwrap();
         for i in 1..=25 {

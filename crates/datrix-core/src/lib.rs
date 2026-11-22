@@ -128,6 +128,15 @@ impl FieldSpec {
     }
 }
 
+/// Empty = the default port; anything else must be a valid port, or we would silently reach another server.
+pub fn parse_port(raw: &str, default: u16) -> Result<u16> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(default);
+    }
+    raw.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| Error::Connect(format!("Port \"{raw}\" is not a valid port number (1-65535)")))
+}
+
 /// How a database spells SQL. This is the one place that knows dialect differences, so the
 /// application layer never branches on a driver name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -146,6 +155,22 @@ pub enum Dialect {
 impl Dialect {
     pub fn for_driver(id: &str) -> Self {
         if id == "mysql" { Dialect::MySql } else { Dialect::Ansi }
+    }
+    /// Dialect from a server's self-description (`SELECT VERSION()` / `@@VERSION`, ODBC DBMS name).
+    /// For generic ODBC/JDBC connections, where the driver id says nothing about the database.
+    pub fn from_server(banner: &str) -> Option<Self> {
+        let b = banner.to_lowercase();
+        if b.contains("mysql") || b.contains("mariadb") {
+            Some(Dialect::MySql)
+        } else if b.contains("microsoft sql server") {
+            Some(Dialect::SqlServer)
+        } else if b.contains("oracle") || b.contains("db2") {
+            Some(Dialect::Fetch)
+        } else if b.contains("postgres") || b.contains("sqlite") {
+            Some(Dialect::Ansi)
+        } else {
+            None
+        }
     }
     /// Dialect of a catalog JDBC driver (the `jdbc_driver` option). Unknown ids keep the ANSI default.
     pub fn for_jdbc(preset: &str) -> Self {
@@ -185,7 +210,11 @@ impl Dialect {
     }
     pub fn quote_str(self, s: &str) -> String {
         let s = s.replace('\'', "''");
-        format!("'{}'", if self == Dialect::MySql { s.replace('\\', "\\\\") } else { s })
+        let s = if self == Dialect::MySql { s.replace('\\', "\\\\") } else { s };
+        // SQL Server reads a plain literal as varchar and turns characters outside the code page into `?`.
+        // (Oracle/DB2 convert through the database character set; left plain until verified on a server.)
+        let national = self == Dialect::SqlServer && !s.is_ascii();
+        format!("{}'{s}'", if national { "N" } else { "" })
     }
 }
 
@@ -308,8 +337,16 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn register(&mut self, d: Box<dyn Driver>) {
-        self.drivers.insert(d.id(), d);
+    /// Adds a driver. The first registration of an id wins, so an installed plugin can never shadow a
+    /// built-in one; returns false when the id was already taken.
+    pub fn register(&mut self, d: Box<dyn Driver>) -> bool {
+        match self.drivers.entry(d.id()) {
+            std::collections::btree_map::Entry::Occupied(_) => false,
+            std::collections::btree_map::Entry::Vacant(v) => {
+                v.insert(d);
+                true
+            }
+        }
     }
     pub fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>> {
         self.drivers
@@ -357,7 +394,7 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
         ]
     };
     match id {
-        "sqlite" => vec![FieldSpec::new("path", "Database file (empty = in-memory)", File, "")],
+        "sqlite" => vec![FieldSpec::new("path", "Database file (:memory: = throwaway)", File, "")],
         "postgres" => server("5432", "postgres", "postgres"),
         "mysql" => server("3306", "", "root"),
         "odbc" => vec![
@@ -426,7 +463,22 @@ mod tests {
         assert_eq!(Dialect::MySql.quote_table("a.b"), "`a`.`b`");
         assert_eq!(Dialect::Ansi.quote_str("it's \\"), "'it''s \\'");
         assert_eq!(Dialect::MySql.quote_str("it's \\"), "'it''s \\\\'");
+        assert_eq!(parse_port("", 5432).unwrap(), 5432);
+        assert_eq!(parse_port(" 6543 ", 5432).unwrap(), 6543);
+        assert!(parse_port("54a32", 5432).is_err() && parse_port("70000", 5432).is_err() && parse_port("0", 5432).is_err());
+        assert_eq!(Dialect::SqlServer.quote_str("日本語 it's"), "N'日本語 it''s'");
+        assert_eq!(Dialect::SqlServer.quote_str("plain"), "'plain'");
+        assert_eq!(Dialect::MySql.quote_str("日本語"), "'日本語'");
         assert_eq!(Dialect::for_driver("mysql"), Dialect::MySql);
+        assert_eq!(Dialect::from_server("8.0.36-MySQL Community"), Some(Dialect::MySql));
+        assert_eq!(Dialect::from_server("10.11.2-MariaDB"), Some(Dialect::MySql));
+        // What `SELECT @@version_comment` returns on a stock server (VERSION() is just "8.4.13" there).
+        assert_eq!(Dialect::from_server("MySQL Community Server - GPL"), Some(Dialect::MySql));
+        assert_eq!(Dialect::from_server("mariadb.org binary distribution"), Some(Dialect::MySql));
+        assert_eq!(Dialect::from_server("8.4.13"), None);
+        assert_eq!(Dialect::from_server("Microsoft SQL Server 2022"), Some(Dialect::SqlServer));
+        assert_eq!(Dialect::from_server("PostgreSQL 17"), Some(Dialect::Ansi));
+        assert_eq!(Dialect::from_server("whatever"), None);
         assert_eq!([Dialect::for_jdbc("mariadb"), Dialect::for_jdbc("sqlserver"), Dialect::for_jdbc("oracle"), Dialect::for_jdbc("clickhouse")], [Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::Ansi]);
         assert_eq!(Dialect::Ansi.limited("FROM t", 5), "SELECT * FROM t LIMIT 5;");
         assert_eq!(Dialect::SqlServer.limited("FROM t", 5), "SELECT TOP 5 * FROM t");

@@ -1,11 +1,12 @@
 [package]
 name = "datrix-contract"
-version = "0.1.0"
+version.workspace = true
+license.workspace = true
 edition = "2024"
 description = "Contract tests every driver must pass. Run it against any Driver, in-process or plugin."
 
 [dependencies]
-datrix-core = { version = "0.1.0", path = "../datrix-core" }
+datrix-core = { version = "0.0.1", path = "../datrix-core" }
 
 [dev-dependencies]
 datrix-sqlite = { path = "../datrix-sqlite" }

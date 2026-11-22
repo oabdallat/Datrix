@@ -5,6 +5,12 @@ use std::time::Instant;
 
 use std::sync::Arc;
 
+/// `"schema"."name"` with embedded quotes doubled: catalog names are not trusted.
+fn qualified(schema: &str, name: &str) -> String {
+    let q = datrix_core::Dialect::Ansi;
+    format!("{}.{}", q.quote_ident(schema), q.quote_ident(name))
+}
+
 pub struct PostgresDriver;
 
 impl Driver for PostgresDriver {
@@ -21,7 +27,7 @@ impl Driver for PostgresDriver {
         let o = |k: &str| cfg.options.get(k).map(String::as_str).unwrap_or("");
         let mut c = postgres::Config::new();
         c.host(o("host")).dbname(o("database")).user(o("user")).password(o("password"));
-        c.port(o("port").parse().unwrap_or(5432));
+        c.port(datrix_core::parse_port(o("port"), 5432)?);
         c.connect_timeout(std::time::Duration::from_secs(10));
         let err = |e: &dyn std::fmt::Display| Error::Connect(e.to_string());
         let (client, cancel): (Client, Canceller) = if o("tls") == "off" {
@@ -108,15 +114,25 @@ impl PgConn {
             }
             return Ok(None);
         }
-        let result = (|| -> Result<bool> {
-            if sink(Batch { columns: names, rows: vec![] }).is_break() {
-                return Ok(true);
-            }
+        // `Ok(None)` = the cursor path cannot run this statement; the plain path takes over.
+        let mut header = Some(names);
+        let result = (|| -> Result<Option<bool>> {
             let mut sent = 0;
             loop {
                 // one row past the limit tells us whether the result was cut short
                 let want = BATCH_ROWS.min(limit + 1 - sent);
-                let msgs = self.0.simple_query(&format!("FETCH FORWARD {want} FROM datrix_c")).map_err(q)?;
+                let msgs = match self.0.simple_query(&format!("FETCH FORWARD {want} FROM datrix_c")) {
+                    Ok(m) => m,
+                    // `SELECT nextval(..)` and friends: planning in the read-only cursor transaction succeeds,
+                    // the first FETCH is what refuses. Nothing was sent yet, so retry without the cursor.
+                    Err(e) if header.is_some() && e.code() == Some(&postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION) => return Ok(None),
+                    Err(e) => return Err(q(e)),
+                };
+                if let Some(columns) = header.take() {
+                    if sink(Batch { columns, rows: vec![] }).is_break() {
+                        return Ok(Some(true));
+                    }
+                }
                 let mut rows: Vec<Vec<Value>> = msgs
                     .into_iter()
                     .filter_map(|m| match m {
@@ -129,18 +145,18 @@ impl PgConn {
                 rows.truncate(limit - sent);
                 sent += rows.len();
                 if !rows.is_empty() && sink(Batch { columns: vec![], rows }).is_break() {
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
                 if over {
-                    return Ok(true);
+                    return Ok(Some(true));
                 }
                 if got < want {
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
             }
         })();
         let _ = self.0.simple_query(if in_tx { "CLOSE datrix_c" } else { "ROLLBACK" });
-        Ok(Some(StreamEnd { affected: None, elapsed_ms: start.elapsed().as_millis(), truncated: result? }))
+        Ok(result?.map(|truncated| StreamEnd { affected: None, elapsed_ms: start.elapsed().as_millis(), truncated }))
     }
 
     /// Everything that is not a plain SELECT (DDL, DML, multi-statement): buffered.
@@ -233,14 +249,14 @@ impl Connection for PgConn {
         );
         run(
             format!("SELECT schemaname::text, matviewname::text, definition FROM pg_matviews WHERE {PLAIN} ORDER BY 1, 2"),
-            &|r| DbObject::new("matview", &s(r, 0), &s(r, 1), "", &format!("CREATE MATERIALIZED VIEW \"{}\".\"{}\" AS\n{}", s(r, 0), s(r, 1), s(r, 2))),
+            &|r| DbObject::new("matview", &s(r, 0), &s(r, 1), "", &format!("CREATE MATERIALIZED VIEW {} AS\n{}", qualified(&s(r, 0), &s(r, 1)), s(r, 2))),
         );
         run(
             format!(
                 "SELECT schemaname::text, sequencename::text, data_type::text || ' · next ' || coalesce((last_value + increment_by)::text, start_value::text) \
                  FROM pg_sequences WHERE {PLAIN} ORDER BY 1, 2"
             ),
-            &|r| DbObject::new("sequence", &s(r, 0), &s(r, 1), &s(r, 2), &format!("SELECT * FROM \"{}\".\"{}\"", s(r, 0), s(r, 1))),
+            &|r| DbObject::new("sequence", &s(r, 0), &s(r, 1), &s(r, 2), &format!("SELECT * FROM {}", qualified(&s(r, 0), &s(r, 1)))),
         );
         run(
             format!(
@@ -445,6 +461,27 @@ mod tests {
         c.execute("COMMIT", 10).unwrap();
         assert_eq!(c.execute("SELECT * FROM t_tx", 10).unwrap().rows.len(), 1, "the insert survived the SELECT");
         c.execute("DROP TABLE t_tx", 10).unwrap();
+    }
+
+    /// `SELECT nextval()` cannot run in the read-only cursor transaction; it must fall back, not fail.
+    #[test]
+    fn live_select_with_side_effects() {
+        let Ok(hp) = std::env::var("DATRIX_TEST_PG") else { return };
+        let (h, p) = hp.split_once(':').unwrap();
+        let cfg = ConnectionConfig {
+            name: "t".into(),
+            driver: "postgres".into(),
+            options: [("host", h), ("port", p), ("database", "datrix"), ("user", "postgres"), ("password", "datrix"), ("tls", "off")]
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let mut c = PostgresDriver.connect(&cfg).unwrap();
+        c.execute("DROP SEQUENCE IF EXISTS s_dx; CREATE SEQUENCE s_dx", 10).unwrap();
+        let rs = c.execute("SELECT nextval('s_dx') AS n", 10).unwrap();
+        assert_eq!((rs.columns.len(), rs.rows.len()), (1, 1));
+        assert_eq!(rs.rows[0][0].to_string(), "1");
+        c.execute("DROP SEQUENCE s_dx", 10).unwrap();
     }
 
     #[test]

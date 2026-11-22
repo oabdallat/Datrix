@@ -808,7 +808,20 @@ impl App {
                 for spec in specs.iter().filter(|s| !is_toggle(s) && !adv_text(s.key) && !(server && (s.key == "host" || s.key == "port"))) {
                     let secure = spec.kind == FieldKind::Password;
                     let field = text_input_for(spec.key, spec.kind, secure);
-                    let field: El = if secure { row![field, text("Stored in the system keychain").size(11.5).style(th::t_faint)].spacing(10).align_y(Center).into() } else { field };
+                    let field: El = if secure {
+                        let hint = match (&f.pw_note, f.clear_pw) {
+                            (Some(n), _) => n.clone(),
+                            (None, true) => "Password will be removed on Save".to_string(),
+                            _ => "Stored in the system keychain; blank keeps it".to_string(),
+                        };
+                        let mut r = row![field, text(hint).size(11.5).style(th::t_faint)].spacing(10).align_y(Center);
+                        if f.original.is_some() && !f.clear_pw {
+                            r = r.push(dbtn("Clear password", Some(Msg::FormClearPw), th::subtle));
+                        }
+                        r.into()
+                    } else {
+                        field
+                    };
                     col = col.push(frow(spec.label, field));
                 }
                 if server {

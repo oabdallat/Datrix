@@ -27,6 +27,25 @@ pub struct JavaDef {
     pub license: String,
 }
 
+/// True when `java -version` exits successfully within `limit`; a hung runtime is killed.
+fn runs_within(java: &std::path::Path, limit: std::time::Duration) -> bool {
+    let Ok(mut child) = std::process::Command::new(java).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else {
+        return false;
+    };
+    let start = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if start.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
 pub fn java_dir() -> Option<PathBuf> {
     Some(dirs::data_dir()?.join("datrix").join("java"))
 }
@@ -56,6 +75,9 @@ pub fn installed_java(dir: &Path) -> Option<(JavaDef, PathBuf)> {
     let mut found = vec![];
     for e in std::fs::read_dir(dir).ok()?.flatten() {
         let root = e.path();
+        if crate::install::is_leftover(&root) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(root.join(MARKER)) else { continue };
         let Ok(def) = serde_json::from_slice::<JavaDef>(&bytes) else { continue };
         if let Some(java) = find_exe(&root).filter(|_| validate(&def).is_ok()) {
@@ -87,7 +109,29 @@ fn find_exe(root: &Path) -> Option<PathBuf> {
 
 /// Java to use: the system's when it has one (full path, so a JAVA_HOME-only install works), else the one Datrix installed.
 pub fn java_for_connect(dir: &Path) -> Option<PathBuf> {
-    system_java().or_else(|| installed_java(dir).map(|(_, p)| p))
+    system_java().filter(|j| java_major(j).is_none_or(|m| m >= MIN_JAVA)).or_else(|| installed_java(dir).map(|(_, p)| p))
+}
+
+/// The sidecar is compiled for Java 11.
+pub const MIN_JAVA: u32 = 11;
+
+/// Major version from `java -version` output (`1.8.0_392` is 8, `21.0.2` is 21).
+pub fn parse_java_major(output: &str) -> Option<u32> {
+    let v = output.split('"').nth(1)?;
+    let mut parts = v.split(|c: char| !c.is_ascii_digit());
+    let first: u32 = parts.next()?.parse().ok()?;
+    if first == 1 { parts.next()?.parse().ok() } else { Some(first) }
+}
+
+/// Runs `java -version` (bounded to 10 s) and returns its major version, if it can be read.
+pub fn java_major(java: &Path) -> Option<u32> {
+    let java = java.to_path_buf();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let out = std::process::Command::new(java).arg("-version").output().ok();
+        let _ = tx.send(out.and_then(|o| parse_java_major(&String::from_utf8_lossy(&o.stderr))));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(10)).ok().flatten()
 }
 
 pub fn install_java(dir: &Path, def: &JavaDef, p: &Progress) -> Result<(), String> {
@@ -111,17 +155,19 @@ pub fn install_java(dir: &Path, def: &JavaDef, p: &Progress) -> Result<(), Strin
         }
         std::fs::write(tmp.join(MARKER), serde_json::to_vec_pretty(def).expect("serializes")).map_err(|e| e.to_string())?;
         let java = find_exe(&tmp).ok_or("the runtime archive has no bin/java")?;
-        let out = std::process::Command::new(&java).arg("-version").output().map_err(|e| format!("the downloaded Java does not run: {e}"))?;
-        if !out.status.success() {
+        if !runs_within(&java, std::time::Duration::from_secs(20)) {
             return Err("the downloaded Java does not run".into());
         }
-        // One runtime at a time: replace whatever was installed.
+        // The new runtime goes in first; the working one is only removed once its replacement is in place.
+        let dest = dir.join(&def.version);
+        crate::install::swap_in(&tmp, &dest)?;
+        // One runtime at a time: drop the older ones (best effort, a runtime still in use stays).
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-            if e.path() != tmp && e.path().is_dir() {
+            if e.path() != dest && e.path().is_dir() {
                 let _ = std::fs::remove_dir_all(e.path());
             }
         }
-        std::fs::rename(&tmp, dir.join(&def.version)).map_err(|e| e.to_string())
+        Ok(())
     };
     let r = run();
     if r.is_err() {
@@ -270,5 +316,13 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("datrix-java-h-{}", std::process::id()));
         assert!(install_java(&tmp, &http, &Progress::default()).is_err());
         assert!(!tmp.exists());
+    }
+
+    #[test]
+    fn java_major_is_parsed_from_version_output() {
+        assert_eq!(parse_java_major("openjdk version \"21.0.2\" 2024-01-16"), Some(21));
+        assert_eq!(parse_java_major("java version \"1.8.0_392\""), Some(8));
+        assert_eq!(parse_java_major("openjdk version \"11\" 2018-09-25"), Some(11));
+        assert_eq!(parse_java_major("garbage"), None);
     }
 }

@@ -15,7 +15,8 @@ impl Driver for SqliteDriver {
         datrix_core::known_fields("sqlite")
     }
     fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>> {
-        let path = cfg.options.get("path").map(String::as_str).filter(|p| !p.is_empty()).unwrap_or(":memory:");
+        // An empty path is a mistake, not a request for a throwaway database: that must be typed.
+        let path = cfg.options.get("path").map(|p| p.trim()).filter(|p| !p.is_empty()).ok_or_else(|| Error::Connect("Database file is empty: pick a file, or type :memory: for a throwaway database".into()))?;
         let conn = rusqlite::Connection::open(path).map_err(|e| Error::Connect(e.to_string()))?;
         Ok(Box::new(SqliteConn(conn)))
     }
@@ -67,7 +68,7 @@ impl Connection for SqliteConn {
     fn tables(&mut self) -> Result<Vec<TableInfo>> {
         let mut stmt = self
             .0
-            .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY name")
+            .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name")
             .map_err(q)?;
         let v = stmt
             .query_map([], |r| Ok(TableInfo { name: r.get(0)?, is_view: r.get::<_, String>(1)? == "view" }))
@@ -80,7 +81,7 @@ impl Connection for SqliteConn {
     fn objects(&mut self) -> Result<Vec<DbObject>> {
         let mut stmt = self
             .0
-            .prepare("SELECT type, name, tbl_name, coalesce(sql, '') FROM sqlite_master WHERE type IN ('index','trigger') AND name NOT LIKE 'sqlite_%' ORDER BY type, tbl_name, name")
+            .prepare("SELECT type, name, tbl_name, coalesce(sql, '') FROM sqlite_master WHERE type IN ('index','trigger') AND substr(name, 1, 7) <> 'sqlite_' ORDER BY type, tbl_name, name")
             .map_err(q)?;
         let v = stmt
             .query_map([], |r| Ok(DbObject::new(&r.get::<_, String>(0)?, "", &r.get::<_, String>(1)?, &r.get::<_, String>(2)?, &r.get::<_, String>(3)?)))
@@ -116,7 +117,7 @@ impl Connection for SqliteConn {
             .0
             .prepare(
                 "SELECT m.name, f.id, f.\"table\", f.\"from\", f.\"to\" FROM sqlite_master m, pragma_foreign_key_list(m.name) f \
-                 WHERE m.type = 'table' AND m.name NOT LIKE 'sqlite_%' ORDER BY m.name, f.id, f.seq",
+                 WHERE m.type = 'table' AND substr(m.name, 1, 7) <> 'sqlite_' ORDER BY m.name, f.id, f.seq",
             )
             .map_err(q)?;
         let rows = stmt
@@ -144,11 +145,26 @@ impl Connection for SqliteConn {
 mod tests {
     use super::*;
 
+    fn mem() -> ConnectionConfig {
+        ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() }
+    }
+
+    #[test]
+    fn empty_path_is_an_error_and_sqlite_like_names_are_listed() {
+        let none = ConnectionConfig { name: "x".into(), driver: "sqlite".into(), options: Default::default() };
+        assert!(SqliteDriver.connect(&none).is_err());
+        let mut c = SqliteDriver.connect(&mem()).unwrap();
+        c.execute("CREATE TABLE sqlite1(a INT)", 1).unwrap();
+        c.execute("CREATE TABLE sqlites(a INT)", 1).unwrap();
+        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["sqlite1", "sqlites"]);
+    }
+
     #[test]
     fn roundtrip() {
         let mut reg = Registry::default();
         reg.register(Box::new(SqliteDriver));
-        let cfg = ConnectionConfig { name: "t".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "t".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = reg.connect(&cfg).unwrap();
         c.execute("CREATE TABLE u(id INTEGER PRIMARY KEY, name TEXT NOT NULL)", 100).unwrap();
         assert_eq!(c.execute("INSERT INTO u(name) VALUES ('a'),('b')", 100).unwrap().affected, Some(2));
@@ -164,7 +180,7 @@ mod tests {
 
     #[test]
     fn foreign_keys_grouped() {
-        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE p(a INT, b INT, PRIMARY KEY(a,b))", 1).unwrap();
         c.execute("CREATE TABLE q(id INTEGER PRIMARY KEY, pa INT, pb INT, self_id INT REFERENCES q(id), FOREIGN KEY(pa,pb) REFERENCES p(a,b))", 1).unwrap();

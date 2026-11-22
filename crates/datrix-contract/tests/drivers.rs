@@ -17,7 +17,7 @@ fn live(driver: &str, env: &str, user: &str) -> Option<ConnectionConfig> {
 
 #[test]
 fn sqlite() {
-    let cfg = ConnectionConfig { name: "contract".into(), driver: "sqlite".into(), options: Default::default() };
+    let cfg = ConnectionConfig { name: "contract".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
     datrix_contract::run(&datrix_sqlite::SqliteDriver, &cfg);
 }
 

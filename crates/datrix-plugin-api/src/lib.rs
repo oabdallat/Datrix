@@ -8,10 +8,15 @@ use datrix_core::{Batch, ColumnInfo, Connection, ConnectionConfig, Driver, Field
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
-/// v3 adds streaming (`Stream`/`Continue`, `Batch`/`End`). New variants are appended, so a v2
-/// plugin still works: the host just falls back to `Execute` for it.
+/// Newest protocol this build speaks. v3 adds streaming (`Stream`/`Continue`, `Batch`/`End`), v4 adds
+/// `Objects`. New variants are appended, so an older plugin (down to [`MIN_PROTOCOL`]) still works:
+/// the host just avoids requests it would not understand.
 pub const PROTOCOL: u32 = 4;
 pub const MIN_PROTOCOL: u32 = 2;
+/// First protocol with streaming results.
+pub const STREAM_PROTOCOL: u32 = 3;
+/// First protocol with the `Objects` request.
+pub const OBJECTS_PROTOCOL: u32 = 4;
 /// Largest frame accepted from either side; stops a buggy/malicious peer from forcing huge allocations.
 pub const MAX_FRAME: usize = 256 * 1024 * 1024;
 
@@ -182,4 +187,89 @@ mod tests {
         bytes.extend([0; 8]);
         assert!(read_frame::<_, Request>(&mut bytes.as_slice()).is_err());
     }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// One sample of every request and response (and every `Value` / `FieldKind`), in wire form.
+    /// Fields are positional in postcard, so reordering a variant or struct field in `datrix-core` or here
+    /// changes these bytes without any compile error. If this test fails you changed the wire format:
+    /// bump `PROTOCOL` (or make the change append-only), then regenerate with `GOLDEN_PRINT=1 cargo test -p
+    /// datrix-plugin-api golden -- --nocapture` and paste the new table.
+    #[test]
+    fn golden_wire_bytes() {
+        use datrix_core::{DbObject, Value};
+        let cfg = ConnectionConfig { name: "n".into(), driver: "d".into(), options: [("k".to_string(), "v".to_string())].into() };
+        let rs = ResultSet {
+            columns: vec!["a".into()],
+            rows: vec![vec![Value::Null, Value::Int(-2), Value::Float(1.5), Value::Text("t".into()), Value::Blob(vec![1, 2])]],
+            affected: Some(3),
+            elapsed_ms: 4,
+            truncated: true,
+        };
+        let fields: Vec<WireField> = [FieldKind::Text, FieldKind::Number, FieldKind::Password, FieldKind::File, FieldKind::Toggle]
+            .into_iter()
+            .map(|kind| WireField { key: "k".into(), label: "l".into(), kind, default: "d".into() })
+            .collect();
+        let reqs: Vec<(&str, Request)> = vec![
+            ("req.hello", Request::Hello),
+            ("req.connect", Request::Connect(cfg)),
+            ("req.execute", Request::Execute { sql: "s".into(), limit: 5 }),
+            ("req.tables", Request::Tables),
+            ("req.columns", Request::Columns("t".into())),
+            ("req.close", Request::Close),
+            ("req.foreign_keys", Request::ForeignKeys),
+            ("req.stream", Request::Stream { sql: "s".into(), limit: 5 }),
+            ("req.continue", Request::Continue(true)),
+            ("req.objects", Request::Objects),
+        ];
+        let resps: Vec<(&str, Response)> = vec![
+            ("resp.hello", Response::Hello { protocol: PROTOCOL, id: "i".into(), name: "N".into(), fields }),
+            ("resp.ok", Response::Ok),
+            ("resp.result", Response::Result(rs.clone())),
+            ("resp.tables", Response::Tables(vec![TableInfo { name: "t".into(), is_view: true }])),
+            ("resp.columns", Response::Columns(vec![ColumnInfo { name: "c".into(), data_type: "int".into(), nullable: true, primary_key: false }])),
+            ("resp.err", Response::Err("e".into())),
+            ("resp.foreign_keys", Response::ForeignKeys(vec![ForeignKey { table: "t".into(), columns: vec!["a".into()], ref_table: "r".into(), ref_columns: vec!["b".into()] }])),
+            ("resp.batch", Response::Batch(Batch { columns: vec!["a".into()], rows: rs.rows.clone() })),
+            ("resp.end", Response::End(StreamEnd { affected: Some(1), elapsed_ms: 2, truncated: true })),
+            ("resp.objects", Response::Objects(vec![DbObject::new("k", "s", "n", "d", "ddl")])),
+        ];
+        let mut got: Vec<(String, String)> = reqs.iter().map(|(n, r)| (n.to_string(), hex(&postcard::to_stdvec(r).unwrap()))).collect();
+        got.extend(resps.iter().map(|(n, r)| (n.to_string(), hex(&postcard::to_stdvec(r).unwrap()))));
+        if std::env::var("GOLDEN_PRINT").is_ok() {
+            for (n, h) in &got {
+                println!("(\"{n}\", \"{h}\"),");
+            }
+        }
+        let golden: &[(&str, &str)] = GOLDEN;
+        assert_eq!(got.len(), golden.len(), "a request/response variant was added or removed: update GOLDEN and PROTOCOL");
+        for ((n, h), (gn, gh)) in got.iter().zip(golden) {
+            assert_eq!((n.as_str(), h.as_str()), (*gn, *gh), "wire bytes of {n} changed: bump PROTOCOL if this was intended, then regenerate GOLDEN");
+        }
+    }
+
+    const GOLDEN: &[(&str, &str)] = &[
+        ("req.hello", "00"),
+        ("req.connect", "01016e016401016b0176"),
+        ("req.execute", "02017305"),
+        ("req.tables", "03"),
+        ("req.columns", "040174"),
+        ("req.close", "05"),
+        ("req.foreign_keys", "06"),
+        ("req.stream", "07017305"),
+        ("req.continue", "0801"),
+        ("req.objects", "09"),
+        ("resp.hello", "00040169014e05016b016c000164016b016c010164016b016c020164016b016c030164016b016c040164"),
+        ("resp.ok", "01"),
+        ("resp.result", "02010161010500010302000000000000f83f0301740402010201030401"),
+        ("resp.tables", "0301017401"),
+        ("resp.columns", "0401016303696e740100"),
+        ("resp.err", "050165"),
+        ("resp.foreign_keys", "060101740101610172010162"),
+        ("resp.batch", "07010161010500010302000000000000f83f03017404020102"),
+        ("resp.end", "0801010201"),
+        ("resp.objects", "0901016b0173016e01640364646c"),
+    ];
 }

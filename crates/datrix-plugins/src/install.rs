@@ -127,7 +127,14 @@ pub fn fetch_with(src: &str, max: usize, p: &Progress) -> Result<Vec<u8>, String
         return Err(CANCELLED.into());
     }
     if src.starts_with("https://") {
-        let resp = ureq::get(src).call().map_err(|e| format!("download failed: {e}"))?;
+        // Connect and per-read deadlines: a stalled server must not hold the installer (and its cancel button) for ever.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_connect(Some(std::time::Duration::from_secs(15)))
+            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+            .timeout_recv_body(Some(std::time::Duration::from_secs(60)))
+            .build()
+            .into();
+        let resp = agent.get(src).call().map_err(|e| format!("download failed: {e}"))?;
         let mut raw = resp.into_body();
         let mut body = raw.with_config().limit(max as u64).reader();
         let (mut out, mut buf) = (Vec::new(), [0u8; 64 * 1024]);
@@ -240,9 +247,11 @@ pub fn installed(dir: &Path) -> (Vec<Manifest>, Vec<String>) {
 
 /// Registers every healthy installed plugin; returns warnings for the broken ones.
 pub fn register_installed(reg: &mut Registry, dir: &Path) -> Vec<String> {
-    let (list, warn) = installed(dir);
+    let (list, mut warn) = installed(dir);
     for m in list {
-        reg.register(Box::new(ProcessDriver::new(&m.id, &m.name, &m.fields, dir.join(&m.id).join(&m.exe))));
+        if !reg.register(Box::new(ProcessDriver::new(&m.id, &m.name, &m.fields, dir.join(&m.id).join(&m.exe)))) {
+            warn.push(format!("plugin '{}' skipped: a driver with that id already exists", m.id));
+        }
     }
     warn
 }
@@ -274,17 +283,43 @@ pub fn install(dir: &Path, entry: &CatalogEntry, p: &Progress) -> Result<Manifes
         }
         let m = Manifest { id, name, version: entry.version.clone(), exe: exe_name(&entry.id), sha256: entry.sha256.to_lowercase(), fields };
         std::fs::write(tmp.join("plugin.json"), serde_json::to_vec_pretty(&m).unwrap()).map_err(|e| e.to_string())?;
-        let dest = dir.join(&entry.id);
-        if dest.exists() {
-            std::fs::remove_dir_all(&dest).map_err(|e| format!("cannot replace existing plugin (is it in use?): {e}"))?;
-        }
-        std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())?;
+        swap_in(&tmp, &dir.join(&entry.id))?;
         Ok(m)
     })();
     if result.is_err() {
         let _ = std::fs::remove_dir_all(&tmp);
     }
     result
+}
+
+/// Puts the fully prepared `new` directory at `dest` without ever leaving `dest` half-deleted: the old
+/// version is renamed aside first (a rename fails cleanly when a file in it is open on Windows), the new
+/// one renamed in, and only then is the old one deleted. On any failure the old version is restored.
+pub(crate) fn swap_in(new: &Path, dest: &Path) -> Result<(), String> {
+    let aside = {
+        let mut n = dest.file_name().unwrap_or_default().to_os_string();
+        n.push(".old");
+        dest.with_file_name(n)
+    };
+    let _ = std::fs::remove_dir_all(&aside); // leftover of an earlier interrupted upgrade
+    let had_old = dest.exists();
+    if had_old {
+        std::fs::rename(dest, &aside).map_err(|e| format!("cannot replace the installed version (is it in use? close its connections and retry): {e}"))?;
+    }
+    if let Err(e) = std::fs::rename(new, dest) {
+        if had_old {
+            let _ = std::fs::rename(&aside, dest);
+        }
+        return Err(format!("cannot put the new version in place, the old one is kept: {e}"));
+    }
+    let _ = std::fs::remove_dir_all(&aside); // best effort: a locked file just stays until next time
+    Ok(())
+}
+
+/// `<name>.old` / `<name>.tmp`: what an interrupted or half-cleaned upgrade leaves beside the real folder.
+/// Scans of version folders (Java, JDBC drivers, whose names contain dots) must skip them.
+pub(crate) fn is_leftover(p: &Path) -> bool {
+    p.extension().is_some_and(|e| e == "old" || e == "tmp")
 }
 
 pub fn uninstall(dir: &Path, id: &str) -> Result<(), String> {
@@ -430,5 +465,24 @@ mod bundled_tests {
         assert_eq!(c.plugins.len(), 1);
         assert_eq!(c.plugins[0].sha256, sha(b"x"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn swap_in_replaces_and_restores() {
+        let root = std::env::temp_dir().join(format!("datrix-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (dest, new) = (root.join("p"), root.join("p.tmp"));
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("v"), "old").unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("v"), "new").unwrap();
+        swap_in(&new, &dest).unwrap();
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "new");
+        assert!(!root.join("p.old").exists());
+        // The replacement is missing: the installed version must survive.
+        assert!(is_leftover(&root.join("21.0.3.old")) && is_leftover(&root.join("p.tmp")) && !is_leftover(&root.join("21.0.3")));
+        assert!(swap_in(&root.join("absent"), &dest).is_err());
+        assert_eq!(std::fs::read_to_string(dest.join("v")).unwrap(), "new");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

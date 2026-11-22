@@ -29,7 +29,7 @@ mod tests {
 
     #[test]
     fn inserts_values_and_defaults() {
-        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT DEFAULT 'd')", 10).unwrap();
         let vals: BTreeMap<String, String> = [("id".to_string(), String::new()), ("name".to_string(), "it's".to_string())].into();

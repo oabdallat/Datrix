@@ -94,12 +94,85 @@ fn main() -> iced::Result {
     app.run()
 }
 
+/// A drag (splitter, sidebar edge, column, sidebar row) is in progress and needs every mouse move.
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+static CURSOR_BITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn set_dragging(on: bool) {
+    DRAGGING.store(on, Ordering::Relaxed);
+}
+
+fn store_cursor(p: Point) {
+    CURSOR_BITS.store(((p.x.to_bits() as u64) << 32) | p.y.to_bits() as u64, Ordering::Relaxed);
+}
+
+/// The last position the mouse was seen at, even though idle moves send no message.
+pub(crate) fn cursor_now() -> Point {
+    let b = CURSOR_BITS.load(Ordering::Relaxed);
+    Point::new(f32::from_bits((b >> 32) as u32), f32::from_bits(b as u32))
+}
+
 /// Publisher key that must have signed any driver catalog. Release builds set `DATRIX_PUBLISHER_KEY`
 /// (the public half of the production key, see docs/RELEASING.md); the fallback is the DEV key.
+const DEV_PUBLISHER_KEY: &str = "6d42be61df0f1b8b829790ff5669be6b0d0a09f490073f99fbcbaf2a93f0edbe";
 const PUBLISHER_KEY: &str = match option_env!("DATRIX_PUBLISHER_KEY") {
     Some(k) => k,
-    None => "6d42be61df0f1b8b829790ff5669be6b0d0a09f490073f99fbcbaf2a93f0edbe",
+    None if cfg!(debug_assertions) => DEV_PUBLISHER_KEY,
+    None => panic!("release builds need DATRIX_PUBLISHER_KEY (production public key); see docs/RELEASING.md"),
 };
+const _: () = assert!(cfg!(debug_assertions) || !str_eq(PUBLISHER_KEY, DEV_PUBLISHER_KEY), "release build must not trust the dev signing key");
+// An unset CI variable expands to "" (set but empty), which would compile and then reject every download.
+const _: () = assert!(is_hex64(PUBLISHER_KEY), "DATRIX_PUBLISHER_KEY must be a 64-character hex public key (is the repo variable set?)");
+const _: () = assert!(cfg!(debug_assertions) || option_env!("DATRIX_CATALOG_URL").is_some(), "release builds need DATRIX_CATALOG_URL");
+const _: () = assert!(
+    match option_env!("DATRIX_CATALOG_URL") {
+        Some(u) => starts_with(u, "https://"),
+        None => true,
+    },
+    "DATRIX_CATALOG_URL must be an https:// URL (is the value empty?)"
+);
+
+const fn is_hex64(s: &str) -> bool {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_hexdigit() {
+            return false;
+        }
+        i += 1;
+    }
+    b.len() == 64
+}
+
+const fn starts_with(s: &str, prefix: &str) -> bool {
+    let (s, p) = (s.as_bytes(), prefix.as_bytes());
+    if s.len() < p.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < p.len() {
+        if s[i] != p[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
 
 /// Where release builds fetch the signed catalog from (`DATRIX_CATALOG_URL` at build time).
 const DEFAULT_CATALOG: Option<&str> = option_env!("DATRIX_CATALOG_URL");
@@ -145,6 +218,37 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
     tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(format!("driver crashed: {e}")))
 }
 
+/// Tables, other objects, and the reason the objects could not be listed (best effort).
+type Listing = (Vec<TableInfo>, Vec<DbObject>, Option<String>);
+
+/// What a finished connect hands to the UI thread.
+type Connected = (ConnBox, Vec<TableInfo>, (Vec<DbObject>, Option<String>), Hold, Option<Dialect>);
+
+/// Tree objects (schemas, sequences, ...) are best effort: tables still load when they fail, but the
+/// reason is returned so the user is told instead of seeing a silently flat tree.
+fn objects_or_note(c: &mut dyn Connection) -> (Vec<DbObject>, Option<String>) {
+    match c.objects() {
+        Ok(o) => (o, None),
+        Err(e) => (vec![], Some(format!("Could not list schemas and other objects: {e}"))),
+    }
+}
+
+/// Asks a generic (ODBC / custom JDBC) server what it is, so quoting matches the real database:
+/// a MySQL behind ODBC needs backslash escaping, SQL Server needs `N''`. None = unknown (ANSI).
+fn probe_dialect(c: &mut dyn Connection) -> Option<Dialect> {
+    // A stock MySQL answers VERSION() with just "8.0.36", so the last probe asks for the server's comment
+    // ("MySQL Community Server - GPL", "mariadb.org binary distribution"), which names the product.
+    for q in ["SELECT VERSION()", "SELECT @@VERSION", "SELECT @@version_comment"] {
+        if let Ok(rs) = c.execute(q, 1)
+            && let Some(Value::Text(t)) = rs.rows.first().and_then(|r| r.first())
+            && let Some(d) = Dialect::from_server(t)
+        {
+            return Some(d);
+        }
+    }
+    None
+}
+
 /// Statement that opens a transaction, or None when the database starts one implicitly (Oracle, Db2).
 fn begin_sql(d: Dialect) -> Option<&'static str> {
     match d {
@@ -155,13 +259,16 @@ fn begin_sql(d: Dialect) -> Option<&'static str> {
 }
 
 fn with_conn<T>(c: &Conn, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Result<T>) -> Result<T, String> {
-    let mut g = c.lock().map_err(|_| "connection poisoned".to_string())?;
+    // A driver panic poisons the mutex; the connection is still usable (or errors normally), so recover.
+    let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
     f(g.as_mut()).map_err(|e| e.to_string())
 }
 
 struct Session {
     name: String,
     conn: Conn,
+    /// Dialect found by asking the server, for generic ODBC / custom JDBC connections.
+    dialect: Option<Dialect>,
     _tunnel: Hold,
     tables: Vec<TableInfo>,
     /// Schemas, sequences, functions, roles... for the browser tree.
@@ -238,6 +345,10 @@ struct Form {
     /// Connect through an SSH tunnel; off means the ssh_* values are ignored and dropped on save.
     ssh_on: bool,
     ui: FormUi,
+    /// Why the saved password could not be read on Edit (blank password then means "keep").
+    pw_note: Option<String>,
+    /// The user asked to delete the stored password on Save.
+    clear_pw: bool,
 }
 
 /// View-only state of the new-connection dialog.
@@ -394,6 +505,8 @@ struct App {
     split: Option<(f32, f32)>,
     /// Connections being opened (saved name, or `name / database`), shown with a spinner in the tree.
     connecting: BTreeSet<String>,
+    /// The tab that asked for each in-flight connection; it is the one bound when the connect lands.
+    connect_tab: BTreeMap<String, u64>,
     /// Spinner angle, advanced by `Tick`.
     spin: f32,
     /// Sidebar width and the (cursor x, width) it was grabbed at.
@@ -518,15 +631,19 @@ enum Msg {
     /// Toolbar: manual (true) or automatic commit for a connection.
     TxMode(String, bool),
     Commit(String),
+    /// Disconnect without asking (the caller already did, or there is nothing pending).
+    DisconnectNow(String),
+    /// Quit without asking.
+    WinCloseNow,
     Rollback(String),
     TxDone(String, &'static str, Result<(), String>),
     CloseTab(u64),
     SelectTab(u64),
     Scrolled(scrollable::Viewport),
     Connect(String),
-    Connected(String, Result<(ConnBox, Vec<TableInfo>, Vec<DbObject>, Hold), String>),
+    Connected(String, Result<Connected, String>),
     Disconnect(String),
-    Refreshed(String, Result<(Vec<TableInfo>, Vec<DbObject>), String>),
+    Refreshed(String, Result<Listing, String>),
     ToggleNode(String, String),
     OpenObject(String, usize),
     ToggleTable(String, String),
@@ -556,6 +673,7 @@ enum Msg {
     FormToggle(String, bool),
     FormField(String, String),
     FormSave,
+    FormClearPw,
     FormTest,
     TestDone(Result<(), String>),
     FormCancel,
@@ -600,7 +718,7 @@ enum Fmt {
 impl App {
     fn new() -> Self {
         let (store, saved, mut status) = match Store::open_default() {
-            Ok(s) => match s.list() {
+            Ok(s) => match s.migrate_embedded().and_then(|_| s.list()) {
                 Ok(l) => (Some(s), l, "Ready".to_string()),
                 Err(e) => (Some(s), vec![], format!("Could not read saved connections: {e}")),
             },
@@ -623,6 +741,7 @@ impl App {
             editor_h: 236.0,
             split: None,
             connecting: BTreeSet::new(),
+            connect_tab: BTreeMap::new(),
             spin: 0.0,
             side_w: SIDEBAR_W,
             side_drag: None,
@@ -711,6 +830,29 @@ impl App {
         id
     }
 
+    /// Points a tab at a session. A tab showing a table keeps its session (its rows, keys and
+    /// refresh SQL belong to it); any other tab drops its stale result when the session changes.
+    fn bind_session(&mut self, tab: u64, name: &str) {
+        let Some(t) = self.tab(tab) else { return };
+        if t.session.as_deref() == Some(name) {
+            return;
+        }
+        if t.table.is_some() {
+            self.status = format!("This tab shows a table of {}; open a new tab to use {name}", t.session.as_deref().unwrap_or("another connection"));
+            return;
+        }
+        t.session = Some(name.to_string());
+        t.result = None;
+        t.selected = None;
+        t.editing = None;
+    }
+
+    /// Sessions of a connection (itself and its `name / database` ones) holding uncommitted changes.
+    fn pending_sessions(&self, name: &str) -> Vec<String> {
+        let nested = format!("{name} / ");
+        self.sessions.iter().filter(|s| s.pending && (s.name == name || s.name.starts_with(&nested))).map(|s| s.name.clone()).collect()
+    }
+
     fn tab(&mut self, id: u64) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| t.id == id)
     }
@@ -776,7 +918,12 @@ impl App {
         use iced::{event, mouse, window, Event};
         let tick = if self.plugins.progress.is_some() || !self.connecting.is_empty() { iced::time::every(std::time::Duration::from_millis(150)).map(|_| Msg::Tick) } else { Subscription::none() };
         let events = event::listen_with(|e, _, _| match e {
-            Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::Cursor(position)),
+            // Every move is recorded, but only a drag turns it into a message: each message rebuilds the whole
+            // view (grid, tree, toolbar), which must not happen whenever the mouse merely passes over the window.
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                store_cursor(position);
+                DRAGGING.load(Ordering::Relaxed).then_some(Msg::Cursor(position))
+            }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::GlobalUp),
             Event::Window(window::Event::Resized(s)) | Event::Window(window::Event::Opened { size: s, .. }) => Some(Msg::Resized(s)),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => Some(Msg::Escape),
@@ -786,6 +933,18 @@ impl App {
             _ => None,
         });
         Subscription::batch([events, tick, iced::system::theme_changes().map(Msg::SystemTheme)])
+    }
+
+    /// Re-runs the tab's last SQL to show fresh data, but only when it is a read: a DML statement is
+    /// never replayed (it would repeat its effect).
+    fn rerun(&mut self, tab_id: u64) -> Task<Msg> {
+        let sql = self.tab(tab_id).map(|t| t.sql.clone()).unwrap_or_default();
+        if sqlsplit::replayable(&sql) {
+            self.run_in_tab(tab_id, sql)
+        } else {
+            self.status = "Not re-run: the last statement changes data. Run a SELECT to see the current rows.".into();
+            Task::none()
+        }
     }
 
     fn run_in_tab(&mut self, tab_id: u64, sql: String) -> Task<Msg> {
@@ -837,7 +996,7 @@ impl App {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         std::thread::spawn(move || {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut g = conn.lock().map_err(|_| "connection poisoned".to_string())?;
+                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(b) = begin {
                     g.execute(b, 1).map_err(|e| e.to_string())?;
                 }
@@ -898,6 +1057,9 @@ impl App {
     }
 
     fn dialect(&self, sess: &str) -> Dialect {
+        if let Some(d) = self.session(sess).and_then(|s| s.dialect) {
+            return d;
+        }
         let saved = self.saved_of(sess);
         let id = saved.map(|x| x.driver.as_str()).unwrap_or_default();
         if let Some(p) = saved.and_then(|x| jdbc_preset(&x.driver, &x.options)) {
@@ -916,7 +1078,7 @@ impl App {
     ) -> Task<Msg> {
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().map_err(|_| "connection poisoned".to_string())?;
+                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
                 f(g.as_mut()).map_err(|e| e.to_string())
             }),
             move |r| Msg::Applied(tab, clear, r),
@@ -926,7 +1088,7 @@ impl App {
     fn refresh(&self, name: &str) -> Task<Msg> {
         let Some(conn) = self.session(name).map(|s| s.conn.clone()) else { return Task::none() };
         let n = name.to_string();
-        Task::perform(blocking(move || with_conn(&conn, |c| Ok((c.tables()?, c.objects().unwrap_or_default())))), move |r| Msg::Refreshed(n.clone(), r))
+        Task::perform(blocking(move || with_conn(&conn, |c| Ok({ let t = c.tables()?; let (o, n) = objects_or_note(c); (t, o, n) }))), move |r| Msg::Refreshed(n.clone(), r))
     }
 
     /// Loads the signed catalog once (and again after a failure when asked to retry).

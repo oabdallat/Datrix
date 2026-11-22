@@ -41,11 +41,26 @@ public class Sidecar {
         return b.toString();
     }
 
-    static synchronized void send(String... f) {
+    static long lastFlush = System.nanoTime();
+
+    static synchronized void write(String... f) {
         StringBuilder b = new StringBuilder();
         for (int i = 0; i < f.length; i++) { if (i > 0) b.append('\t'); b.append(esc(f[i])); }
         out.print(b.append('\n'));
+    }
+
+    /** A reply the host waits for: written and flushed at once. */
+    static synchronized void send(String... f) {
+        write(f);
         out.flush();
+        lastFlush = System.nanoTime();
+    }
+
+    /** A result row: buffered, flushed when the buffer fills, every 100 ms, and by the END/reply that follows. */
+    static synchronized void sendRow(String... f) {
+        write(f);
+        long now = System.nanoTime();
+        if (now - lastFlush > 100_000_000L) { out.flush(); lastFlush = now; }
     }
 
     static void connect(String[] a) throws Exception {
@@ -85,7 +100,7 @@ public class Sidecar {
                             String[] row = new String[n + 1];
                             row[0] = "R";
                             for (int i = 1; i <= n; i++) row[i] = rs.getString(i);
-                            send(row);
+                            sendRow(row);
                             count++;
                         }
                         send("END", truncated ? "1" : "0");
@@ -125,7 +140,9 @@ public class Sidecar {
     }
 
     public static void main(String[] args) throws Exception {
-        out = new PrintStream(new FileOutputStream(FileDescriptor.out), false, "UTF-8");
+        out = new PrintStream(new BufferedOutputStream(new FileOutputStream(FileDescriptor.out), 64 * 1024), false, "UTF-8");
+        // A driver that prints to System.out would corrupt the protocol; its output goes to stderr instead.
+        System.setOut(System.err);
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
         java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
         String line;

@@ -20,11 +20,13 @@ impl Driver for MysqlDriver {
         let db = o("database");
         let mut b = OptsBuilder::new()
             .ip_or_hostname(Some(o("host")))
-            .tcp_port(o("port").parse().unwrap_or(3306))
+            .tcp_port(datrix_core::parse_port(o("port"), 3306)?)
             .user(Some(o("user")))
             .pass(Some(o("password")))
             .db_name((!db.is_empty()).then_some(db))
-            .tcp_connect_timeout(Some(Duration::from_secs(10)));
+            .tcp_connect_timeout(Some(Duration::from_secs(10)))
+            // Report rows matched, not rows changed: saving a cell with its current value is a success, not "0 rows".
+            .additional_capabilities(mysql::consts::CapabilityFlags::CLIENT_FOUND_ROWS);
         if o("tls") != "off" {
             b = b.ssl_opts(Some(SslOpts::default()));
         }

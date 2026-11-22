@@ -1,0 +1,23 @@
+# Datrix
+
+Rust desktop database client. GUI is iced 0.14 (it draws its own UI, no DOM, so browser automation tools cannot drive it). Cargo workspace under `crates/`: `datrix-core` (traits, `Dialect`, `Capabilities`), `datrix-application` (use cases), `datrix-app` (iced UI), `datrix-store`, `datrix-tunnel`, `datrix-plugins`/`datrix-plugin-api`, drivers (`datrix-sqlite` built in; `datrix-postgres`, `datrix-mysql`, `datrix-odbc`, `datrix-jdbc` run as signed plugin processes), and `datrix-contract` (one driver contract suite). Layering rules are in `docs/ARCHITECTURE.md`; `datrix-contract/tests/layers.rs` fails if a dependency points outward.
+
+## Commands
+
+- Run the app: `cargo run -p datrix-app`
+- Lint (CI uses this exact form): `cargo clippy --workspace --all-targets --locked -- -D warnings`
+- Test (CI): `cargo test --workspace --locked`
+
+## Gotchas
+
+- **Live-database tests are opt-in.** Without their env vars they silently skip, so a green `cargo test` says nothing about the database paths. Set `DATRIX_TEST_PG=host:port` and `DATRIX_TEST_MYSQL=host:port` (user `postgres` / `root`, password `datrix`, database `datrix`, TLS off). Others: `DATRIX_TEST_ODBC`, `DATRIX_TEST_ODBC_MSSQL`, `DATRIX_TEST_PLUGIN_PG=<datrix-plugin-postgres exe>` (plugin e2e), `DATRIX_TEST_H2_JAR` with `DATRIX_REQUIRE_SIDECAR_JAR=1` (JDBC sidecar, needs JDK 11+), `DATRIX_TEST_NET=1` (catalog downloads).
+- **Windows toolchain.** If Visual Studio has no C++ tools, use `stable-x86_64-pc-windows-gnu` with MSYS2 and put its `ucrt64\bin` (default `C:\msys64\ucrt64\bin`) on `PATH`; otherwise GNU `link.exe` shadows MSVC's. Release builds use MSVC in CI.
+- **Drivers are plugins.** An installed plugin is pinned by `sha256` in its `plugin.json`. After changing a driver crate, rebuild its `datrix-plugin-<id>` binary and reinstall it with the new hash; the copy fails while Datrix is running.
+- **No automated GUI clicks yet.** Synthetic mouse input has not been verified to reach the iced window; do not assume GUI paths are covered by automation.
+
+## Project skills
+
+- `/datrix-client`: acts as a demanding DBA evaluating Datrix against DBeaver; files feature-gap tickets.
+- `/datrix-qa`: acts as a QA engineer; runs the suites against real databases, probes for bugs, files verified bug tickets.
+
+Both write tickets, plans and logs to the maintainer's notes vault (see "Ticket location" in each skill), not to this repo.

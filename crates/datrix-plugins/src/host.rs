@@ -1,7 +1,7 @@
 //! Runs a plugin executable as a child process and exposes it through the `Driver` traits.
 
 use datrix_core::*;
-use datrix_plugin_api::{read_frame, write_frame, Request, Response, WireField, MIN_PROTOCOL, PROTOCOL};
+use datrix_plugin_api::{read_frame, write_frame, Request, Response, WireField, MIN_PROTOCOL, OBJECTS_PROTOCOL, PROTOCOL, STREAM_PROTOCOL};
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -21,9 +21,17 @@ pub struct ProcessDriver {
     exe: PathBuf,
 }
 
-/// `Driver` wants `'static` strings; plugin metadata is loaded once per plugin per run, so leaking is bounded.
+/// `Driver` wants `'static` strings. Each distinct string is leaked once and reused, so reloading the
+/// registry after an install does not grow memory.
 fn leak(s: &str) -> &'static str {
-    Box::leak(s.to_string().into_boxed_str())
+    static POOL: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(x) = pool.iter().find(|x| **x == s) {
+        return x;
+    }
+    let x: &'static str = Box::leak(s.to_string().into_boxed_str());
+    pool.push(x);
+    x
 }
 
 impl ProcessDriver {
@@ -37,6 +45,24 @@ impl ProcessDriver {
     }
 }
 
+/// Largest plugin log kept; a bigger one is started afresh so a chatty plugin cannot fill the disk.
+const LOG_CAP: u64 = 256 * 1024;
+
+/// Where a plugin's stderr goes (`plugin.log` beside its executable).
+fn log_path(exe: &std::path::Path) -> PathBuf {
+    exe.with_file_name("plugin.log")
+}
+
+/// A plugin's stderr sink: its log file, or nothing when it cannot be opened.
+fn stderr_sink(exe: &std::path::Path) -> Stdio {
+    let path = log_path(exe);
+    let big = std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_CAP);
+    let mut o = std::fs::OpenOptions::new();
+    o.create(true).write(true);
+    if big { o.truncate(true) } else { o.append(true) };
+    o.open(&path).map(Stdio::from).unwrap_or_else(|_| Stdio::null())
+}
+
 fn spawn(exe: &std::path::Path) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.env_clear();
@@ -45,7 +71,7 @@ fn spawn(exe: &std::path::Path) -> std::io::Result<Child> {
             cmd.env(k, v);
         }
     }
-    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr_sink(exe));
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -55,6 +81,7 @@ fn spawn(exe: &std::path::Path) -> std::io::Result<Child> {
 }
 
 struct Proc {
+    log: PathBuf,
     /// Shared so `probe` can kill a plugin that never answers while its helper thread is stuck reading.
     child: Arc<Mutex<Child>>,
     tx: BufWriter<ChildStdin>,
@@ -66,12 +93,16 @@ impl Proc {
         let mut child = spawn(exe)?;
         let tx = BufWriter::new(child.stdin.take().unwrap());
         let rx = BufReader::new(child.stdout.take().unwrap());
-        Ok(Self { child: Arc::new(Mutex::new(child)), tx, rx })
+        Ok(Self { log: log_path(exe), child: Arc::new(Mutex::new(child)), tx, rx })
     }
 
     fn call(&mut self, req: &Request) -> std::result::Result<Response, String> {
-        write_frame(&mut self.tx, req).map_err(|e| format!("plugin crashed or unreachable: {e}"))?;
-        read_frame(&mut self.rx).map_err(|e| format!("plugin crashed or sent bad data: {e}"))
+        write_frame(&mut self.tx, req).map_err(|e| format!("plugin crashed or unreachable: {e}{}", self.log_hint()))?;
+        read_frame(&mut self.rx).map_err(|e| format!("plugin crashed or sent bad data: {e}{}", self.log_hint()))
+    }
+
+    fn log_hint(&self) -> String {
+        format!(" (plugin log: {})", self.log.display())
     }
 }
 
@@ -84,6 +115,39 @@ impl Drop for Proc {
     }
 }
 
+/// How long a plugin may take to start, say Hello and accept the connection (a database that cannot be reached
+/// otherwise leaves "Connecting" hanging for ever).
+const HANDSHAKE: Duration = Duration::from_secs(30);
+
+/// Runs `f`; if it has not finished after `limit`, kills `child`, which unblocks any read `f` is stuck in.
+/// The bool says whether the deadline fired.
+fn with_deadline<T>(child: &Arc<Mutex<Child>>, limit: Duration, f: impl FnOnce() -> T) -> (T, bool) {
+    let (done, rx) = std::sync::mpsc::channel::<()>();
+    let (watched, fired) = (child.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let flag = fired.clone();
+    let dog = std::thread::spawn(move || {
+        if rx.recv_timeout(limit).is_err() && !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = watched.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        }
+    });
+    let out = f();
+    let _ = done.send(());
+    let _ = dog.join();
+    (out, fired.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// Accepts a plugin's reply to Hello only when it speaks a protocol this host supports.
+/// Returns `(protocol, id, name, fields)`.
+fn check_hello(r: Response) -> std::result::Result<(u32, String, String, Vec<WireField>), String> {
+    match r {
+        Response::Hello { protocol, id, name, fields } if (MIN_PROTOCOL..=PROTOCOL).contains(&protocol) => Ok((protocol, id, name, fields)),
+        Response::Hello { protocol, .. } => Err(format!("plugin speaks protocol {protocol}, this host needs {MIN_PROTOCOL}..={PROTOCOL}; update or reinstall the plugin")),
+        Response::Err(e) => Err(format!("plugin refused Hello: {e}")),
+        _ => Err("unexpected reply to Hello".into()),
+    }
+}
+
 /// Starts the executable and asks who it is. Used by the installer to validate a download
 /// before it is trusted. Returns `(id, display name, fields)`.
 pub fn probe(exe: &std::path::Path, timeout: Duration) -> std::result::Result<(String, String, Vec<WireField>), String> {
@@ -93,10 +157,9 @@ pub fn probe(exe: &std::path::Path, timeout: Duration) -> std::result::Result<(S
     // `Proc::drop` kills the child when the helper thread finishes; on timeout the thread is stuck in a
     // read, so the child is killed from here (which also unblocks that read).
     let handle = std::thread::spawn(move || {
-        let r = (|| match p.call(&Request::Hello)? {
-            Response::Hello { protocol, id, name, fields } if (MIN_PROTOCOL..=PROTOCOL).contains(&protocol) => Ok((id, name, fields)),
-            Response::Hello { protocol, .. } => Err(format!("plugin speaks protocol {protocol}, host needs {MIN_PROTOCOL}..={PROTOCOL}")),
-            _ => Err("unexpected reply to Hello".into()),
+        let r = (|| {
+            let (_, id, name, fields) = check_hello(p.call(&Request::Hello)?)?;
+            Ok((id, name, fields))
         })();
         let _ = tx.send(r);
     });
@@ -125,12 +188,20 @@ impl Driver for ProcessDriver {
     }
     fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>> {
         let mut p = Proc::start(&self.exe).map_err(|e| Error::Connect(format!("cannot start plugin {}: {e}", self.id)))?;
-        let protocol = match p.call(&Request::Hello) {
-            Ok(Response::Hello { protocol, .. }) => protocol,
-            _ => 0,
-        };
-        let (streams, browses) = (protocol >= 3, protocol >= 4);
-        match p.call(&Request::Connect(cfg.clone())).map_err(Error::Connect)? {
+        let child = p.child.clone();
+        // One deadline covers Hello and Connect: a plugin that hangs (or a database that never answers) is killed.
+        let (r, timed_out) = with_deadline(&child, HANDSHAKE, || -> Result<(u32, Response)> {
+            // Re-checked on every connect: the executable may have been replaced since install.
+            let (protocol, ..) = p.call(&Request::Hello).and_then(check_hello).map_err(|e| Error::Connect(format!("plugin {}: {e}", self.id)))?;
+            let reply = p.call(&Request::Connect(cfg.clone())).map_err(Error::Connect)?;
+            Ok((protocol, reply))
+        });
+        if timed_out {
+            return Err(Error::Connect(format!("plugin {} did not connect within {}s; is the server reachable?", self.id, HANDSHAKE.as_secs())));
+        }
+        let (protocol, reply) = r?;
+        let (streams, browses) = (protocol >= STREAM_PROTOCOL, protocol >= OBJECTS_PROTOCOL);
+        match reply {
             Response::Ok => Ok(Box::new(PluginConn { proc: p, streams, browses })),
             Response::Err(e) => Err(Error::Connect(e)),
             _ => Err(Error::Connect("unexpected reply from plugin".into())),
@@ -158,6 +229,14 @@ fn unexpected<T>() -> Result<T> {
 }
 
 impl Connection for PluginConn {
+    /// The protocol has no side channel, so Cancel ends the plugin process: the running statement stops at
+    /// once, and the connection must be reopened. (A statement-level cancel needs a protocol addition.)
+    fn canceller(&self) -> Option<Canceller> {
+        let child = self.proc.child.clone();
+        Some(Arc::new(move || {
+            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+        }))
+    }
     fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
         match self.call(Request::Execute { sql: sql.into(), limit: limit as u64 })? {
             Response::Result(r) => Ok(r),
@@ -210,5 +289,30 @@ impl Connection for PluginConn {
             Response::ForeignKeys(k) => Ok(k),
             _ => unexpected(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hello(protocol: u32) -> Response {
+        Response::Hello { protocol, id: "x".into(), name: "X".into(), fields: vec![] }
+    }
+
+    #[test]
+    fn hello_protocol_range_is_enforced() {
+        for v in [MIN_PROTOCOL, STREAM_PROTOCOL, OBJECTS_PROTOCOL, PROTOCOL] {
+            assert_eq!(check_hello(hello(v)).unwrap().0, v);
+        }
+        assert!(check_hello(hello(MIN_PROTOCOL - 1)).is_err());
+        assert!(check_hello(hello(99)).unwrap_err().contains("99"));
+        assert!(check_hello(Response::Ok).is_err());
+        assert!(check_hello(Response::Err("boom".into())).unwrap_err().contains("boom"));
+    }
+
+    #[test]
+    fn leak_reuses_strings() {
+        assert!(std::ptr::eq(leak("same"), leak("same")));
     }
 }

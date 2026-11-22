@@ -27,7 +27,7 @@ mod tests {
 
     #[test]
     fn caps_tables_and_finds_fks() {
-        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE a(id INTEGER PRIMARY KEY)", 1).unwrap();
         c.execute("CREATE TABLE b(id INTEGER PRIMARY KEY, a_id INTEGER REFERENCES a(id))", 1).unwrap();

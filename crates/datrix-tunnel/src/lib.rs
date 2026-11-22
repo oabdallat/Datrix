@@ -33,6 +33,14 @@ fn port(s: &str, what: &str) -> Result<u16, String> {
     s.trim().parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(|| format!("{what} must be a port number"))
 }
 
+/// The `-L` argument. IPv6 database hosts must be bracketed, or ssh reads their colons as separators.
+fn forward_spec(local_port: u16, db_host: &str, db_port: u16) -> String {
+    if db_host.contains(':') { format!("127.0.0.1:{local_port}:[{db_host}]:{db_port}") } else { format!("127.0.0.1:{local_port}:{db_host}:{db_port}") }
+}
+
+/// ssh prints this (at `-v`) once it is authenticated and every forward is established.
+const READY_MARKER: &str = "Entering interactive session";
+
 pub fn open(ssh_host: &str, ssh_port: u16, user: &str, key: Option<&str>, db_host: &str, db_port: u16) -> Result<Tunnel, String> {
     if !safe(ssh_host, &[':']) || !safe(db_host, &[':']) || (!user.is_empty() && !safe(user, &[])) {
         return Err("SSH host or user contains characters that are not allowed".into());
@@ -45,10 +53,10 @@ pub fn open(ssh_host: &str, ssh_port: u16, user: &str, key: Option<&str>, db_hos
     let local_port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|l| l.local_addr()).map_err(|e| e.to_string())?.port();
 
     let mut cmd = Command::new("ssh");
-    cmd.args(["-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new"])
+    cmd.args(["-v", "-N", "-T", "-o", "BatchMode=yes", "-o", "ExitOnForwardFailure=yes", "-o", "StrictHostKeyChecking=accept-new"])
         .args(["-o", "ConnectTimeout=15", "-o", "ServerAliveInterval=30", "-o", "ClearAllForwardings=no"])
         .arg("-L")
-        .arg(format!("127.0.0.1:{local_port}:{db_host}:{db_port}"))
+        .arg(forward_spec(local_port, db_host, db_port))
         .arg("-p")
         .arg(ssh_port.to_string());
     if let Some(k) = key {
@@ -65,16 +73,22 @@ pub fn open(ssh_host: &str, ssh_port: u16, user: &str, key: Option<&str>, db_hos
 
     // Keep draining stderr so ssh can never block on a full pipe; remember the tail for errors.
     let tail = Arc::new(Mutex::new(String::new()));
+    // Set by the reader when ssh itself reports the forward is up; a TCP connect alone proves nothing,
+    // since another local process could be listening on the port.
+    let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
     if let Some(mut err) = child.stderr.take() {
-        let tail = tail.clone();
+        let (tail, ready) = (tail.clone(), ready.clone());
         std::thread::spawn(move || {
             let mut buf = [0u8; 512];
             while let Ok(n) = err.read(&mut buf) {
                 if n == 0 {
                     break;
                 }
-                let mut t = tail.lock().unwrap();
+                let mut t = tail.lock().unwrap_or_else(|e| e.into_inner());
                 t.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if t.contains(READY_MARKER) {
+                    ready.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 if t.len() > 4096 {
                     let cut = t.len() - 4096;
                     let cut = (cut..t.len()).find(|i| t.is_char_boundary(*i)).unwrap_or(t.len());
@@ -90,10 +104,10 @@ pub fn open(ssh_host: &str, ssh_port: u16, user: &str, key: Option<&str>, db_hos
     loop {
         if let Ok(Some(status)) = tunnel.child.try_wait() {
             std::thread::sleep(Duration::from_millis(100)); // let the reader thread catch up
-            let msg = tail.lock().unwrap().trim().to_string();
+            let msg = errors_only(&tail.lock().unwrap_or_else(|e| e.into_inner()));
             return Err(format!("SSH tunnel failed ({status}): {}", if msg.is_empty() { "no output".into() } else { msg }));
         }
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
+        if ready.load(std::sync::atomic::Ordering::SeqCst) && TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_ok() {
             return Ok(tunnel);
         }
         if Instant::now() > deadline {
@@ -101,6 +115,14 @@ pub fn open(ssh_host: &str, ssh_port: u16, user: &str, key: Option<&str>, db_hos
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+/// ssh's `-v` chatter (`debug1: ...`) hidden, so an error shows what went wrong, not the handshake log.
+fn errors_only(tail: &str) -> String {
+    let lines: Vec<&str> = tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let real: Vec<&str> = lines.iter().copied().filter(|l| !l.starts_with("debug") && !l.starts_with("OpenSSH_")).collect();
+    let shown = if real.is_empty() { &lines[lines.len().saturating_sub(3)..] } else { &real[..] };
+    shown.join("\n")
 }
 
 /// Opens the tunnel described by `options` (if any) and rewrites `host`/`port`. Always strips `ssh_*`.
@@ -167,5 +189,19 @@ mod tests {
         drop(t);
         std::thread::sleep(Duration::from_millis(500));
         assert!(TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, o["port"].parse().unwrap())), Duration::from_millis(500)).is_err(), "tunnel must close on drop");
+    }
+
+    #[test]
+    fn forward_spec_brackets_ipv6() {
+        assert_eq!(forward_spec(5000, "db.example.com", 5432), "127.0.0.1:5000:db.example.com:5432");
+        assert_eq!(forward_spec(5000, "10.0.0.5", 5432), "127.0.0.1:5000:10.0.0.5:5432");
+        assert_eq!(forward_spec(5000, "::1", 5432), "127.0.0.1:5000:[::1]:5432");
+    }
+
+    #[test]
+    fn ssh_debug_noise_is_dropped_from_errors() {
+        let log = "OpenSSH_9.5\ndebug1: Reading configuration\nPermission denied (publickey).\n";
+        assert_eq!(errors_only(log), "Permission denied (publickey).");
+        assert!(!errors_only("debug1: a\ndebug1: b\ndebug1: c\ndebug1: d").is_empty());
     }
 }

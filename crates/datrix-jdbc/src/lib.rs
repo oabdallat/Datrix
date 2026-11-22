@@ -7,6 +7,19 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Environment variables passed on to the Java sidecar (everything else is dropped).
+const ENV_ALLOW: &[&str] = &[
+    "SystemRoot", "windir", "PATH", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME",
+    "JAVA_HOME", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "KRB5CCNAME", "KRB5_CONFIG", "KRB5_KTNAME", "KRB5_CLIENT_KTNAME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "TNS_ADMIN", "LANG", "LC_ALL", "LD_LIBRARY_PATH", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+];
+
+/// Longest reply line accepted from the sidecar (a row with huge cells); more is an error, not an allocation.
+const MAX_LINE: u64 = 64 * 1024 * 1024;
+
+/// How long the sidecar may take to open the database connection.
+const CONNECT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(45);
+
 const SIDECAR_SRC: &str = include_str!("../sidecar/Sidecar.java");
 /// The sidecar compiled by build.rs; empty when the build machine had no JDK.
 const SIDECAR_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sidecar.jar"));
@@ -29,6 +42,14 @@ impl Driver for JdbcDriver {
         std::fs::create_dir_all(&dir).map_err(|e| Error::Connect(e.to_string()))?;
         let java = java_exe(o("java"));
         let mut cmd = Command::new(&java);
+        // Only what a JVM needs: tokens and cloud credentials from the user's environment must not reach the
+        // JDBC driver (third-party code, run with the database password in hand).
+        cmd.env_clear();
+        for k in ENV_ALLOW {
+            if let Some(v) = std::env::var_os(k) {
+                cmd.env(k, v);
+            }
+        }
         // Precompiled: a Java runtime is enough. Otherwise `java Sidecar.java` compiles it, which needs a JDK.
         let precompiled = !SIDECAR_JAR.is_empty();
         let target = if precompiled { dir.join("Sidecar.jar") } else { dir.join("Sidecar.java") };
@@ -49,14 +70,31 @@ impl Driver for JdbcDriver {
         })?;
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut conn = Jdbc { child, stdin: Arc::new(Mutex::new(stdin)), stdout };
+        let mut conn = Jdbc { child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)), stdout };
         // Credentials travel over stdin, never on the command line.
         let stopped = |e: std::io::Error| {
             let hint = if precompiled { "Is `java` version 11 or newer?" } else { "This build runs the sidecar from source, which needs a full JDK 11+ (a JRE is not enough)." };
             Error::Connect(format!("The Java sidecar stopped before connecting. {hint} ({e})"))
         };
-        conn.send(&["CONNECT", o("url"), o("user"), o("password"), o("driver_class"), o("jars")]).map_err(stopped)?;
-        let reply = conn.recv().map_err(stopped)?;
+        // An unreachable database host otherwise leaves the sidecar (and "Connecting") waiting for ever: kill it after the deadline.
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let (watched, fired) = (conn.child.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+        let flag = fired.clone();
+        let dog = std::thread::spawn(move || {
+            if rx.recv_timeout(CONNECT_DEADLINE).is_err() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                let _ = watched.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            }
+        });
+        let reply = conn
+            .send(&["CONNECT", o("url"), o("user"), o("password"), o("driver_class"), o("jars")])
+            .and_then(|_| conn.recv());
+        let _ = done.send(());
+        let _ = dog.join();
+        if fired.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(Error::Connect(format!("The database did not answer within {}s (is the host reachable?)", CONNECT_DEADLINE.as_secs())));
+        }
+        let reply = reply.map_err(stopped)?;
         match reply[0].as_str() {
             "OK" => Ok(Box::new(conn)),
             _ => Err(Error::Connect(reply.get(1).cloned().unwrap_or_else(|| "unknown error".into()))),
@@ -85,7 +123,7 @@ fn dirs_dir() -> Option<std::path::PathBuf> {
 }
 
 struct Jdbc {
-    child: Child,
+    child: Arc<Mutex<Child>>,
     /// Shared so the canceller can write `CANCEL` while a worker thread is blocked reading rows.
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
@@ -132,8 +170,12 @@ impl Jdbc {
 
     fn recv(&mut self) -> std::io::Result<Vec<String>> {
         let mut line = String::new();
-        if self.stdout.read_line(&mut line)? == 0 {
+        let n = std::io::Read::take(&mut self.stdout, MAX_LINE + 1).read_line(&mut line)?;
+        if n == 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "JDBC sidecar exited"));
+        }
+        if n as u64 > MAX_LINE {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "the JDBC sidecar sent a line longer than 64 MB"));
         }
         let line = line.trim_end_matches(['\n', '\r']);
         // NULL cells become the sentinel "\u{0}" so callers can tell them from empty strings.
@@ -241,8 +283,9 @@ impl Connection for Jdbc {
 impl Drop for Jdbc {
     fn drop(&mut self) {
         let _ = self.send(&["QUIT"]);
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        let mut c = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = c.kill();
+        let _ = c.wait();
     }
 }
 

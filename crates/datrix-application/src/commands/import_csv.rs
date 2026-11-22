@@ -10,17 +10,31 @@ const BATCH_BYTES: usize = 200 * 1024; // stays far below SQLite's 1 MB statemen
 pub struct Parsed {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<String>>,
+    /// `(row, column)` of fields written as `""`: an empty string, not NULL. Every other empty field is NULL.
+    pub quoted_empty: std::collections::HashSet<(usize, usize)>,
 }
 
 /// RFC 4180 with delimiter sniffing (`,` `;` or tab, from the header line). Quoted fields may hold
 /// delimiters, quotes (`""`) and newlines. Ragged rows are errors; blank lines are skipped.
 pub fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
+    parse_csv_cells(text).map(|(rows, _)| rows)
+}
+
+/// Rows plus the `(row, column)` of every quoted empty field.
+pub type CsvCells = (Vec<Vec<String>>, std::collections::HashSet<(usize, usize)>);
+
+/// Like [`parse_csv`], also returning which `(row, column)` fields were quoted and empty.
+pub fn parse_csv_cells(text: &str) -> Result<CsvCells, String> {
+    let mut quoted_empty = std::collections::HashSet::new();
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let header = text.lines().next().unwrap_or("");
     let delim = [',', ';', '\t'].into_iter().max_by_key(|d| header.matches(*d).count()).unwrap_or(',');
     let (mut rows, mut row, mut field) = (vec![], vec![], String::new());
     let (mut quoted, mut was_quoted, mut chars) = (false, false, text.chars().peekable());
-    let end_row = |row: &mut Vec<String>, field: &mut String, was_quoted: &mut bool, rows: &mut Vec<Vec<String>>| {
+    let end_row = |row: &mut Vec<String>, field: &mut String, was_quoted: &mut bool, rows: &mut Vec<Vec<String>>, qe: &mut std::collections::HashSet<(usize, usize)>| {
+        if *was_quoted && field.is_empty() {
+            qe.insert((rows.len(), row.len()));
+        }
         row.push(std::mem::take(field));
         let blank = row.len() == 1 && row[0].is_empty() && !*was_quoted;
         *was_quoted = false;
@@ -38,9 +52,15 @@ pub fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
             ('"', true) => quoted = false,
             ('"', false) if field.is_empty() => (quoted, was_quoted) = (true, true),
             (c, true) => field.push(c),
-            (c, false) if c == delim => row.push(std::mem::take(&mut field)),
+            (c, false) if c == delim => {
+                if was_quoted && field.is_empty() {
+                    quoted_empty.insert((rows.len(), row.len()));
+                }
+                was_quoted = false;
+                row.push(std::mem::take(&mut field));
+            }
             ('\r', false) if chars.peek() == Some(&'\n') => {}
-            ('\n' | '\r', false) => end_row(&mut row, &mut field, &mut was_quoted, &mut rows),
+            ('\n' | '\r', false) => end_row(&mut row, &mut field, &mut was_quoted, &mut rows, &mut quoted_empty),
             (c, false) => field.push(c),
         }
     }
@@ -48,9 +68,9 @@ pub fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
         return Err("unterminated quote in CSV".into());
     }
     if !field.is_empty() || !row.is_empty() || was_quoted {
-        end_row(&mut row, &mut field, &mut was_quoted, &mut rows);
+        end_row(&mut row, &mut field, &mut was_quoted, &mut rows, &mut quoted_empty);
     }
-    Ok(rows)
+    Ok((rows, quoted_empty))
 }
 
 /// Header names must match table columns (case-insensitively); returns the table's own spellings.
@@ -68,7 +88,7 @@ pub fn map_columns(header: &[String], table_cols: &[String]) -> Result<Vec<Strin
 }
 
 pub fn parse_for_table(text: &str, table_cols: &[String]) -> Result<Parsed, String> {
-    let mut rows = parse_csv(text)?;
+    let (mut rows, quoted) = parse_csv_cells(text)?;
     if rows.is_empty() {
         return Err("the file is empty".into());
     }
@@ -77,32 +97,75 @@ pub fn parse_for_table(text: &str, table_cols: &[String]) -> Result<Parsed, Stri
     if let Some(i) = rows.iter().position(|r| r.len() != columns.len()) {
         return Err(format!("row {} has {} fields, expected {}", i + 2, rows[i].len(), columns.len()));
     }
-    Ok(Parsed { columns, rows })
+    // Row 0 was the header: shift the data rows' indexes down by one.
+    let quoted_empty = quoted.into_iter().filter(|(r, _)| *r > 0).map(|(r, c)| (r - 1, c)).collect();
+    Ok(Parsed { columns, rows, quoted_empty })
 }
 
-/// Empty fields become NULL; everything else is a quoted literal the database converts to the column type.
-fn insert_batch(table: &str, cols: &[String], rows: &[Vec<String>], d: Dialect) -> String {
+/// Empty fields become NULL, except `""` which is an empty string; everything else is a quoted literal
+/// the database converts to the column type. `first` is the index of `rows[0]` in the whole file.
+fn insert_batch(table: &str, cols: &[String], rows: &[Vec<String>], first: usize, quoted_empty: &std::collections::HashSet<(usize, usize)>, d: Dialect) -> String {
     let names = cols.iter().map(|c| d.quote_ident(c)).collect::<Vec<_>>().join(", ");
     let values = rows
         .iter()
-        .map(|r| format!("({})", r.iter().map(|v| if v.is_empty() { "NULL".to_string() } else { d.quote_str(v) }).collect::<Vec<_>>().join(", ")))
+        .enumerate()
+        .map(|(n, r)| {
+            let cells = r.iter().enumerate().map(|(c, v)| if v.is_empty() && !quoted_empty.contains(&(first + n, c)) { "NULL".to_string() } else { d.quote_str(v) });
+            format!("({})", cells.collect::<Vec<_>>().join(", "))
+        })
         .collect::<Vec<_>>()
         .join(", ");
     format!("INSERT INTO {} ({names}) VALUES {values}", d.quote_table(table))
 }
 
-/// Inserts everything inside one transaction when the driver supports it; on any error the
-/// transaction is rolled back. Returns the row count. `atomic` is false if BEGIN was refused.
-pub fn run(conn: &mut dyn Connection, table: &str, p: &Parsed, d: Dialect) -> Result<(usize, bool), String> {
-    tracing::info!(table, rows = p.rows.len(), "csv import");
-    let atomic = conn.execute("BEGIN", 1).is_ok();
+/// How an import protects itself: its own transaction, or a savepoint inside the one the user already
+/// has open (so their earlier uncommitted work is neither committed nor rolled back by the import).
+struct Guard {
+    begin: &'static str,
+    commit: Option<&'static str>,
+    rollback: &'static str,
+}
+
+fn guard(in_user_tx: bool, d: Dialect) -> Guard {
+    match (in_user_tx, d) {
+        (false, Dialect::SqlServer) => Guard { begin: "BEGIN TRANSACTION", commit: Some("COMMIT"), rollback: "ROLLBACK" },
+        (false, _) => Guard { begin: "BEGIN", commit: Some("COMMIT"), rollback: "ROLLBACK" },
+        (true, Dialect::SqlServer) => Guard { begin: "SAVE TRANSACTION datrix_import", commit: None, rollback: "ROLLBACK TRANSACTION datrix_import" },
+        (true, Dialect::Fetch) => Guard { begin: "SAVEPOINT datrix_import", commit: None, rollback: "ROLLBACK TO SAVEPOINT datrix_import" },
+        (true, _) => Guard { begin: "SAVEPOINT datrix_import", commit: Some("RELEASE SAVEPOINT datrix_import"), rollback: "ROLLBACK TO SAVEPOINT datrix_import" },
+    }
+}
+
+/// Can a failed insert into `table` be undone? BEGIN succeeds on every MySQL engine, but only
+/// InnoDB/NDB tables actually roll back (MyISAM, MEMORY, ARCHIVE keep what was inserted).
+fn rolls_back(conn: &mut dyn Connection, table: &str, d: Dialect) -> bool {
+    if d != Dialect::MySql {
+        return true;
+    }
+    let q = format!("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {}", d.quote_str(table));
+    match conn.execute(&q, 1).ok().and_then(|rs| rs.rows.into_iter().next()).and_then(|r| r.into_iter().next()) {
+        Some(datrix_core::Value::Text(engine)) => matches!(engine.to_ascii_uppercase().as_str(), "INNODB" | "NDB" | "NDBCLUSTER"),
+        _ => true, // cannot tell: assume the common case
+    }
+}
+
+/// Inserts everything inside one transaction when the driver supports it (a savepoint when the user
+/// already has a transaction open); on any error that is rolled back. Returns the row count and whether
+/// the import was all-or-nothing. When it is not, a failure says how many rows were kept.
+pub fn run(conn: &mut dyn Connection, table: &str, p: &Parsed, d: Dialect, in_user_tx: bool) -> Result<(usize, bool), String> {
+    tracing::info!(table, rows = p.rows.len(), in_user_tx, "csv import");
+    let g = guard(in_user_tx, d);
+    let began = conn.execute(g.begin, 1).is_ok();
+    let atomic = began && rolls_back(conn, table, d);
+    let mut done = 0;
     let result = (|| {
         let (mut start, mut bytes) = (0, 0);
         for i in 0..=p.rows.len() {
             let full = i == p.rows.len() || i - start >= BATCH_ROWS || bytes >= BATCH_BYTES;
             if full && i > start {
-                let sql = insert_batch(table, &p.columns, &p.rows[start..i], d);
+                let sql = insert_batch(table, &p.columns, &p.rows[start..i], start, &p.quoted_empty, d);
                 conn.execute(&sql, 1).map_err(|e| format!("rows {}-{}: {e}", start + 2, i + 1))?;
+                done = i;
                 (start, bytes) = (i, 0);
             }
             if let Some(r) = p.rows.get(i) {
@@ -111,14 +174,22 @@ pub fn run(conn: &mut dyn Connection, table: &str, p: &Parsed, d: Dialect) -> Re
         }
         Ok(p.rows.len())
     })();
-    if atomic {
-        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        if let Err(e) = conn.execute(end, 1)
-            && result.is_ok() {
+    match result {
+        Ok(n) => {
+            if let (true, Some(end)) = (began, g.commit)
+                && let Err(e) = conn.execute(end, 1)
+            {
                 return Err(format!("commit failed: {e}"));
             }
+            Ok((n, atomic))
+        }
+        Err(e) => {
+            if began && let Err(re) = conn.execute(g.rollback, 1) {
+                return Err(format!("{e}. Rolling back also failed ({re}): the transaction may still be open and {done} rows may have been kept"));
+            }
+            Err(if atomic { e } else { format!("{e}. Nothing could be rolled back: rows inserted before the error were kept (at least {done} from earlier batches)") })
+        }
     }
-    result.map(|n| (n, atomic))
 }
 
 #[cfg(test)]
@@ -158,19 +229,19 @@ mod tests {
             ..Default::default()
         };
         let p = parse_for_table(&crate::queries::export_result::csv(&rs), &cols(&["id", "name"])).unwrap();
-        assert_eq!(run(c, table, &p, bs).unwrap().0, 2);
+        assert_eq!(run(c, table, &p, bs, false).unwrap().0, 2);
         let got = c.execute(&format!("SELECT name FROM {table} ORDER BY id"), 10).unwrap();
         assert_eq!(got.rows[0][0], Value::Text(tricky.into()));
         assert_eq!(got.rows[1][0], Value::Null);
         // A failing batch rolls everything back.
-        let bad = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["10".into(), "ok".into()], vec!["1".into(), "dup".into()]] };
-        assert!(run(c, table, &bad, bs).is_err());
+        let bad = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["10".into(), "ok".into()], vec!["1".into(), "dup".into()]], quoted_empty: Default::default() };
+        assert!(run(c, table, &bad, bs, false).is_err());
         assert_eq!(c.execute(&format!("SELECT * FROM {table}"), 10).unwrap().rows.len(), 2);
     }
 
     #[test]
     fn sqlite_roundtrip_and_rollback() {
-        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)", 1).unwrap();
         roundtrip(c.as_mut(), "t", Dialect::Ansi);
@@ -217,5 +288,63 @@ mod tests {
             assert_eq!(got.rows, vec![vec![Value::Text("O'Neil \\ x".into())]]);
             c.execute("DROP TABLE imp_t", 1).unwrap();
         }
+    }
+
+    fn mem() -> Box<dyn Connection> {
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+        datrix_sqlite::SqliteDriver.connect(&cfg).unwrap()
+    }
+
+    #[test]
+    fn quoted_empty_is_an_empty_string_unquoted_is_null() {
+        let mut c = mem();
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT)", 1).unwrap();
+        let p = parse_for_table("id,a,b\n1,\"\",\n2,x,\"\"\n", &cols(&["id", "a", "b"])).unwrap();
+        assert_eq!(run(c.as_mut(), "t", &p, Dialect::Ansi, false).unwrap(), (2, true));
+        let rs = c.execute("SELECT a, b FROM t ORDER BY id", 10).unwrap();
+        assert_eq!(rs.rows[0], vec![Value::Text(String::new()), Value::Null]);
+        assert_eq!(rs.rows[1], vec![Value::Text("x".into()), Value::Text(String::new())]);
+    }
+
+    #[test]
+    fn export_then_import_keeps_null_and_empty_apart() {
+        let rs = ResultSet { columns: vec!["id".into(), "b".into()], rows: vec![vec![Value::Int(1), Value::Null], vec![Value::Int(2), Value::Text(String::new())]], ..Default::default() };
+        let p = parse_for_table(&crate::queries::export_result::csv(&rs), &cols(&["id", "b"])).unwrap();
+        let mut c = mem();
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT)", 1).unwrap();
+        run(c.as_mut(), "t", &p, Dialect::Ansi, false).unwrap();
+        let got = c.execute("SELECT b FROM t ORDER BY id", 10).unwrap();
+        assert_eq!((&got.rows[0][0], &got.rows[1][0]), (&Value::Null, &Value::Text(String::new())));
+    }
+
+    #[test]
+    fn import_inside_a_user_transaction_keeps_their_work() {
+        let mut c = mem();
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)", 1).unwrap();
+        c.execute("BEGIN", 1).unwrap();
+        c.execute("INSERT INTO t VALUES (100, 'mine')", 1).unwrap();
+        let ok = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["1".into(), "a".into()]], quoted_empty: Default::default() };
+        assert_eq!(run(c.as_mut(), "t", &ok, Dialect::Ansi, true).unwrap(), (1, true));
+        // A failing import rolls back only itself.
+        let bad = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["2".into(), "b".into()], vec!["1".into(), "dup".into()]], quoted_empty: Default::default() };
+        assert!(run(c.as_mut(), "t", &bad, Dialect::Ansi, true).is_err());
+        assert_eq!(c.execute("SELECT count(*) FROM t", 1).unwrap().rows[0][0], Value::Int(2), "user row and first import survive");
+        // The user's transaction is still open: rolling it back removes everything, committing was never done for them.
+        c.execute("ROLLBACK", 1).unwrap();
+        assert_eq!(c.execute("SELECT count(*) FROM t", 1).unwrap().rows[0][0], Value::Int(0));
+    }
+
+    /// A failed import must say plainly when rows were kept (MyISAM cannot roll back).
+    #[test]
+    fn live_myisam_reports_kept_rows() {
+        let Some(cfg) = live_cfg("mysql", "DATRIX_TEST_MYSQL", "root") else { return };
+        let mut c = datrix_mysql::MysqlDriver.connect(&cfg).unwrap();
+        c.execute("DROP TABLE IF EXISTS imp_my", 1).unwrap();
+        c.execute("CREATE TABLE imp_my(id int primary key, name text) ENGINE=MyISAM", 1).unwrap();
+        let bad = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["1".into(), "a".into()], vec!["1".into(), "dup".into()]], quoted_empty: Default::default() };
+        let e = run(c.as_mut(), "imp_my", &bad, Dialect::MySql, false).unwrap_err();
+        assert!(e.contains("rolled back") && e.contains("kept"), "{e}");
+        assert_eq!(c.execute("SELECT count(*) FROM imp_my", 1).unwrap().rows[0][0], Value::Int(1), "MyISAM kept the first row");
+        c.execute("DROP TABLE imp_my", 1).unwrap();
     }
 }

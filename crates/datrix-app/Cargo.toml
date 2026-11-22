@@ -1,15 +1,16 @@
 [package]
 name = "datrix-app"
-version = "0.1.0"
+version.workspace = true
+license.workspace = true
 edition = "2024"
 
 [dependencies]
-datrix-application = { version = "0.1.0", path = "../datrix-application" }
-datrix-core = { version = "0.1.0", path = "../datrix-core" }
-datrix-tunnel = { version = "0.1.0", path = "../datrix-tunnel" }
-datrix-plugins = { version = "0.1.0", path = "../datrix-plugins" }
-datrix-sqlite = { version = "0.1.0", path = "../datrix-sqlite" }
-datrix-store = { version = "0.1.0", path = "../datrix-store" }
+datrix-application = { version = "0.0.1", path = "../datrix-application" }
+datrix-core = { version = "0.0.1", path = "../datrix-core" }
+datrix-tunnel = { version = "0.0.1", path = "../datrix-tunnel" }
+datrix-plugins = { version = "0.0.1", path = "../datrix-plugins" }
+datrix-sqlite = { version = "0.0.1", path = "../datrix-sqlite" }
+datrix-store = { version = "0.0.1", path = "../datrix-store" }
 iced = { version = "0.14.0", features = ["highlighter", "tokio", "canvas", "svg"] }
 rfd = "0.18.0"
 tokio = { version = "1.54.1", features = ["rt", "sync"] }

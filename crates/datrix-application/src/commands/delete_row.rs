@@ -1,6 +1,6 @@
 //! Delete one keyed row.
 
-use super::{run_one, where_pk};
+use super::{ensure_one_row, run_one, where_pk};
 use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet};
 
@@ -9,7 +9,9 @@ pub fn sql(table: &str, rows: &ResultSet, pks: &[&str], row: usize, d: Dialect) 
 }
 
 pub fn execute(conn: &mut dyn Connection, d: Dialect, table: &str, rows: &ResultSet, pks: &[&str], row: usize) -> Result<()> {
-    run_one(conn, &sql(table, rows, pks, row, d)?)
+    let sql = sql(table, rows, pks, row, d)?;
+    ensure_one_row(conn, d, table, &where_pk(rows, pks, row, d)?)?;
+    run_one(conn, &sql)
 }
 
 #[cfg(test)]
@@ -19,7 +21,7 @@ mod tests {
 
     #[test]
     fn deletes_only_the_keyed_row() {
-        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)", 10).unwrap();
         c.execute("INSERT INTO t VALUES (1,'a'),(2,'b')", 10).unwrap();

@@ -1,6 +1,6 @@
 //! Change one cell of a keyed row.
 
-use super::{run_one, where_pk};
+use super::{ensure_one_row, run_one, where_pk};
 use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet};
 
@@ -22,7 +22,9 @@ pub fn sql(c: &EditCell, d: Dialect) -> Result<String> {
 }
 
 pub fn execute(conn: &mut dyn Connection, d: Dialect, c: &EditCell) -> Result<()> {
-    run_one(conn, &sql(c, d)?)
+    let sql = sql(c, d)?;
+    ensure_one_row(conn, d, c.table, &where_pk(c.rows, c.pks, c.row, d)?)?;
+    run_one(conn, &sql)
 }
 
 #[cfg(test)]
@@ -51,7 +53,7 @@ mod tests {
 
     #[test]
     fn roundtrips_hostile_text_on_sqlite() {
-        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: Default::default() };
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)", 10).unwrap();
         c.execute("INSERT INTO t VALUES (1,'a'),(2,'b')", 10).unwrap();
@@ -61,5 +63,19 @@ mod tests {
         execute(c.as_mut(), Dialect::Ansi, &e).unwrap();
         let rs = c.execute("SELECT name FROM t ORDER BY id", 10).unwrap();
         assert_eq!(rs.rows, vec![vec![Value::Text("a".into())], vec![Value::Text(evil.into())]]);
+    }
+
+    #[test]
+    fn non_unique_key_changes_nothing() {
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+        let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
+        c.execute("CREATE TABLE t(k INT, v TEXT)", 1).unwrap();
+        c.execute("INSERT INTO t VALUES (1,'a'),(1,'b')", 1).unwrap();
+        let rs = c.execute("SELECT * FROM t", 10).unwrap();
+        let e = EditCell { table: "t", rows: &rs, pks: &["k"], row: 0, col: 1, new: Some("X") };
+        let err = execute(c.as_mut(), Dialect::Ansi, &e).unwrap_err().to_string();
+        assert!(err.contains("2 rows") && err.contains("nothing was changed"), "{err}");
+        let after = c.execute("SELECT v FROM t ORDER BY v", 10).unwrap();
+        assert_eq!((&after.rows[0][0], &after.rows[1][0]), (&Value::Text("a".into()), &Value::Text("b".into())), "no row was modified");
     }
 }

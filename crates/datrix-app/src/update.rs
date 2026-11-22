@@ -16,6 +16,12 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, msg: Msg) -> Task<Msg> {
+        let t = self.update_inner(msg);
+        crate::set_dragging(self.split.is_some() || self.side_drag.is_some() || self.col_drag.is_some() || self.drag.is_some());
+        t
+    }
+
+    fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         if matches!(
             msg,
             Msg::ShowPlugins | Msg::NewConn | Msg::EditConn(_) | Msg::Connect(_) | Msg::OpenTable(..) | Msg::SelectTab(_) | Msg::NewTab
@@ -60,14 +66,25 @@ impl App {
             }
             Msg::Refresh => {
                 let id = self.active;
-                let sql = self.active_tab().sql.clone();
-                self.run_in_tab(id, sql)
+                self.rerun(id)
             }
             Msg::WinDrag => iced::window::oldest().and_then(iced::window::drag),
             Msg::WinMin => iced::window::oldest().and_then(|id| iced::window::minimize(id, true)),
             Msg::WinMax => iced::window::oldest().and_then(iced::window::toggle_maximize),
-            Msg::WinClose => iced::window::oldest().and_then(iced::window::close),
+            Msg::WinClose => {
+                let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
+                if pending.is_empty() {
+                    return self.update(Msg::WinCloseNow);
+                }
+                self.update(Msg::Ask(
+                    format!("{} has uncommitted changes. Quitting rolls them back. Cancel, then use Commit in the toolbar to keep them.", pending.join(", ")),
+                    "Roll back and quit",
+                    Box::new(Msg::WinCloseNow),
+                ))
+            }
+            Msg::WinCloseNow => iced::window::oldest().and_then(iced::window::close),
             Msg::SplitStart => {
+                self.cursor = crate::cursor_now();
                 self.split = Some((self.cursor.y, self.editor_h));
                 Task::none()
             }
@@ -213,6 +230,7 @@ impl App {
             }
             Msg::RowDown(key) => {
                 self.menu = None;
+                self.cursor = crate::cursor_now();
                 self.drag = Some(Drag { key, start: self.cursor, live: false });
                 Task::none()
             }
@@ -243,6 +261,7 @@ impl App {
             }
             Msg::MenuOpen(t) => {
                 self.drag = None;
+                self.cursor = crate::cursor_now();
                 self.menu = Some(Menu { target: t, at: self.cursor, sub: None });
                 Task::none()
             }
@@ -256,7 +275,12 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::Ask(text, ok, then) => {
+            Msg::Ask(mut text, ok, then) => {
+                if let Msg::DeleteConn(n) = &*then
+                    && !self.pending_sessions(n).is_empty()
+                {
+                    text.push_str(" It has uncommitted changes, which will be rolled back.");
+                }
                 self.menu = None;
                 self.confirm = Some(Confirm { text, ok, then: *then });
                 Task::none()
@@ -404,12 +428,14 @@ impl App {
                 Task::none()
             }
             Msg::SideStart => {
+                self.cursor = crate::cursor_now();
                 self.side_drag = Some((self.cursor.x, self.side_w));
                 Task::none()
             }
             Msg::ColStart(c) => {
                 let id = self.active;
                 let w = self.tab(id).and_then(|t| t.widths.get(c).copied()).unwrap_or(100.0);
+                self.cursor = crate::cursor_now();
                 self.col_drag = Some((c, self.cursor.x, w));
                 Task::none()
             }
@@ -463,6 +489,10 @@ impl App {
                 let Some(t) = self.tab(id) else { return Task::none() };
                 t.queue.clear();
                 t.script = None;
+                // Typed SQL is no longer the table browse: editing keys would come from the wrong table.
+                t.table = None;
+                t.editing = None;
+                t.inserting = None;
                 // The selection if there is one, else the statement under the cursor.
                 let text = t.editor.text();
                 let cur = t.editor.cursor().position;
@@ -492,6 +522,9 @@ impl App {
                 let text = t.editor.selection().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.editor.text());
                 let mut list: std::collections::VecDeque<String> = sqlsplit::statements(&text).into_iter().map(|(a, b)| text[a..b].to_string()).collect();
                 let Some(first) = list.pop_front() else { return Task::none() };
+                t.table = None;
+                t.editing = None;
+                t.inserting = None;
                 t.script = (!list.is_empty()).then_some((0, list.len() + 1));
                 t.queue = list;
                 self.run_in_tab(id, first)
@@ -570,7 +603,8 @@ impl App {
                                     (rs.affected, rs.elapsed_ms, rs.truncated) = (end.affected, end.elapsed_ms, truncated);
                                 }
                                 t.can_more = truncated && !cancelled && n < MAX_ROWS && fetch_more::pageable(&t.sql);
-                                if end.affected.is_some() {
+                                // Only a schema change needs the (expensive) metadata crawl; plain DML does not.
+                                if end.affected.is_some() && sqlsplit::changes_schema(&t.sql) {
                                     refresh = t.session.clone();
                                 }
                                 if let Some((done, total)) = t.script {
@@ -740,9 +774,7 @@ impl App {
             Msg::Connect(name) => {
                 if self.session(&name).is_some() {
                     let id = self.active;
-                    if let Some(t) = self.tab(id) {
-                        t.session = Some(name);
-                    }
+                    self.bind_session(id, &name);
                     return Task::none();
                 }
                 let Some(mut cfg) = self.saved_of(&name).cloned() else { return Task::none() };
@@ -770,6 +802,7 @@ impl App {
                 if !self.connecting.insert(name.clone()) {
                     return Task::none();
                 }
+                self.connect_tab.insert(name.clone(), self.active);
                 self.status = format!("Connecting to {name}...");
                 let reg = self.registry.clone();
                 Task::perform(
@@ -780,20 +813,27 @@ impl App {
                         let mut c = reg.connect(&full).map_err(|e| e.to_string())?;
                         let cancel = c.canceller();
                         let tables = c.tables().map_err(|e| e.to_string())?;
-                        let objects = c.objects().unwrap_or_default(); // best effort: the tree just stays flat
-                        Ok((ConnBox(Arc::new(Mutex::new(c)), cancel), tables, objects, Hold(t.map(Arc::new))))
+                        let objects = objects_or_note(c.as_mut());
+                        let generic = full.driver == "odbc" || (full.driver == "jdbc" && jdbc_preset("jdbc", &full.options).is_none());
+                        let dialect = if generic { probe_dialect(c.as_mut()) } else { None };
+                        Ok((ConnBox(Arc::new(Mutex::new(c)), cancel), tables, objects, Hold(t.map(Arc::new)), dialect))
                     }),
                     move |r| Msg::Connected(name.clone(), r),
                 )
             }
             Msg::Connected(name, r) => {
                 self.connecting.remove(&name);
+                let asker = self.connect_tab.remove(&name);
                 match r {
-                    Ok((c, tables, objects, tunnel)) => {
+                    Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
                         self.status = format!("Connected to {name} · {} tables", tables.len());
+                        if let Some(n) = objects_note {
+                            self.status.push_str(&format!(" · {n}"));
+                        }
                         self.shut_conns.remove(&name);
                         self.sessions.push(Session {
                             name: name.clone(),
+                            dialect,
                             conn: c.0,
                             cancel: c.1,
                             _tunnel: tunnel,
@@ -805,9 +845,8 @@ impl App {
                             manual: false,
                             pending: false,
                         });
-                        let id = self.active;
-                        if let Some(t) = self.tab(id) {
-                            t.session = Some(name);
+                        if let Some(id) = asker {
+                            self.bind_session(id, &name);
                         }
                     }
                     Err(e) => self.status = format!("Connection to {name} failed: {e}"),
@@ -815,6 +854,16 @@ impl App {
                 Task::none()
             }
             Msg::Disconnect(name) => {
+                if self.pending_sessions(&name).is_empty() {
+                    return self.update(Msg::DisconnectNow(name));
+                }
+                self.update(Msg::Ask(
+                    format!("{name} has uncommitted changes. Disconnecting rolls them back. Cancel, then use Commit in the toolbar to keep them."),
+                    "Roll back and disconnect",
+                    Box::new(Msg::DisconnectNow(name)),
+                ))
+            }
+            Msg::DisconnectNow(name) => {
                 let nested = format!("{name} / ");
                 let gone: Vec<String> = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&nested)).map(|s| s.name.clone()).collect();
                 self.sessions.retain(|s| !gone.contains(&s.name));
@@ -832,8 +881,15 @@ impl App {
                 self.status = format!("Disconnected from {name}");
                 Task::none()
             }
+            Msg::Refreshed(name, Err(e)) => {
+                self.status = format!("Could not refresh {name}: {e}");
+                Task::none()
+            }
             Msg::Refreshed(name, r) => {
-                if let (Ok((tables, objects)), Some(s)) = (r, self.sessions.iter_mut().find(|s| s.name == name)) {
+                if let (Ok((tables, objects, note)), Some(s)) = (r, self.sessions.iter_mut().find(|s| s.name == name)) {
+                    if let Some(n) = note {
+                        self.status = n;
+                    }
                     s.tables = tables;
                     s.objects = objects;
                     s.cols.clear();
@@ -949,6 +1005,8 @@ impl App {
                     after: None,
                     ssh_on: false,
                     ui: FormUi::default(),
+                    pw_note: None,
+                    clear_pw: false,
                 });
                 Task::batch([iced::widget::operation::focus(crate::view::DRIVER_SEARCH), self.ensure_catalog()])
             }
@@ -1023,7 +1081,11 @@ impl App {
                 let fields = self.fields_for(&cfg.driver, &cfg.options);
                 // A missing driver still opens the form: it shows the install prompt, and the
                 // fields (and saved password) fill in once the driver is installed.
-                let full = self.store.as_ref().and_then(|s| s.resolve(&cfg, &fields).ok()).unwrap_or_else(|| cfg.clone());
+                let (full, pw_note) = match self.store.as_ref().map(|s| s.resolve(&cfg, &fields)) {
+                    Some(Ok(c)) => (c, None),
+                    Some(Err(e)) => (cfg.clone(), Some(format!("Saved password unavailable ({e}). Leave it blank to keep it."))),
+                    None => (cfg.clone(), None),
+                };
                 self.plugins.open = false;
                 let need_install = self.driver_missing(&cfg.driver, &cfg.options);
                 let ssh_on = full.options.get("ssh_host").is_some_and(|h| !h.trim().is_empty());
@@ -1040,6 +1102,8 @@ impl App {
                     after: None,
                     ssh_on,
                     ui: FormUi::default(),
+                    pw_note,
+                    clear_pw: false,
                 });
                 Task::batch([iced::widget::operation::focus(CONN_NAME), self.ensure_catalog()])
             }
@@ -1054,7 +1118,7 @@ impl App {
                 self.saved.retain(|c| c.name != name);
                 self.layout.forget_conn(&name);
                 self.save_layout();
-                self.update(Msg::Disconnect(name))
+                self.update(Msg::DisconnectNow(name))
             }
             Msg::FormName(n) => {
                 if let Some(f) = &mut self.form {
@@ -1135,6 +1199,9 @@ impl App {
             }
             Msg::FormField(k, v) => {
                 if let Some(f) = &mut self.form {
+                    if !v.is_empty() {
+                        f.clear_pw = false; // typing a new password replaces the clear request
+                    }
                     f.values.insert(k, v);
                 }
                 Task::none()
@@ -1172,7 +1239,49 @@ impl App {
                 }
                 let original = self.form.as_ref().and_then(|f| f.original.clone());
                 let fields = self.fields_for(&cfg.driver, &cfg.options);
-                let err = if cfg.name.is_empty() {
+                let clear_pw = self.form.as_ref().is_some_and(|f| f.clear_pw);
+                let mut cfg = cfg;
+                // A rename stores the secret under the new name: carry the old one over when the
+                // password field was left blank, or the delete of the old entry would destroy it.
+                let mut carry_err = None;
+                if let (Some(o), Some(s)) = (original.as_deref().filter(|o| *o != cfg.name), &self.store)
+                    && !clear_pw
+                    && let Some(old) = self.saved.iter().find(|c| c.name == o)
+                {
+                    match s.resolve(old, &fields) {
+                        Ok(full) => {
+                            for f in fields.iter().filter(|f| f.kind == FieldKind::Password) {
+                                if cfg.options.get(f.key).is_none_or(|v| v.is_empty())
+                                    && let Some(v) = full.options.get(f.key)
+                                {
+                                    cfg.options.insert(f.key.to_string(), v.clone());
+                                }
+                            }
+                            // A password written inside the connection string / URL lives in the keyring under the
+                            // old name: put the real text back so saving stores it under the new one.
+                            for key in datrix_store::EMBEDDED_KEYS {
+                                if cfg.options.get(key).is_some_and(|v| v.contains(datrix_store::PLACEHOLDER))
+                                    && let Some(v) = full.options.get(key)
+                                {
+                                    cfg.options.insert(key.to_string(), v.clone());
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let blank = fields.iter().any(|f| f.kind == FieldKind::Password && cfg.options.get(f.key).is_none_or(|v| v.is_empty()))
+                                || datrix_store::EMBEDDED_KEYS.iter().any(|k| cfg.options.get(*k).is_some_and(|v| v.contains(datrix_store::PLACEHOLDER)));
+                            if blank {
+                                carry_err = Some(format!("Cannot read the saved password to move it to the new name: {e}. Type the password again or rename later."));
+                            }
+                        }
+                    }
+                }
+                let renaming_pending = original.as_deref().filter(|o| *o != cfg.name).is_some_and(|o| !self.pending_sessions(o).is_empty());
+                let err = if let Some(e) = carry_err {
+                    Some(e)
+                } else if renaming_pending {
+                    Some("This connection has uncommitted changes: commit or roll them back before renaming it".to_string())
+                } else if cfg.name.is_empty() {
                     Some("Give the connection a name".to_string())
                 } else if original.as_deref() != Some(&cfg.name) && self.saved.iter().any(|c| c.name == cfg.name) {
                     Some("A connection with that name already exists".to_string())
@@ -1181,6 +1290,7 @@ impl App {
                         None => Some("Saved connections are unavailable on this system".to_string()),
                         Some(s) => s
                             .save(&cfg, &fields)
+                            .and_then(|_| if clear_pw { s.clear_secrets(&cfg.name, &fields) } else { Ok(()) })
                             .and_then(|_| match &original {
                                 Some(o) if *o != cfg.name => s.delete(o, &fields),
                                 _ => Ok(()),
@@ -1199,7 +1309,7 @@ impl App {
                     None => {
                         if let Some(o) = original.filter(|o| *o != cfg.name) {
                             self.layout.rename_conn(&o, &cfg.name);
-                            let _ = self.update(Msg::Disconnect(o));
+                            let _ = self.update(Msg::DisconnectNow(o));
                         }
                         if let Some(f) = self.form.take() {
                             self.layout.place(&cfg.name, &f.folder);
@@ -1207,6 +1317,20 @@ impl App {
                         self.save_layout();
                         self.status = format!("Saved {}", cfg.name);
                     }
+                }
+                Task::none()
+            }
+            Msg::FormClearPw => {
+                let keys: Vec<String> = match self.form.as_ref() {
+                    Some(f) => self.fields_for(&f.driver, &f.values).iter().filter(|s| s.kind == FieldKind::Password).map(|s| s.key.to_string()).collect(),
+                    None => vec![],
+                };
+                if let Some(f) = &mut self.form {
+                    for k in keys {
+                        f.values.remove(&k);
+                    }
+                    f.clear_pw = true;
+                    f.pw_note = None;
                 }
                 Task::none()
             }
@@ -1285,14 +1409,13 @@ impl App {
                 Ok(()) => {
                     self.status = "1 row changed".into();
                     let Some(t) = self.tab(id) else { return Task::none() };
-                    let sql = t.sql.clone();
                     t.confirm_delete = false;
                     t.inserting = None;
                     t.editing = None;
                     if clear {
                         t.selected = None;
                     }
-                    self.run_in_tab(id, sql)
+                    self.rerun(id)
                 }
                 Err(e) => {
                     self.status = format!("Change failed: {e}");
@@ -1421,11 +1544,13 @@ impl App {
                 };
                 let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
                 let bs = self.dialect(&sess);
+                // Manual-commit mode with work already pending: the import uses a savepoint inside it.
+                let in_tx = self.session(&sess).is_some_and(|s| s.pending);
                 self.status = format!("Importing {} rows...", p.rows.len());
                 Task::perform(
                     blocking(move || {
-                        let mut g = conn.lock().map_err(|_| "connection poisoned".to_string())?;
-                        import_csv::run(g.as_mut(), &table, &p, bs)
+                        let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                        import_csv::run(g.as_mut(), &table, &p, bs, in_tx)
                     }),
                     move |r| Msg::ImportDone(id, r),
                 )
@@ -1433,14 +1558,13 @@ impl App {
             Msg::ImportDone(id, r) => {
                 let Some(t) = self.tab(id) else { return Task::none() };
                 t.import = None;
-                let sql = t.sql.clone();
                 match r {
                     Ok((n, atomic)) => {
                         self.status = format!("Imported {n} rows{}", if atomic { "" } else { " (this driver has no transactions)" });
-                        self.run_in_tab(id, sql)
+                        self.rerun(id)
                     }
                     Err(e) => {
-                        self.status = format!("Import failed, nothing was kept if the driver supports transactions: {e}");
+                        self.status = format!("Import failed: {e}");
                         Task::none()
                     }
                 }
@@ -1454,7 +1578,7 @@ impl App {
                 self.er = Some(ErState { session: name.clone(), data: None, cache: Default::default() });
                 Task::perform(
                     blocking(move || {
-                        let mut g = conn.lock().map_err(|_| "connection poisoned".to_string())?;
+                        let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
                         let snap = schema_snapshot::load(g.as_mut(), &tables, er::MAX_TABLES).map_err(|e| e.to_string())?;
                         let skipped = snap.skipped;
                         let mut e = er::build(snap.tables, snap.fks);
