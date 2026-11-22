@@ -1,0 +1,347 @@
+//! The schema browser: turns a connection's tables and other objects into the rows the sidebar
+//! shows (Databases, Schemas > tables / views / sequences / functions..., Administer). Pure data
+//! in, rows out, so the layout is testable without a window.
+
+use datrix_core::{DbObject, TableInfo};
+use std::collections::BTreeSet;
+
+/// What a group holds; picks its label and icon.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Database,
+    Schema,
+    Table,
+    View,
+    Matview,
+    Sequence,
+    Function,
+    Procedure,
+    Index,
+    Trigger,
+    Event,
+    Role,
+    User,
+    Extension,
+    EventTrigger,
+    Publication,
+    Subscription,
+    Storage,
+    Job,
+    /// Connection-level "Administer" heading (sessions, locks, jobs).
+    Admin,
+    /// Connection-level "System Info" heading, and the groups inside it.
+    SysInfo,
+    Sys,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Kind::Database => "Databases",
+            Kind::Schema => "Schemas",
+            Kind::Table => "Tables",
+            Kind::View => "Views",
+            Kind::Matview => "Materialized views",
+            Kind::Sequence => "Sequences",
+            Kind::Function => "Functions",
+            Kind::Procedure => "Procedures",
+            Kind::Index => "Indexes",
+            Kind::Trigger => "Triggers",
+            Kind::Event => "Events",
+            Kind::Role => "Roles",
+            Kind::User => "Users",
+            Kind::Extension => "Extensions",
+            Kind::EventTrigger => "Event Triggers",
+            Kind::Publication => "Publications",
+            Kind::Subscription => "Subscriptions",
+            Kind::Storage => "Storage",
+            Kind::Job => "Jobs",
+            Kind::Admin => "Administer",
+            Kind::SysInfo => "System Info",
+            Kind::Sys => "",
+        }
+    }
+
+    fn of_object(o: &DbObject) -> Option<Kind> {
+        Some(match o.kind.as_str() {
+            "database" => Kind::Database,
+            "schema" => Kind::Schema,
+            "matview" => Kind::Matview,
+            "sequence" => Kind::Sequence,
+            "function" => Kind::Function,
+            "procedure" => Kind::Procedure,
+            "index" => Kind::Index,
+            "trigger" => Kind::Trigger,
+            "event" => Kind::Event,
+            "role" => Kind::Role,
+            "user" => Kind::User,
+            "extension" => Kind::Extension,
+            "eventtrigger" => Kind::EventTrigger,
+            "publication" => Kind::Publication,
+            "subscription" => Kind::Subscription,
+            "tablespace" => Kind::Storage,
+            "job" => Kind::Job,
+            "sys" => Kind::Sys,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Row {
+    /// A foldable heading. `key` identifies it in the session's open set.
+    Group { key: String, kind: Kind, label: String, count: usize, depth: u8, open: bool },
+    /// Index into the session's tables.
+    Table { idx: usize, depth: u8 },
+    /// Index into the session's objects.
+    Item { idx: usize, depth: u8 },
+}
+
+/// Schema a table name belongs to (`public` when unprefixed).
+fn schema_of(name: &str) -> &str {
+    name.split_once('.').map_or("public", |(s, _)| s)
+}
+
+/// Kinds listed inside a schema, in display order.
+const IN_SCHEMA: [Kind; 6] = [Kind::Matview, Kind::Sequence, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+/// Kinds listed at the top of a schema-less database, after tables and views.
+const PLAIN: [Kind; 6] = [Kind::Matview, Kind::Sequence, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+/// Groups of a database that sit beside its schemas, in display order.
+const DB_LEVEL: [Kind; 8] = [Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
+
+pub fn has_tree(objects: &[DbObject]) -> bool {
+    !objects.is_empty()
+}
+
+/// Groups that start unfolded: the table lists, so a fresh connection shows its tables at once.
+pub fn default_open(tables: &[TableInfo], objects: &[DbObject]) -> BTreeSet<String> {
+    let mut open = BTreeSet::new();
+    open.insert("table".to_string());
+    // Databases (and each database inside it), Administer and System Info all start folded.
+    // Schemas start folded, but a schema you open shows its tables right away.
+    for s in schemas(tables, objects) {
+        open.insert(format!("s:{s}/table"));
+    }
+    open
+}
+
+fn schemas(tables: &[TableInfo], objects: &[DbObject]) -> Vec<String> {
+    let mut v: Vec<String> = objects.iter().filter(|o| o.kind == "schema").map(|o| o.name.clone()).collect();
+    if !v.is_empty() {
+        for t in tables {
+            let s = schema_of(&t.name);
+            if !v.iter().any(|x| x == s) {
+                v.push(s.to_string());
+            }
+        }
+    }
+    v
+}
+
+/// Server-wide sections that sit beside Databases, like DBeaver: Administer (tools and jobs)
+/// and System Info (catalogs such as encodings and collations).
+/// Pushes a folder header row; false when it is collapsed.
+type GroupFn<'a> = &'a dyn Fn(&mut Vec<Row>, String, Kind, usize, u8) -> bool;
+
+fn conn_level(out: &mut Vec<Row>, objects: &[DbObject], group: GroupFn) {
+    let idx = |kind: &str| -> Vec<usize> { objects.iter().enumerate().filter(|(_, o)| o.kind == kind).map(|(i, _)| i).collect() };
+    let (tools, jobs) = (idx("tool"), idx("job"));
+    if !tools.is_empty() || !jobs.is_empty() {
+        let n = tools.len() + usize::from(!jobs.is_empty());
+        if group(out, "admin".into(), Kind::Admin, n, 0) {
+            if !jobs.is_empty() && group(out, "a:Jobs".into(), Kind::Job, jobs.len(), 1) {
+                out.extend(jobs.into_iter().map(|idx| Row::Item { idx, depth: 2 }));
+            }
+            out.extend(tools.into_iter().map(|idx| Row::Item { idx, depth: 1 }));
+        }
+    }
+    let sys = idx("sys");
+    if !sys.is_empty() {
+        // One sub-group per catalog, in the order the driver listed them (the driver's `schema` field names it).
+        let mut labels: Vec<&str> = vec![];
+        for &i in &sys {
+            if !labels.contains(&objects[i].schema.as_str()) {
+                labels.push(objects[i].schema.as_str());
+            }
+        }
+        if group(out, "sysinfo".into(), Kind::SysInfo, labels.len(), 0) {
+            for l in labels {
+                let v: Vec<usize> = sys.iter().copied().filter(|&i| objects[i].schema == l).collect();
+                let open = group(out, format!("x:{l}"), Kind::Sys, v.len(), 1);
+                if let Some(Row::Group { label, .. }) = out.last_mut() {
+                    *label = l.to_string();
+                }
+                if open {
+                    out.extend(v.into_iter().map(|idx| Row::Item { idx, depth: 2 }));
+                }
+            }
+        }
+    }
+}
+
+/// `with_dbs` includes the Databases list; a database opened from it shows the rest of its tree
+/// under its own row, so that tree is built without the list.
+pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>, with_dbs: bool) -> Vec<Row> {
+    let mut out = vec![];
+    if !has_tree(objects) {
+        out.extend((0..tables.len()).map(|idx| Row::Table { idx, depth: 0 }));
+        return out;
+    }
+    let group = |out: &mut Vec<Row>, key: String, kind: Kind, count: usize, depth: u8| -> bool {
+        let is_open = open.contains(&key);
+        out.push(Row::Group { key, kind, label: kind.label().to_string(), count, depth, open: is_open });
+        is_open
+    };
+    let of_kind = |k: Kind, schema: Option<&str>| -> Vec<usize> {
+        objects.iter().enumerate().filter(|(_, o)| Kind::of_object(o) == Some(k) && schema.is_none_or(|s| o.schema == s)).map(|(i, _)| i).collect()
+    };
+    let items = |out: &mut Vec<Row>, v: Vec<usize>, depth: u8| out.extend(v.into_iter().map(|idx| Row::Item { idx, depth }));
+
+    let dbs = of_kind(Kind::Database, None);
+    if with_dbs && !dbs.is_empty() && group(&mut out, "database".into(), Kind::Database, dbs.len(), 0) {
+        items(&mut out, dbs.clone(), 1);
+    }
+
+    // The rest of the tree lives under the database you are in (see `session_rows`).
+    if with_dbs && dbs.iter().any(|&i| objects[i].detail.contains("current")) {
+        conn_level(&mut out, objects, &group);
+        return out;
+    }
+
+    let schema_list = schemas(tables, objects);
+    if schema_list.is_empty() {
+        // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
+        let tabs: Vec<usize> = (0..tables.len()).filter(|&i| !tables[i].is_view).collect();
+        if group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
+            out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
+        }
+        let views: Vec<usize> = (0..tables.len()).filter(|&i| tables[i].is_view).collect();
+        if !views.is_empty() && group(&mut out, "view".into(), Kind::View, views.len(), 0) {
+            out.extend(views.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
+        }
+        for k in PLAIN {
+            let v = of_kind(k, None);
+            if !v.is_empty() && group(&mut out, format!("k:{k:?}"), k, v.len(), 0) {
+                items(&mut out, v, 1);
+            }
+        }
+    } else if group(&mut out, "schema".into(), Kind::Schema, schema_list.len(), 0) {
+        for s in &schema_list {
+            let key = format!("s:{s}");
+            let is_open = open.contains(&key);
+            out.push(Row::Group { key: key.clone(), kind: Kind::Schema, label: s.clone(), count: 0, depth: 1, open: is_open });
+            if !is_open {
+                continue;
+            }
+            let mine = |view: bool| -> Vec<usize> { (0..tables.len()).filter(|&i| tables[i].is_view == view && schema_of(&tables[i].name) == s).collect() };
+            let tabs = mine(false);
+            if group(&mut out, format!("{key}/table"), Kind::Table, tabs.len(), 2) {
+                out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 3 }));
+            }
+            let views = mine(true);
+            if !views.is_empty() && group(&mut out, format!("{key}/view"), Kind::View, views.len(), 2) {
+                out.extend(views.into_iter().map(|idx| Row::Table { idx, depth: 3 }));
+            }
+            for k in IN_SCHEMA {
+                let v = of_kind(k, Some(s));
+                if !v.is_empty() && group(&mut out, format!("{key}/{k:?}"), k, v.len(), 2) {
+                    items(&mut out, v, 3);
+                }
+            }
+        }
+    }
+
+    for k in DB_LEVEL {
+        let v = of_kind(k, None);
+        if !v.is_empty() && group(&mut out, format!("k:{k:?}"), k, v.len(), 0) {
+            items(&mut out, v, 1);
+        }
+    }
+    if with_dbs {
+        conn_level(&mut out, objects, &group);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(n: &str, v: bool) -> TableInfo {
+        TableInfo { name: n.into(), is_view: v }
+    }
+    fn o(kind: &str, schema: &str, name: &str) -> DbObject {
+        DbObject::new(kind, schema, name, "", "")
+    }
+    fn labels(r: &[Row]) -> Vec<String> {
+        r.iter()
+            .map(|r| match r {
+                Row::Group { label, depth, .. } => format!("{}{label}", "  ".repeat(*depth as usize)),
+                Row::Table { idx, depth } => format!("{}t{idx}", "  ".repeat(*depth as usize)),
+                Row::Item { idx, depth } => format!("{}o{idx}", "  ".repeat(*depth as usize)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn no_objects_keeps_the_flat_table_list() {
+        let r = rows(&[t("a", false), t("b", true)], &[], &BTreeSet::new(), true);
+        assert_eq!(labels(&r), ["t0", "t1"]);
+    }
+
+    #[test]
+    fn schema_drivers_nest_tables_and_objects_under_each_schema() {
+        let tables = [t("users", false), t("audit.log", false), t("v1", true)];
+        let objs = [o("database", "", "app"), o("schema", "", "public"), o("schema", "", "audit"), o("sequence", "public", "users_id_seq"), o("role", "", "bob")];
+        let mut open = default_open(&tables, &objs);
+        assert_eq!(labels(&rows(&tables, &objs, &open, true)), ["Databases", "Schemas", "Roles"], "a fresh connection is folded, Databases included");
+        assert_eq!(labels(&rows(&tables, &objs, &open, false)), ["Schemas", "Roles"], "no database list inside an opened database");
+        let mut cur = objs.clone();
+        cur[0].detail = "current".into();
+        assert_eq!(labels(&rows(&tables, &cur, &open, true)), ["Databases"], "the rest sits under the current database");
+        open.insert("database".into());
+        assert_eq!(labels(&rows(&tables, &cur, &open, true)), ["Databases", "  o0"]);
+        open.extend(["schema".to_string(), "s:public".to_string(), "s:audit".to_string()]);
+        let r = rows(&tables, &objs, &open, true);
+        let l = labels(&r);
+        assert_eq!(l[0], "Databases"); // folded by default: just the heading
+        assert!(l.contains(&"Schemas".to_string()) && l.contains(&"  public".to_string()) && l.contains(&"  audit".to_string()));
+        // public holds users + v1 in its own Tables/Views; audit holds audit.log
+        let pos = |s: &str| l.iter().position(|x| x == s).unwrap();
+        assert!(pos("  public") < pos("    Tables") && pos("    Tables") < pos("      t0"));
+        assert!(l.contains(&"      t1".to_string()));
+        assert!(l.contains(&"Roles".to_string()));
+    }
+
+    #[test]
+    fn schemaless_drivers_list_tables_then_kinds_and_hide_empty_groups() {
+        let tables = [t("a", false)];
+        let objs = [o("index", "", "ix"), o("user", "", "root")];
+        let mut open = default_open(&tables, &objs);
+        open.insert("k:Index".into());
+        let l = labels(&rows(&tables, &objs, &open, true));
+        assert_eq!(l, ["Tables", "  t0", "Indexes", "  o0", "Users"]);
+    }
+
+    #[test]
+    fn administer_and_system_info_sit_beside_databases_not_inside_them() {
+        let tables = [t("users", false)];
+        let mut db = o("database", "", "app");
+        db.detail = "current".into();
+        let objs = [db, o("schema", "", "public"), o("tool", "", "Session Manager"), o("job", "", "nightly"), o("sys", "Encodings", "UTF8"), o("sys", "Languages", "sql"), o("tablespace", "", "pg_default")];
+        let mut open: BTreeSet<String> = ["database", "admin", "a:Jobs", "sysinfo", "x:Encodings"].map(String::from).into();
+        let l = labels(&rows(&tables, &objs, &open, true));
+        assert_eq!(l, ["Databases", "  o0", "Administer", "  Jobs", "    o3", "  o2", "System Info", "  Encodings", "    o4", "  Languages"]);
+        // inside the database: its own groups only
+        open.insert("k:Storage".into());
+        assert_eq!(labels(&rows(&tables, &objs, &open, false)), ["Schemas", "Storage", "  o6"]);
+    }
+
+    #[test]
+    fn folded_groups_hide_their_children() {
+        let tables = [t("a", false)];
+        let objs = [o("index", "", "ix")];
+        let l = labels(&rows(&tables, &objs, &BTreeSet::new(), true));
+        assert_eq!(l, ["Tables", "Indexes"]);
+    }
+}

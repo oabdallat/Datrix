@@ -1,0 +1,60 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y unixodbc-dev libdbus-1-dev pkg-config
+      - name: System libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install unixodbc
+      # Live-database tests skip themselves when their DATRIX_TEST_* variables are unset.
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  # Real Java: the JDBC sidecar against an in-memory H2 database, and the committed driver lock
+  # against Maven Central (every jar is downloaded and hash-checked).
+  jdbc:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: System libraries
+        run: sudo apt-get update && sudo apt-get install -y unixodbc-dev libdbus-1-dev pkg-config
+      - name: H2 jar
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/h2.jar" https://repo1.maven.org/maven2/com/h2database/h2/2.2.224/h2-2.2.224.jar
+          echo "b9d8f19358ada82a4f6eb5b174c6cfe320a375b5a9cb5a4fe456d623e6e55497  $RUNNER_TEMP/h2.jar" | sha256sum -c -
+      - run: cargo test --locked -p datrix-jdbc
+        env:
+          DATRIX_REQUIRE_SIDECAR_JAR: "1"
+          DATRIX_TEST_H2_JAR: ${{ runner.temp }}/h2.jar
+      - run: cargo test --locked -p datrix-plugins --test jdbc_catalog
+        env:
+          DATRIX_TEST_NET: "1"
+      - run: cargo run --locked -q -p datrix-plugins --bin datrix-pack -- jdbc-lock --verify catalog/jdbc-drivers.json catalog/jdbc-lock.json
+      - run: cargo run --locked -q -p datrix-plugins --bin datrix-pack -- jre-lock --verify 21 catalog/jre-lock.json

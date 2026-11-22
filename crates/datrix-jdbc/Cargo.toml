@@ -1,0 +1,12 @@
+[package]
+name = "datrix-jdbc"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+datrix-core = { version = "0.1.0", path = "../datrix-core" }
+datrix-plugin-api = { version = "0.1.0", path = "../datrix-plugin-api" }
+[[bin]]
+name = "datrix-plugin-jdbc"
+path = "src/main.rs"

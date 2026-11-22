@@ -1,0 +1,1125 @@
+mod update;
+mod providers;
+mod view;
+mod er;
+mod grid;
+mod sqlsplit;
+mod tree;
+mod icons;
+mod menu;
+mod theme;
+
+use datrix_application::commands::{delete_row, edit_cell::{self, EditCell}, import_csv, insert_row};
+use datrix_application::queries::{autocomplete, browse_table, export_result, fetch_more, generate_sql, schema_snapshot};
+use datrix_core::{Batch, Canceller, ColumnInfo, Connection, ConnectionConfig, Dialect, FieldKind, Registry, ResultSet, StreamEnd, TableInfo, Value, DbObject};
+use datrix_tunnel as tunnel;
+use datrix_plugins as plugins;
+use datrix_store::{Layout, Store};
+use iced::keyboard::{self, key::Named};
+use iced::widget::{
+    button, container, mouse_area, pick_list, row, scrollable, text, text_editor, text_input, Column, Space,
+};
+use iced::{Element, Fill, Point, Size, Subscription, Task, Theme};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+/// Rows fetched per query; the grid itself is virtualized so this only bounds memory.
+pub(crate) const SIDEBAR_W: f32 = 260.0;
+pub(crate) const SIDEBAR_MIN: f32 = 220.0;
+pub(crate) const SIDEBAR_MAX: f32 = 420.0;
+pub(crate) const CONN_NAME: &str = "conn-name";
+pub(crate) const FOLDER_INPUT: &str = "folder-name";
+
+const ROW_LIMIT: usize = 100_000;
+/// "Fetch more" stops here so a runaway click-through cannot exhaust memory.
+const MAX_ROWS: usize = 1_000_000;
+
+type Conn = Arc<Mutex<Box<dyn Connection>>>;
+
+#[derive(Clone)]
+struct ConnBox(Conn, Option<Canceller>);
+impl std::fmt::Debug for ConnBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Conn")
+    }
+}
+
+#[derive(Clone)]
+struct ErBox(Arc<er::Er>);
+impl std::fmt::Debug for ErBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Er")
+    }
+}
+
+struct ErState {
+    session: String,
+    data: Option<Result<ErBox, String>>,
+    cache: iced::widget::canvas::Cache,
+}
+
+/// Keeps an SSH tunnel alive for as long as its session; dropping the last clone closes it.
+#[derive(Clone, Default)]
+#[allow(dead_code)] // held only for its Drop
+struct Hold(Option<Arc<tunnel::Tunnel>>);
+impl std::fmt::Debug for Hold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Tunnel")
+    }
+}
+
+fn main() -> iced::Result {
+    // Logs go to stderr; `DATRIX_LOG=debug` (or `datrix_application=debug`) turns them up.
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("DATRIX_LOG").unwrap_or_else(|_| "warn".into()))
+        .with_writer(std::io::stderr)
+        .init();
+    let mut app = iced::application(|| (App::new(), iced::system::theme().map(Msg::SystemTheme)), App::update, App::view)
+        .title("Datrix")
+        .theme(|a: &App| theme::theme(a.accent, a.dark))
+        .subscription(App::subscription)
+        .antialiasing(true)
+        .default_font(theme::ui())
+        .window(iced::window::Settings {
+            size: Size::new(1180.0, 720.0),
+            min_size: Some(Size::new(900.0, 560.0)),
+            decorations: false,
+            icon: iced::window::icon::from_rgba(include_bytes!("../assets/brand/icon-64.rgba").to_vec(), 64, 64).ok(),
+            ..Default::default()
+        });
+    for f in theme::FONT_FILES {
+        app = app.font(f);
+    }
+    app.run()
+}
+
+/// Publisher key that must have signed any driver catalog. Release builds set `DATRIX_PUBLISHER_KEY`
+/// (the public half of the production key, see docs/RELEASING.md); the fallback is the DEV key.
+const PUBLISHER_KEY: &str = match option_env!("DATRIX_PUBLISHER_KEY") {
+    Some(k) => k,
+    None => "6d42be61df0f1b8b829790ff5669be6b0d0a09f490073f99fbcbaf2a93f0edbe",
+};
+
+/// Where release builds fetch the signed catalog from (`DATRIX_CATALOG_URL` at build time).
+const DEFAULT_CATALOG: Option<&str> = option_env!("DATRIX_CATALOG_URL");
+
+/// SQLite is built in; every other driver is an installed plugin.
+fn build_registry() -> (Registry, Vec<String>) {
+    let mut r = Registry::default();
+    r.register(Box::new(datrix_sqlite::SqliteDriver));
+    let warnings = plugins::plugins_dir().map(|d| plugins::register_installed(&mut r, &d)).unwrap_or_default();
+    (r, warnings)
+}
+
+/// A runtime `DATRIX_CATALOG` (path or https URL) wins over the compiled-in default.
+fn catalog_source() -> Option<String> {
+    std::env::var("DATRIX_CATALOG").ok().filter(|s| !s.is_empty()).or_else(|| DEFAULT_CATALOG.map(String::from))
+}
+
+#[derive(Default)]
+struct PluginsView {
+    open: bool,
+    catalog: Option<Result<plugins::Catalog, String>>,
+    catalog_loading: bool,
+    installed: Vec<plugins::Manifest>,
+    /// Catalog JDBC drivers whose jars are installed.
+    jdbc: Vec<plugins::JdbcDef>,
+    busy: Option<String>,
+    /// Live download state while something installs (shown as a bar with Cancel).
+    progress: Option<Arc<plugins::Progress>>,
+    /// The Java runtime Datrix downloaded, if any.
+    java: Option<plugins::JavaDef>,
+    /// Java the OS already has (JAVA_HOME / PATH).
+    system_java: bool,
+    note: Option<Result<String, String>>,
+}
+
+/// The catalog JDBC driver a connection uses, if any (`jdbc_driver` option of the generic JDBC plugin).
+fn jdbc_preset<'a>(driver: &str, options: &'a BTreeMap<String, String>) -> Option<&'a str> {
+    if driver == "jdbc" { options.get("jdbc_driver").map(String::as_str).filter(|s| !s.is_empty()) } else { None }
+}
+
+/// Runs blocking driver code on a worker thread; panics inside drivers become errors.
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(format!("driver crashed: {e}")))
+}
+
+/// Statement that opens a transaction, or None when the database starts one implicitly (Oracle, Db2).
+fn begin_sql(d: Dialect) -> Option<&'static str> {
+    match d {
+        Dialect::SqlServer => Some("BEGIN TRANSACTION"),
+        Dialect::Fetch => None,
+        _ => Some("BEGIN"),
+    }
+}
+
+fn with_conn<T>(c: &Conn, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Result<T>) -> Result<T, String> {
+    let mut g = c.lock().map_err(|_| "connection poisoned".to_string())?;
+    f(g.as_mut()).map_err(|e| e.to_string())
+}
+
+struct Session {
+    name: String,
+    conn: Conn,
+    _tunnel: Hold,
+    tables: Vec<TableInfo>,
+    /// Schemas, sequences, functions, roles... for the browser tree.
+    objects: Vec<DbObject>,
+    /// Unfolded tree groups (see `tree::rows`).
+    nodes: BTreeSet<String>,
+    open: BTreeSet<String>,
+    cols: BTreeMap<String, Vec<ColumnInfo>>,
+    /// Interrupts the running statement from another thread, when the driver supports it.
+    cancel: Option<Canceller>,
+    /// Manual commit mode (toolbar): statements run inside a transaction until Commit or Rollback.
+    manual: bool,
+    /// A transaction is open (manual mode, something ran since the last Commit / Rollback).
+    pending: bool,
+}
+
+struct Tab {
+    id: u64,
+    title: String,
+    session: Option<String>,
+    editor: text_editor::Content,
+    result: Option<Result<Arc<ResultSet>, String>>,
+    widths: Vec<f32>,
+    scroll_y: f32,
+    view_h: f32,
+    running: bool,
+    /// Set for tabs opened from the schema tree; enables cell editing when the primary key is known.
+    table: Option<String>,
+    /// Data / Structure switch and the WHERE condition of a table tab.
+    view: TableView,
+    filter: String,
+    /// Column and direction (true = DESC) of the table preview.
+    order: Option<(String, bool)>,
+    sql: String,
+    selected: Option<(usize, usize)>,
+    edit: String,
+    /// New-row form (column -> text); empty fields are left to the column default.
+    inserting: Option<BTreeMap<String, String>>,
+    confirm_delete: bool,
+    /// A parsed CSV waiting for the user to confirm the import.
+    import: Option<Arc<import_csv::Parsed>>,
+    /// Which run the incoming batches belong to; late batches of an older run are dropped.
+    run: u64,
+    /// Set by Cancel; the worker checks it between batches.
+    stop: Option<Arc<AtomicBool>>,
+    /// More rows can be fetched with [`Msg::FetchMore`].
+    can_more: bool,
+    /// Row count before an in-flight fetch-more page started appending.
+    append_from: Option<usize>,
+    /// The SQL editor is visible. Tabs opened from the schema tree start with it hidden.
+    show_sql: bool,
+    /// The cell being edited in place.
+    editing: Option<(usize, usize)>,
+    /// Last cell click, to recognise a double click.
+    last_click: Option<(usize, usize, std::time::Instant)>,
+    /// Statements of a running script still to go, and (done, total).
+    queue: std::collections::VecDeque<String>,
+    script: Option<(usize, usize)>,
+}
+
+struct Form {
+    original: Option<String>,
+    name: String,
+    driver: String,
+    values: BTreeMap<String, String>,
+    note: Option<Result<String, String>>,
+    busy: bool,
+    folder: String,
+    step: Step,
+    /// The chosen driver is not installed: show the install prompt instead of failing.
+    need_install: bool,
+    /// What to do as soon as that install finishes.
+    after: Option<After>,
+    /// Connect through an SSH tunnel; off means the ssh_* values are ignored and dropped on save.
+    ssh_on: bool,
+    ui: FormUi,
+}
+
+/// View-only state of the new-connection dialog.
+#[derive(Default)]
+struct FormUi {
+    tab: FormTab,
+    /// Step 1: the highlighted driver tile.
+    sel: Option<String>,
+    search: String,
+    kind: DriverKind,
+    /// Last tile click, to recognise a double click.
+    last: Option<(String, std::time::Instant)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum FormTab {
+    #[default]
+    General,
+    Ssh,
+    Tls,
+    Advanced,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum DriverKind {
+    #[default]
+    All,
+    Relational,
+    Analytics,
+    Generic,
+}
+
+/// Light, dark, or follow the operating system.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    fn key(self) -> &'static str {
+        match self {
+            Self::System => "system",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+
+    fn from_key(k: &str) -> Self {
+        match k {
+            "dark" => Self::Dark,
+            "light" => Self::Light,
+            _ => Self::System,
+        }
+    }
+}
+
+/// What a table tab shows.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum TableView {
+    #[default]
+    Data,
+    Structure,
+}
+
+/// Tabs under the query results.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum ResTab {
+    #[default]
+    Results,
+    Messages,
+}
+
+/// Filter of the Drivers page.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+enum DrvFilter {
+    #[default]
+    All,
+    Installed,
+    Updates,
+}
+
+/// New-connection wizard: first pick the database, then fill in its fields.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    Pick,
+    /// Native, JDBC or ODBC for the chosen database (skipped when there is only one way).
+    Driver,
+    Fields,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum After {
+    Connect,
+    Test,
+    Save,
+}
+
+/// What a right-click landed on.
+#[derive(Debug, Clone)]
+enum Target {
+    Conn(String),
+    Folder(String),
+    Table(String, String),
+    /// A grid column header of the active tab.
+    Column(String),
+    Blank,
+}
+
+struct Menu {
+    target: Target,
+    at: Point,
+    /// Index of the submenu item currently open.
+    sub: Option<usize>,
+}
+
+/// A sidebar drag in progress. `key` is the row ("c:name" / "f:path"); it only becomes `live`
+/// once the cursor has moved a few pixels, so plain clicks stay clicks.
+struct Drag {
+    key: String,
+    start: Point,
+    live: bool,
+}
+
+/// A dialog asking before something destructive; `then` runs on "yes".
+struct Confirm {
+    text: String,
+    ok: &'static str,
+    then: Msg,
+}
+
+/// Inline name box under the CONNECTIONS header: create `parent/name`, or rename `target`.
+struct FolderEdit {
+    target: Option<String>,
+    parent: String,
+    name: String,
+}
+
+/// Pick-list entry for a folder path ("" = top level).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FolderOpt(String);
+impl std::fmt::Display for FolderOpt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_empty() { "(top level)" } else { &self.0 })
+    }
+}
+
+struct App {
+    filter: String,
+    /// Height of the SQL editor in px, and the drag in progress (start y, start height).
+    editor_h: f32,
+    split: Option<(f32, f32)>,
+    /// Connections being opened (saved name, or `name / database`), shown with a spinner in the tree.
+    connecting: BTreeSet<String>,
+    /// Spinner angle, advanced by `Tick`.
+    spin: f32,
+    /// Sidebar width and the (cursor x, width) it was grabbed at.
+    side_w: f32,
+    side_drag: Option<(f32, f32)>,
+    /// Grid column being resized: (column, cursor x, width) at grab time.
+    col_drag: Option<(usize, f32, f32)>,
+    res_tab: ResTab,
+    drv_filter: DrvFilter,
+    drv_search: String,
+    /// The theme in effect; follows the OS while `mode` is System.
+    dark: bool,
+    mode: ThemeMode,
+    accent: theme::Accent,
+    settings: bool,
+    /// Sidebar row under the mouse ("c:name" / "f:path"); its actions are only shown then.
+    hover: Option<String>,
+    cursor: Point,
+    win: Size,
+    menu: Option<Menu>,
+    drag: Option<Drag>,
+    confirm: Option<Confirm>,
+    /// Sidebar row last clicked ("c:name", "f:path" or "t:conn/table").
+    picked: Option<String>,
+    layout: Layout,
+    collapsed: BTreeSet<String>,
+    folder_edit: Option<FolderEdit>,
+    /// Connected connections whose table list is folded away.
+    shut_conns: BTreeSet<String>,
+    registry: Arc<Registry>,
+    store: Option<Store>,
+    saved: Vec<ConnectionConfig>,
+    sessions: Vec<Session>,
+    tabs: Vec<Tab>,
+    active: u64,
+    next_id: u64,
+    form: Option<Form>,
+    plugins: PluginsView,
+    /// Every tab was closed: show the empty state (a hidden placeholder tab keeps the rest simple).
+    home: bool,
+    er: Option<ErState>,
+    status: String,
+}
+
+#[derive(Debug, Clone)]
+enum Msg {
+    TableView(TableView),
+    TableFilter(String),
+    ApplyFilter,
+    Refresh,
+    Filter(String),
+    WinDrag,
+    WinMin,
+    WinMax,
+    WinClose,
+    SplitStart,
+    ResTab(ResTab),
+    FormTab(FormTab),
+    DriverSearch(String),
+    DriverKind(DriverKind),
+    SelectDriver(String),
+    ContinueDriver,
+    DrvFilter(DrvFilter),
+    DrvSearch(String),
+    FormSaveConnect,
+    ToggleTheme,
+    SetAccent(theme::Accent),
+    SetMode(ThemeMode),
+    SystemTheme(iced::theme::Mode),
+    ShowSettings,
+    CloseSettings,
+    Hover(String),
+    HoverOff(String),
+    Noop,
+    Cursor(Point),
+    Resized(Size),
+    GlobalUp,
+    Escape,
+    RowDown(String),
+    MenuOpen(Target),
+    MenuPick(Box<Msg>),
+    MenuSub(Option<usize>),
+    Ask(String, &'static str, Box<Msg>),
+    ConfirmYes,
+    ConfirmNo,
+    ClickTable(String, String),
+    GenSql(String, String, generate_sql::Kind),
+    SqlReady(String, String, generate_sql::Kind, Result<Vec<ColumnInfo>, String>),
+    NewScript(String),
+    RefreshConn(String),
+    CopyText(String),
+    ShowPlugins,
+    ClosePlugins,
+    CatalogLoaded(Result<plugins::Catalog, String>),
+    InstallPlugin(plugins::CatalogEntry),
+    PluginInstalled(Result<plugins::Manifest, String>),
+    /// Install a catalog JDBC driver's jars (and the generic JDBC plugin first, when it is missing).
+    InstallJdbc(Box<plugins::JdbcDef>, Option<plugins::CatalogEntry>, Option<Box<plugins::JavaDef>>),
+    InstallJava(Box<plugins::JavaDef>),
+    RemoveJava,
+    CancelInstall,
+    Tick,
+    SideStart,
+    ColStart(usize),
+    ColMenu(usize),
+    OrderBy(String, Option<bool>),
+    JdbcInstalled(Result<String, String>),
+    RemoveJdbc(String),
+    RemovePlugin(String),
+    Edit(text_editor::Action),
+    Run,
+    RunScript,
+    Explain,
+    ToggleSql,
+    StartEdit,
+    CancelEdit,
+    CloseActive,
+    Stream(u64, u64, StreamEvent),
+    CancelRun,
+    FetchMore,
+    NewTab,
+    /// Toolbar: manual (true) or automatic commit for a connection.
+    TxMode(String, bool),
+    Commit(String),
+    Rollback(String),
+    TxDone(String, &'static str, Result<(), String>),
+    CloseTab(u64),
+    SelectTab(u64),
+    Scrolled(scrollable::Viewport),
+    Connect(String),
+    Connected(String, Result<(ConnBox, Vec<TableInfo>, Vec<DbObject>, Hold), String>),
+    Disconnect(String),
+    Refreshed(String, Result<(Vec<TableInfo>, Vec<DbObject>), String>),
+    ToggleNode(String, String),
+    OpenObject(String, usize),
+    ToggleTable(String, String),
+    ColumnsLoaded(String, String, Result<Vec<ColumnInfo>, String>),
+    OpenTable(String, String),
+    NewConn,
+    NewConnIn(String),
+    NewFolder(String),
+    RenameFolder(String),
+    DeleteFolder(String),
+    ToggleFolder(String),
+    FolderName(String),
+    FolderOk,
+    FolderCancel,
+    FormFolder(FolderOpt),
+    RetryCatalog,
+    EditConn(String),
+    DeleteConn(String),
+    FormName(String),
+    PickDriver(String),
+    /// Switch the open form to another way of reaching the same database (native, JDBC, ODBC).
+    SetVariant(String),
+    /// Driver step done: on to the connection fields.
+    ConfirmDriver,
+    FormBack,
+    FormSsh(bool),
+    FormToggle(String, bool),
+    FormField(String, String),
+    FormSave,
+    FormTest,
+    TestDone(Result<(), String>),
+    FormCancel,
+    Browse(String),
+    ShowEr(String),
+    ErLoaded(String, Result<ErBox, String>),
+    CloseEr,
+    StartImport,
+    ImportParsed(u64, Result<Option<Arc<import_csv::Parsed>>, String>),
+    DoImport,
+    CancelImport,
+    ImportDone(u64, Result<(usize, bool), String>),
+    Accept(usize),
+    AcceptFirst,
+    SelectCell(usize, usize),
+    EditText(String),
+    Apply(bool),
+    Applied(u64, bool, Result<(), String>),
+    StartInsert,
+    CancelInsert,
+    InsertField(String, String),
+    DoInsert,
+    DeleteRow,
+    FormCancelBrowse,
+    Export(Fmt),
+    Exported(Result<Option<String>, String>),
+}
+
+/// What the query worker thread sends back while a result streams in.
+#[derive(Debug, Clone)]
+enum StreamEvent {
+    Batch(Batch),
+    End(Result<StreamEnd, String>),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Fmt {
+    Csv,
+    Json,
+}
+
+impl App {
+    fn new() -> Self {
+        let (store, saved, mut status) = match Store::open_default() {
+            Ok(s) => match s.list() {
+                Ok(l) => (Some(s), l, "Ready".to_string()),
+                Err(e) => (Some(s), vec![], format!("Could not read saved connections: {e}")),
+            },
+            Err(e) => (None, vec![], format!("Saved connections unavailable: {e}")),
+        };
+        let layout = match store.as_ref().map(|s| s.layout()) {
+            Some(Ok(l)) => l,
+            Some(Err(e)) => {
+                status = format!("Could not read connection folders: {e}");
+                Layout::default()
+            }
+            None => Layout::default(),
+        };
+        let ui = store.as_ref().map(|s| s.ui_settings()).unwrap_or_default();
+        theme::set_fonts(ui.dark);
+        let (reg, warnings) = build_registry();
+        let status = warnings.first().cloned().unwrap_or(status);
+        let mut app = Self {
+            filter: String::new(),
+            editor_h: 236.0,
+            split: None,
+            connecting: BTreeSet::new(),
+            spin: 0.0,
+            side_w: SIDEBAR_W,
+            side_drag: None,
+            col_drag: None,
+            res_tab: ResTab::default(),
+            drv_filter: DrvFilter::default(),
+            drv_search: String::new(),
+            dark: ui.dark,
+            mode: ThemeMode::from_key(&ui.mode),
+            accent: theme::Accent::from_key(&ui.look),
+            settings: false,
+            hover: None,
+            cursor: Point::ORIGIN,
+            win: Size::new(1180.0, 720.0),
+            menu: None,
+            drag: None,
+            confirm: None,
+            picked: None,
+            layout,
+            collapsed: BTreeSet::new(),
+            folder_edit: None,
+            shut_conns: BTreeSet::new(),
+            registry: Arc::new(reg),
+            plugins: PluginsView { jdbc: plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default(), system_java: plugins::java::system_java().is_some(), java: plugins::java::java_dir().and_then(|d| plugins::java::installed_java(&d)).map(|(d, _)| d), ..Default::default() },
+            home: false,
+            er: None,
+            store,
+            saved,
+            sessions: vec![],
+            tabs: vec![],
+            active: 0,
+            next_id: 1,
+            form: None,
+            status,
+        };
+        // Start on the empty state: a query needs a connection, which the user picks first.
+        app.add_tab("Query 1".into(), "", None);
+        app.home = true;
+        app
+    }
+
+    /// "New query" needs a connection: the active tab's (or the kept placeholder's) session.
+    fn can_new_query(&self) -> bool {
+        self.active_tab().session.is_some()
+    }
+
+    fn add_tab(&mut self, title: String, sql: &str, session: Option<String>) -> u64 {
+        if self.home {
+            // Leaving the empty state: drop the hidden placeholder tab.
+            self.tabs.clear();
+            self.home = false;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.tabs.push(Tab {
+            id,
+            title,
+            session,
+            editor: text_editor::Content::with_text(sql),
+            result: None,
+            widths: vec![],
+            scroll_y: 0.0,
+            view_h: 600.0,
+            running: false,
+            table: None,
+            view: TableView::default(),
+            filter: String::new(),
+            order: None,
+            sql: sql.to_string(),
+            selected: None,
+            edit: String::new(),
+            inserting: None,
+            confirm_delete: false,
+            import: None,
+            run: 0,
+            stop: None,
+            can_more: false,
+            append_from: None,
+            show_sql: true,
+            editing: None,
+            last_click: None,
+            queue: Default::default(),
+            script: None,
+        });
+        self.active = id;
+        id
+    }
+
+    fn tab(&mut self, id: u64) -> Option<&mut Tab> {
+        self.tabs.iter_mut().find(|t| t.id == id)
+    }
+    fn active_tab(&self) -> &Tab {
+        self.tabs.iter().find(|t| t.id == self.active).unwrap_or(&self.tabs[0])
+    }
+    fn session(&self, name: &str) -> Option<&Session> {
+        self.sessions.iter().find(|s| s.name == name)
+    }
+    /// The driver's own fields once installed; the built-in table before that, so the form can be
+    /// filled in (and the password stored) before any download.
+    fn fields_of(&self, driver: &str) -> Vec<datrix_core::FieldSpec> {
+        self.registry.get(driver).map(|d| d.fields()).unwrap_or_else(|| datrix_core::known_fields(driver))
+    }
+
+    /// Like [`Self::fields_of`], but a catalog JDBC connection (`jdbc_driver` set) has its own list.
+    fn fields_for(&self, driver: &str, options: &BTreeMap<String, String>) -> Vec<datrix_core::FieldSpec> {
+        match jdbc_preset(driver, options) {
+            Some(p) => {
+                let mut v = datrix_core::known_fields("jdbc-preset");
+                v.retain(|s| s.key != "tls" || plugins::jdbc::tls_off_suffix(p).is_some());
+                v
+            }
+            None => self.fields_of(driver),
+        }
+    }
+
+    /// The plugin itself, or (for a catalog JDBC driver) its jars, are not installed.
+    fn driver_missing(&self, driver: &str, options: &BTreeMap<String, String>) -> bool {
+        self.registry.get(driver).is_none() || jdbc_preset(driver, options).is_some_and(|id| !self.plugins.jdbc.iter().any(|d| d.id == id))
+    }
+
+    /// A pick id (`postgres`, `jdbc:oracle`) whose driver or jars are not installed.
+    fn pick_missing(&self, pick: &str) -> bool {
+        let (d, p) = providers::split_pick(pick);
+        let o: BTreeMap<String, String> = p.map(|p| ("jdbc_driver".to_string(), p)).into_iter().collect();
+        self.driver_missing(&d, &o)
+    }
+
+    /// Driver id and starting field values of a pick id.
+    fn pick_defaults(&self, pick: &str) -> (String, BTreeMap<String, String>) {
+        let (driver, preset) = providers::split_pick(pick);
+        let mut defaults: BTreeMap<String, String> = BTreeMap::new();
+        if let Some(p) = &preset {
+            defaults.insert("jdbc_driver".into(), p.clone());
+        }
+        for f in self.fields_for(&driver, &defaults) {
+            defaults.insert(f.key.to_string(), f.default.to_string());
+        }
+        if let Some(d) = preset.as_deref().and_then(|p| self.jdbc_def(p)) {
+            defaults.insert("port".into(), d.default_port.clone());
+        }
+        (driver, defaults)
+    }
+
+    /// A catalog JDBC definition: the newest one from the catalog, else the installed copy.
+    fn jdbc_def(&self, id: &str) -> Option<&plugins::JdbcDef> {
+        let cat = self.plugins.catalog.as_ref().and_then(|c| c.as_ref().ok());
+        cat.and_then(|c| c.jdbc.iter().find(|d| d.id == id)).or_else(|| self.plugins.jdbc.iter().find(|d| d.id == id))
+    }
+
+    fn subscription(&self) -> Subscription<Msg> {
+        use iced::{event, mouse, window, Event};
+        let tick = if self.plugins.progress.is_some() || !self.connecting.is_empty() { iced::time::every(std::time::Duration::from_millis(150)).map(|_| Msg::Tick) } else { Subscription::none() };
+        let events = event::listen_with(|e, _, _| match e {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => Some(Msg::Cursor(position)),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::GlobalUp),
+            Event::Window(window::Event::Resized(s)) | Event::Window(window::Event::Opened { size: s, .. }) => Some(Msg::Resized(s)),
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => Some(Msg::Escape),
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F2), .. }) => Some(Msg::StartEdit),
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "w" => Some(Msg::CloseActive),
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "t" => Some(Msg::NewTab),
+            _ => None,
+        });
+        Subscription::batch([events, tick, iced::system::theme_changes().map(Msg::SystemTheme)])
+    }
+
+    fn run_in_tab(&mut self, tab_id: u64, sql: String) -> Task<Msg> {
+        self.start_stream(tab_id, sql.clone(), sql, false)
+    }
+
+    /// Streams `run_sql` into the tab. `shown_sql` is what the user ran (kept for paging); with
+    /// `append` the rows are added to the current result instead of replacing it.
+    fn start_stream(&mut self, tab_id: u64, shown_sql: String, run_sql: String, append: bool) -> Task<Msg> {
+        let sql = run_sql;
+        let Some(sess) = self.tab(tab_id).and_then(|t| t.session.clone()) else {
+            if let Some(t) = self.tab(tab_id) {
+                t.result = Some(Err("Not connected. Click a connection in the sidebar first.".into()));
+            }
+            return Task::none();
+        };
+        let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+        // Manual commit: open the transaction before the first statement after a Commit / Rollback.
+        let begin = match self.session(&sess) {
+            Some(s) if s.manual && !s.pending => begin_sql(self.dialect(&sess)),
+            _ => None,
+        };
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
+            s.pending = s.manual;
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut run = 0;
+        if let Some(t) = self.tab(tab_id) {
+            t.run += 1;
+            run = t.run;
+            t.running = true;
+            t.can_more = false;
+            if append {
+                t.append_from = match &t.result {
+                    Some(Ok(rs)) => Some(rs.rows.len()),
+                    _ => None,
+                };
+            } else {
+                t.result = None;
+                t.selected = None;
+                t.append_from = None;
+            }
+            t.sql = shown_sql;
+            t.stop = Some(stop.clone());
+        }
+        self.status = "Running...".into();
+        // Rows travel worker -> UI in batches over a small bounded channel: a slow UI slows the
+        // driver down instead of buffering the whole result.
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        std::thread::spawn(move || {
+            let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut g = conn.lock().map_err(|_| "connection poisoned".to_string())?;
+                if let Some(b) = begin {
+                    g.execute(b, 1).map_err(|e| e.to_string())?;
+                }
+                g.stream(&sql, ROW_LIMIT, &mut |b| {
+                    if stop.load(Ordering::Relaxed) || tx.blocking_send(StreamEvent::Batch(b)).is_err() {
+                        std::ops::ControlFlow::Break(())
+                    } else {
+                        std::ops::ControlFlow::Continue(())
+                    }
+                })
+                .map_err(|e| e.to_string())
+            }))
+            .unwrap_or_else(|_| Err("driver crashed".to_string()));
+            let _ = tx.blocking_send(StreamEvent::End(out));
+        });
+        let events = iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) });
+        Task::run(events, move |ev| Msg::Stream(tab_id, run, ev))
+    }
+
+    /// (chars to replace, completions) for the word before the cursor in the active tab.
+    fn suggestions(&self) -> (usize, Vec<String>) {
+        let t = self.active_tab();
+        let cur = t.editor.cursor();
+        if cur.selection.is_some() {
+            return (0, vec![]);
+        }
+        let Some(line) = t.editor.line(cur.position.line) else { return (0, vec![]) };
+        let (pre, dot) = autocomplete::prefix(&line.text, cur.position.column);
+        let idents: Vec<String> = t
+            .session
+            .as_deref()
+            .and_then(|n| self.session(n))
+            .map(|s| {
+                // Columns of tables already expanded, then every table name.
+                s.cols.values().flatten().map(|c| c.name.clone()).chain(s.tables.iter().map(|t| t.name.clone())).collect()
+            })
+            .unwrap_or_default();
+        (pre.chars().count(), autocomplete::suggest(pre, dot, &idents))
+    }
+
+    fn accept(&mut self, i: usize) -> Task<Msg> {
+        let (n, list) = self.suggestions();
+        let Some(word) = list.get(i).cloned() else { return Task::none() };
+        let id = self.active;
+        if let Some(t) = self.tab(id) {
+            for _ in 0..n {
+                t.editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
+            }
+            t.editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(word))));
+        }
+        Task::none()
+    }
+
+    /// The saved connection behind a session. A database opened from a connection's list is a
+    /// session named `connection / database`.
+    fn saved_of(&self, sess: &str) -> Option<&ConnectionConfig> {
+        self.saved.iter().find(|c| c.name == sess).or_else(|| sess.split_once(" / ").and_then(|(b, _)| self.saved.iter().find(|c| c.name == b)))
+    }
+
+    fn dialect(&self, sess: &str) -> Dialect {
+        let saved = self.saved_of(sess);
+        let id = saved.map(|x| x.driver.as_str()).unwrap_or_default();
+        if let Some(p) = saved.and_then(|x| jdbc_preset(&x.driver, &x.options)) {
+            return Dialect::for_jdbc(p); // a catalog JDBC driver: its database's SQL, not the generic plugin's
+        }
+        self.registry.get(id).map_or_else(|| Dialect::for_driver(id), |d| d.dialect())
+    }
+
+    /// Runs a single-row write use case on a worker thread.
+    fn exec_one(
+        &mut self,
+        tab: u64,
+        conn: Conn,
+        clear: bool,
+        f: impl FnOnce(&mut dyn Connection) -> datrix_application::Result<()> + Send + 'static,
+    ) -> Task<Msg> {
+        Task::perform(
+            blocking(move || {
+                let mut g = conn.lock().map_err(|_| "connection poisoned".to_string())?;
+                f(g.as_mut()).map_err(|e| e.to_string())
+            }),
+            move |r| Msg::Applied(tab, clear, r),
+        )
+    }
+
+    fn refresh(&self, name: &str) -> Task<Msg> {
+        let Some(conn) = self.session(name).map(|s| s.conn.clone()) else { return Task::none() };
+        let n = name.to_string();
+        Task::perform(blocking(move || with_conn(&conn, |c| Ok((c.tables()?, c.objects().unwrap_or_default())))), move |r| Msg::Refreshed(n.clone(), r))
+    }
+
+    /// Loads the signed catalog once (and again after a failure when asked to retry).
+    fn load_catalog(&mut self) -> Task<Msg> {
+        let Some(src) = catalog_source() else {
+            // No signed catalog: offer what ships with this build (plugins beside the app, pinned JDBC/Java).
+            self.plugins.catalog = None;
+            self.plugins.catalog_loading = true;
+            return Task::perform(
+                blocking(|| {
+                    let dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).ok_or("cannot locate the app folder")?;
+                    Ok(plugins::bundled_catalog(&dir))
+                }),
+                Msg::CatalogLoaded,
+            );
+        };
+        self.plugins.catalog = None;
+        self.plugins.catalog_loading = true;
+        Task::perform(
+            blocking(move || {
+                let key = plugins::parse_pubkey(PUBLISHER_KEY)?;
+                plugins::load_catalog(&src, &key)
+            }),
+            Msg::CatalogLoaded,
+        )
+    }
+
+    fn ensure_catalog(&mut self) -> Task<Msg> {
+        if self.plugins.catalog.is_none() && !self.plugins.catalog_loading { self.load_catalog() } else { Task::none() }
+    }
+
+    /// After an install: fills the open form for that driver (defaults, saved password) and, when
+    /// the form was opened by Connect, closes it and returns the connection to connect.
+    fn driver_ready(&mut self, id: &str) -> Option<Msg> {
+        let opts = self.form.as_ref().map(|f| f.values.clone()).unwrap_or_default();
+        let fields = self.fields_for(id, &opts);
+        let f = self.form.as_mut().filter(|f| f.driver == id)?;
+        for spec in &fields {
+            f.values.entry(spec.key.to_string()).or_insert_with(|| spec.default.to_string());
+        }
+        let saved = f.original.as_ref().and_then(|o| self.saved.iter().find(|c| c.name == *o));
+        if let (Some(cfg), Some(store)) = (saved, &self.store)
+            && let Ok(full) = store.resolve(cfg, &fields)
+        {
+            for (k, v) in full.options {
+                f.values.entry(k).or_insert(v);
+            }
+        }
+        f.need_install = false;
+        match f.after.take()? {
+            After::Test => Some(Msg::FormTest),
+            After::Save => Some(Msg::FormSave),
+            After::Connect => {
+                let name = f.original.clone()?;
+                self.form = None;
+                Some(Msg::Connect(name))
+            }
+        }
+    }
+
+    /// Test or Save needs a driver that is not installed: ask to install it, then carry on.
+    fn need_driver(&mut self, after: After) -> Task<Msg> {
+        if let Some(f) = &mut self.form {
+            f.need_install = true;
+            f.after = Some(after);
+            f.note = None;
+        }
+        self.plugins.note = None;
+        self.ensure_catalog()
+    }
+
+    /// Finishes a sidebar drag: `key` is the dragged row, `over` the row under the cursor.
+    fn drop_row(&mut self, key: &str, over: Option<&str>) {
+        // Empty space in the list (no row under the cursor) is the top level; a connection means
+        // "next to it"; a table is not a place to put things.
+        let dest = match over {
+            None if self.over_list() => String::new(),
+            Some(o) => match o.split_once(':') {
+                Some(("f", p)) => p.to_string(),
+                Some(("c", n)) => self.layout.folder_of(n).to_string(),
+                _ => return,
+            },
+            None => return,
+        };
+        let label = if dest.is_empty() { "the top level".to_string() } else { format!("'{dest}'") };
+        match key.split_once(':') {
+            Some(("c", name)) => {
+                if self.layout.folder_of(name) == dest {
+                    return;
+                }
+                self.layout.place(name, &dest);
+                self.status = format!("Moved {name} to {label}");
+            }
+            Some(("f", path)) => match self.layout.move_folder(path, &dest) {
+                Ok(new) => {
+                    if new != path {
+                        let re = |p: &String| match p.strip_prefix(path) {
+                            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{new}{rest}"),
+                            _ => p.clone(),
+                        };
+                        self.collapsed = self.collapsed.iter().map(re).collect();
+                    }
+                    self.status = format!("Moved folder to {label}");
+                }
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            },
+            _ => return,
+        }
+        self.collapsed.remove(&dest);
+        self.save_layout();
+    }
+
+    /// Whether the cursor is inside the sidebar's scrolling connection list (not the header/footer).
+    pub(crate) fn over_list(&self) -> bool {
+        self.cursor.x < self.side_w && self.cursor.y > 100.0 && self.cursor.y < self.win.height - 24.0 - 33.0
+    }
+
+    fn save_layout(&mut self) {
+        if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_layout(&self.layout)) {
+            self.status = format!("Could not save folders: {e}");
+        }
+    }
+
+    fn form_config(&self) -> Option<ConnectionConfig> {
+        let f = self.form.as_ref()?;
+        let mut options = f.values.clone();
+        if !f.ssh_on {
+            options.retain(|k, _| !k.starts_with("ssh_"));
+        }
+        Some(ConnectionConfig { name: f.name.trim().to_string(), driver: f.driver.clone(), options })
+    }
+
+    /// Marks `key` busy and returns the progress handle the worker thread reports into.
+    fn start_job(&mut self, key: String) -> Arc<plugins::Progress> {
+        let p = plugins::Progress::new();
+        self.plugins.busy = Some(key);
+        self.plugins.progress = Some(p.clone());
+        self.plugins.note = None;
+        p
+    }
+
+    fn refresh_java(&mut self) {
+        self.plugins.system_java = plugins::java::system_java().is_some();
+        self.plugins.java = plugins::java::java_dir().and_then(|d| plugins::java::installed_java(&d)).map(|(d, _)| d);
+    }
+
+    /// The runtime to download alongside a JDBC driver: only when neither the OS nor Datrix has Java.
+    fn java_needed(&self) -> Option<plugins::JavaDef> {
+        let cat = self.plugins.catalog.as_ref().and_then(|c| c.as_ref().ok())?;
+        if self.plugins.system_java || self.plugins.java.is_some() { None } else { cat.java.first().cloned() }
+    }
+
+    fn reload_registry(&mut self) {
+        let (reg, warnings) = build_registry();
+        self.registry = Arc::new(reg);
+        self.plugins.installed = plugins::plugins_dir().map(|d| plugins::installed(&d).0).unwrap_or_default();
+        self.plugins.jdbc = plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default();
+        self.refresh_java();
+        if let Some(w) = warnings.first() {
+            self.status = w.clone();
+        }
+    }
+
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_jdbc_connections_are_recognised() {
+        let with = |k: &str, v: &str| BTreeMap::from([(k.to_string(), v.to_string())]);
+        assert_eq!(jdbc_preset("jdbc", &with("jdbc_driver", "oracle")), Some("oracle"));
+        assert_eq!(jdbc_preset("jdbc", &with("jdbc_driver", "")), None); // custom JDBC
+        assert_eq!(jdbc_preset("jdbc", &BTreeMap::new()), None);
+        assert_eq!(jdbc_preset("postgres", &with("jdbc_driver", "oracle")), None);
+    }
+
+    #[test]
+    fn accepting_replaces_the_prefix() {
+        use text_editor::{Action, Edit, Motion};
+        let mut c: text_editor::Content = text_editor::Content::with_text("select * from us");
+        c.perform(Action::Move(Motion::DocumentEnd));
+        let cur = c.cursor();
+        let line = c.line(cur.position.line).unwrap();
+        let (pre, _) = autocomplete::prefix(&line.text, cur.position.column);
+        for _ in 0..pre.chars().count() {
+            c.perform(Action::Edit(Edit::Backspace));
+        }
+        c.perform(Action::Edit(Edit::Paste(Arc::new("users".into()))));
+        assert_eq!(c.text().trim_end(), "select * from users");
+    }
+}

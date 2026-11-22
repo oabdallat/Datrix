@@ -1,0 +1,8 @@
+//! Queries: operations that only read.
+
+pub mod autocomplete;
+pub mod browse_table;
+pub mod export_result;
+pub mod fetch_more;
+pub mod generate_sql;
+pub mod schema_snapshot;

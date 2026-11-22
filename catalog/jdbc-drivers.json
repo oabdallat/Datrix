@@ -1,0 +1,80 @@
+[
+  {
+    "id": "postgresql",
+    "name": "PostgreSQL (JDBC)",
+    "description": "Official PostgreSQL JDBC driver (pgjdbc).",
+    "version": "42.7.14",
+    "class": "org.postgresql.Driver",
+    "url_template": "jdbc:postgresql://{host}:{port}/{database}",
+    "default_port": "5432",
+    "license": "BSD-2-Clause",
+    "license_url": "https://jdbc.postgresql.org/about/license/",
+    "min_java": 11,
+    "maven": ["org.postgresql:postgresql:42.7.14"]
+  },
+  {
+    "id": "mariadb",
+    "name": "MariaDB / MySQL (JDBC)",
+    "description": "MariaDB Connector/J, works with MariaDB and MySQL servers.",
+    "version": "3.5.11",
+    "class": "org.mariadb.jdbc.Driver",
+    "url_template": "jdbc:mariadb://{host}:{port}/{database}",
+    "default_port": "3306",
+    "license": "LGPL-2.1-or-later",
+    "license_url": "https://github.com/mariadb-corporation/mariadb-connector-j/blob/master/LICENSE",
+    "min_java": 11,
+    "maven": ["org.mariadb.jdbc:mariadb-java-client:3.5.11"]
+  },
+  {
+    "id": "sqlserver",
+    "name": "SQL Server (JDBC)",
+    "description": "Microsoft JDBC driver for SQL Server and Azure SQL.",
+    "version": "13.6.2.jre11",
+    "class": "com.microsoft.sqlserver.jdbc.SQLServerDriver",
+    "url_template": "jdbc:sqlserver://{host}:{port};databaseName={database}",
+    "default_port": "1433",
+    "license": "MIT",
+    "license_url": "https://github.com/microsoft/mssql-jdbc/blob/main/LICENSE",
+    "min_java": 11,
+    "maven": ["com.microsoft.sqlserver:mssql-jdbc:13.6.2.jre11"]
+  },
+  {
+    "id": "oracle",
+    "name": "Oracle (JDBC)",
+    "description": "Oracle JDBC thin driver. Database is the service name.",
+    "version": "23.26.4.0.0",
+    "class": "oracle.jdbc.OracleDriver",
+    "url_template": "jdbc:oracle:thin:@//{host}:{port}/{database}",
+    "default_port": "1521",
+    "license": "Oracle Free Use Terms and Conditions",
+    "license_url": "https://www.oracle.com/downloads/licenses/oracle-free-license.html",
+    "min_java": 11,
+    "maven": ["com.oracle.database.jdbc:ojdbc11:23.26.4.0.0"]
+  },
+  {
+    "id": "clickhouse",
+    "name": "ClickHouse (JDBC)",
+    "description": "Official ClickHouse JDBC driver (all-in-one jar).",
+    "version": "0.11.2",
+    "class": "com.clickhouse.jdbc.ClickHouseDriver",
+    "url_template": "jdbc:clickhouse://{host}:{port}/{database}",
+    "default_port": "8123",
+    "license": "Apache-2.0",
+    "license_url": "https://github.com/ClickHouse/clickhouse-java/blob/main/LICENSE",
+    "min_java": 11,
+    "maven": ["com.clickhouse:clickhouse-jdbc:0.11.2:all"]
+  },
+  {
+    "id": "db2",
+    "name": "IBM Db2 (JDBC)",
+    "description": "IBM Data Server Driver for JDBC (Db2 LUW). Database is the database name.",
+    "version": "12.1.5.0",
+    "class": "com.ibm.db2.jcc.DB2Driver",
+    "url_template": "jdbc:db2://{host}:{port}/{database}",
+    "default_port": "50000",
+    "license": "IBM International Program License Agreement (IPLA)",
+    "license_url": "https://www.ibm.com/support/customer/csol/terms/?ref=L-DCUA-QQ54XG-01-10-2024-zz-en",
+    "min_java": 11,
+    "maven": ["com.ibm.db2:jcc:12.1.5.0"]
+  }
+]

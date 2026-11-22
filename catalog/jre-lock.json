@@ -1,0 +1,47 @@
+[
+  {
+    "platform": "windows-x86_64",
+    "version": "21.0.13.1+2",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_windows_hotspot_21.0.13.1_2.zip",
+    "sha256": "e15ee1e54a5a3b38027a09cedfa87bc3348d7dd3ce50866dd3d9671d7fffc6c1",
+    "size": 49108427,
+    "kind": "zip",
+    "license": "GPL-2.0 with Classpath Exception (Eclipse Temurin)"
+  },
+  {
+    "platform": "linux-x86_64",
+    "version": "21.0.13.1+2",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_x64_linux_hotspot_21.0.13.1_2.tar.gz",
+    "sha256": "18f44fab9065217f3ba61d0eef8a7b5f3c3713aa7293001b0d4ac10ede3850f0",
+    "size": 52190567,
+    "kind": "tgz",
+    "license": "GPL-2.0 with Classpath Exception (Eclipse Temurin)"
+  },
+  {
+    "platform": "linux-aarch64",
+    "version": "21.0.13+9",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jre_aarch64_linux_hotspot_21.0.13_9.tar.gz",
+    "sha256": "b1734db7ade49c3f6acc6ae06233b8c2dd90e3e2f00f67000ae1c972aaa64d8c",
+    "size": 51266660,
+    "kind": "tgz",
+    "license": "GPL-2.0 with Classpath Exception (Eclipse Temurin)"
+  },
+  {
+    "platform": "macos-aarch64",
+    "version": "21.0.13.1+2",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13.1%2B2/OpenJDK21U-jre_aarch64_mac_hotspot_21.0.13.1_2.tar.gz",
+    "sha256": "848feb1906c7de79de4f8391636042193fbd46eff86e26299506c4656f62c260",
+    "size": 47946379,
+    "kind": "tgz",
+    "license": "GPL-2.0 with Classpath Exception (Eclipse Temurin)"
+  },
+  {
+    "platform": "macos-x86_64",
+    "version": "21.0.13+9",
+    "url": "https://github.com/adoptium/temurin21-binaries/releases/download/jdk-21.0.13%2B9/OpenJDK21U-jre_x64_mac_hotspot_21.0.13_9.tar.gz",
+    "sha256": "c909674b1c10c261b9a3fb7e9c0efebd303e33f88a4fe84be7135b5e2d711f89",
+    "size": 41902098,
+    "kind": "tgz",
+    "license": "GPL-2.0 with Classpath Exception (Eclipse Temurin)"
+  }
+]

@@ -1,0 +1,44 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug Datrix",
+      "cargo": { "args": ["build", "--bin", "datrix-app", "--package", "datrix-app"], "filter": { "name": "datrix-app", "kind": "bin" } },
+      "cwd": "${workspaceFolder}",
+      "env": { "RUST_BACKTRACE": "1" }
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug Datrix (release)",
+      "cargo": { "args": ["build", "--release", "--bin", "datrix-app", "--package", "datrix-app"], "filter": { "name": "datrix-app", "kind": "bin" } },
+      "cwd": "${workspaceFolder}"
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug unit tests: datrix-app",
+      "cargo": { "args": ["test", "--no-run", "--package", "datrix-app"], "filter": { "name": "datrix-app", "kind": "bin" } },
+      "cwd": "${workspaceFolder}",
+      "env": { "RUST_BACKTRACE": "1" }
+    },
+    {
+      "type": "lldb",
+      "request": "launch",
+      "name": "Debug unit tests: pick crate",
+      "cargo": { "args": ["test", "--no-run", "--package", "${input:crate}", "--lib"] },
+      "cwd": "${workspaceFolder}",
+      "env": { "RUST_BACKTRACE": "1" }
+    }
+  ],
+  "inputs": [
+    {
+      "id": "crate",
+      "type": "pickString",
+      "description": "Crate to debug tests for",
+      "options": ["datrix-core", "datrix-sqlite", "datrix-postgres", "datrix-mysql", "datrix-odbc", "datrix-jdbc", "datrix-store", "datrix-plugins", "datrix-plugin-api"]
+    }
+  ]
+}

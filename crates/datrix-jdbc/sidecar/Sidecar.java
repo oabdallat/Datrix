@@ -1,0 +1,162 @@
+// Datrix JDBC sidecar. Line protocol over stdin/stdout, TAB-separated, fields escaped with
+// backslash, \t, \n, \r and \N for SQL NULL. Run with: java Sidecar.java
+import java.io.*;
+import java.net.*;
+import java.nio.charset.StandardCharsets;
+import java.sql.*;
+import java.util.*;
+
+public class Sidecar {
+    static Connection conn;
+    static PrintStream out;
+    // CANCEL arrives on the reader thread while a command runs on the worker thread.
+    static volatile Statement current;
+    static volatile boolean cancelled;
+
+    static String esc(String s) {
+        if (s == null) return "\\N";
+        StringBuilder b = new StringBuilder(s.length());
+        for (char c : s.toCharArray()) {
+            switch (c) {
+                case '\\': b.append("\\\\"); break;
+                case '\t': b.append("\\t"); break;
+                case '\n': b.append("\\n"); break;
+                case '\r': b.append("\\r"); break;
+                default: b.append(c);
+            }
+        }
+        return b.toString();
+    }
+
+    static String unesc(String s) {
+        if (s.indexOf('\\') < 0) return s;
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            if (c == '\\' && i + 1 < s.length()) {
+                char n = s.charAt(++i);
+                b.append(n == 't' ? '\t' : n == 'n' ? '\n' : n == 'r' ? '\r' : n);
+            } else b.append(c);
+        }
+        return b.toString();
+    }
+
+    static synchronized void send(String... f) {
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < f.length; i++) { if (i > 0) b.append('\t'); b.append(esc(f[i])); }
+        out.print(b.append('\n'));
+        out.flush();
+    }
+
+    static void connect(String[] a) throws Exception {
+        // CONNECT url user password driverClass jars(;-separated)
+        List<URL> urls = new ArrayList<>();
+        for (String j : a[5].split(";")) if (!j.isEmpty()) urls.add(new File(j).toURI().toURL());
+        URLClassLoader cl = new URLClassLoader(urls.toArray(new URL[0]), Sidecar.class.getClassLoader());
+        Driver d = (Driver) Class.forName(a[4], true, cl).getDeclaredConstructor().newInstance();
+        Properties p = new Properties();
+        if (!a[2].isEmpty()) p.setProperty("user", a[2]);
+        if (!a[3].isEmpty()) p.setProperty("password", a[3]);
+        conn = d.connect(a[1], p);
+        if (conn == null) throw new SQLException("driver rejected URL: " + a[1]);
+        send("OK");
+    }
+
+    static void exec(String[] a) throws Exception {
+        // EXEC limit sql. Rows are sent as they are read; CANCEL ends the result early (END 1).
+        int limit = Integer.parseInt(a[1]);
+        try (Statement st = conn.createStatement()) {
+            current = st;
+            try {
+                st.setMaxRows(limit + 1);
+                st.setFetchSize(Math.min(500, limit + 1)); // strict drivers (H2) reject a fetch size above max rows
+                if (st.execute(a[2])) {
+                    try (ResultSet rs = st.getResultSet()) {
+                        ResultSetMetaData m = rs.getMetaData();
+                        int n = m.getColumnCount();
+                        String[] cols = new String[n + 1];
+                        cols[0] = "RS";
+                        for (int i = 1; i <= n; i++) cols[i] = m.getColumnLabel(i);
+                        send(cols);
+                        int count = 0;
+                        boolean truncated = false;
+                        while (rs.next()) {
+                            if (count >= limit || cancelled) { truncated = true; break; }
+                            String[] row = new String[n + 1];
+                            row[0] = "R";
+                            for (int i = 1; i <= n; i++) row[i] = rs.getString(i);
+                            send(row);
+                            count++;
+                        }
+                        send("END", truncated ? "1" : "0");
+                    }
+                } else {
+                    send("AFFECTED", Long.toString(st.getLargeUpdateCount()));
+                }
+            } catch (SQLException e) {
+                if (!cancelled) throw e;
+                send("END", "1"); // the driver aborted the statement because we asked it to
+            } finally {
+                current = null;
+            }
+        }
+    }
+
+    static void tables() throws Exception {
+        DatabaseMetaData m = conn.getMetaData();
+        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW"})) {
+            while (rs.next()) send("R", rs.getString("TABLE_NAME"), "VIEW".equals(rs.getString("TABLE_TYPE")) ? "1" : "0");
+        }
+        send("END", "0");
+    }
+
+    static void columns(String[] a) throws Exception {
+        DatabaseMetaData m = conn.getMetaData();
+        Set<String> pk = new HashSet<>();
+        try (ResultSet rs = m.getPrimaryKeys(null, null, a[1])) { while (rs.next()) pk.add(rs.getString("COLUMN_NAME")); }
+        try (ResultSet rs = m.getColumns(null, null, a[1], "%")) {
+            while (rs.next()) {
+                String name = rs.getString("COLUMN_NAME");
+                send("R", name, rs.getString("TYPE_NAME"),
+                        rs.getInt("NULLABLE") == DatabaseMetaData.columnNoNulls ? "0" : "1", pk.contains(name) ? "1" : "0");
+            }
+        }
+        send("END", "0");
+    }
+
+    public static void main(String[] args) throws Exception {
+        out = new PrintStream(new FileOutputStream(FileDescriptor.out), false, "UTF-8");
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        java.util.concurrent.ExecutorService worker = java.util.concurrent.Executors.newSingleThreadExecutor();
+        String line;
+        while ((line = in.readLine()) != null) {
+            final String[] a = line.split("\t", -1);
+            for (int i = 0; i < a.length; i++) a[i] = unesc(a[i]);
+            if (a[0].equals("CANCEL")) {
+                cancelled = true;
+                Statement st = current;
+                if (st != null) try { st.cancel(); } catch (Throwable ignored) { }
+                continue;
+            }
+            if (a[0].equals("QUIT")) {
+                try { if (conn != null) conn.close(); } catch (Throwable ignored) { }
+                System.exit(0);
+            }
+            cancelled = false; // reset here, in submit order, so a CANCEL right behind this command still sticks
+            worker.submit(() -> {
+                try {
+                    switch (a[0]) {
+                        case "CONNECT": connect(a); break;
+                        case "EXEC": exec(a); break;
+                        case "TABLES": tables(); break;
+                        case "COLUMNS": columns(a); break;
+                        default: send("ERR", "unknown command " + a[0]);
+                    }
+                } catch (Throwable t) {
+                    send("ERR", String.valueOf(t.getMessage() != null ? t.getMessage() : t));
+                }
+            });
+        }
+        System.exit(0);
+    }
+}

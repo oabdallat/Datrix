@@ -1,0 +1,92 @@
+# Tag `vX.Y.Z` to publish the driver plugins and a signed catalog as a GitHub release.
+# The app fetches https://github.com/<repo>/releases/latest/download/catalog.json; plugin files
+# are referenced relative to it, so each release is self-contained. See docs/RELEASING.md.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  # Build the plugins on each OS. No signing key here: untrusted build steps never see it.
+  plugins:
+    strategy:
+      fail-fast: true
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest] # macos-latest is Apple silicon
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y unixodbc-dev libdbus-1-dev pkg-config
+      - name: System libraries (macOS)
+        if: runner.os == 'macOS'
+        run: brew install unixodbc
+      # The JDBC plugin embeds a precompiled Java sidecar so users only need a Java runtime.
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: cargo build --release --locked -p datrix-postgres -p datrix-mysql -p datrix-odbc -p datrix-jdbc -p datrix-plugins
+        env:
+          DATRIX_REQUIRE_SIDECAR_JAR: "1"
+      - name: Pack
+        shell: bash
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          x=""; if [ "$RUNNER_OS" = Windows ]; then x=".exe"; fi
+          t=target/release
+          $t/datrix-pack$x entries dist "$v" \
+            "postgres|PostgreSQL|PostgreSQL and compatible servers|$t/datrix-plugin-postgres$x" \
+            "mysql|MySQL / MariaDB|MySQL and MariaDB servers|$t/datrix-plugin-mysql$x" \
+            "odbc|ODBC (generic)|Any database with an ODBC driver (uses the OS driver manager)|$t/datrix-plugin-odbc$x" \
+            "jdbc|JDBC (generic)|Any database with a JDBC driver (needs a JDK)|$t/datrix-plugin-jdbc$x"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.os }}
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    needs: plugins
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - run: cargo build --release --locked -p datrix-plugins --bin datrix-pack
+      - name: JDBC driver lock
+        run: |
+          # The reviewed lock must still match Maven Central, then it is signed into the catalog.
+          target/release/datrix-pack jdbc-lock --verify catalog/jdbc-drivers.json catalog/jdbc-lock.json
+          cp catalog/jdbc-lock.json dist/jdbc-lock.json
+          # Same for the Java runtime archives (Temurin, pinned per platform).
+          target/release/datrix-pack jre-lock --verify 21 catalog/jre-lock.json
+          cp catalog/jre-lock.json dist/jre-lock.json
+      - name: Sign catalog
+        env:
+          DATRIX_SIGNING_KEY: ${{ secrets.DATRIX_SIGNING_KEY }}
+        run: |
+          : "${DATRIX_SIGNING_KEY:?add the DATRIX_SIGNING_KEY secret (docs/RELEASING.md)}"
+          key="$RUNNER_TEMP/signing.key"
+          (umask 077; printf '%s' "$DATRIX_SIGNING_KEY" > "$key")
+          target/release/datrix-pack sign dist "$key"
+          rm -f "$key"
+          rm dist/entries-*.json dist/jdbc-lock.json dist/jre-lock.json
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes

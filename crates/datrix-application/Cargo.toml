@@ -1,0 +1,15 @@
+[package]
+name = "datrix-application"
+version = "0.1.0"
+edition = "2024"
+description = "Use cases (commands and queries). Depends only on the domain; knows nothing of any UI or driver."
+
+[dependencies]
+datrix-core = { version = "0.1.0", path = "../datrix-core" }
+thiserror = "2.0.21"
+tracing = "0.1"
+
+[dev-dependencies]
+datrix-sqlite = { path = "../datrix-sqlite" }
+datrix-postgres = { path = "../datrix-postgres" }
+datrix-mysql = { path = "../datrix-mysql" }

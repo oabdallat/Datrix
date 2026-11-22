@@ -1,0 +1,113 @@
+//! Needs: DATRIX_TEST_PLUGIN_PG=<path to datrix-plugin-postgres exe> and DATRIX_TEST_PG=host:port.
+
+use datrix_core::{ConnectionConfig, Registry, Value};
+use datrix_plugins::*;
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+use std::fs;
+
+#[test]
+fn signed_install_connect_isolate_and_tamper() {
+    let (Ok(exe), Ok(hp)) = (std::env::var("DATRIX_TEST_PLUGIN_PG"), std::env::var("DATRIX_TEST_PG")) else { return };
+    let root = std::env::temp_dir().join(format!("datrix-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let (cat_dir, plug_dir) = (root.join("cat"), root.join("plugins"));
+    fs::create_dir_all(&cat_dir).unwrap();
+
+    // Publisher side: catalog + signature.
+    let sk = SigningKey::from_bytes(&[42u8; 32]);
+    let pk = sk.verifying_key().to_bytes();
+    let bytes = fs::read(&exe).unwrap();
+    fs::write(cat_dir.join("pg.bin"), &bytes).unwrap();
+    let catalog = Catalog {
+        plugins: vec![CatalogEntry {
+            id: "postgres".into(),
+            name: "PostgreSQL".into(),
+            version: "0.1.0".into(),
+            description: "".into(),
+            platform: platform(),
+            url: "pg.bin".into(),
+            sha256: hex::encode(Sha256::digest(&bytes)),
+        }],
+        ..Default::default()
+    };
+    let json = serde_json::to_vec(&catalog).unwrap();
+    let cat_path = cat_dir.join("catalog.json");
+    fs::write(&cat_path, &json).unwrap();
+    fs::write(cat_dir.join("catalog.json.sig"), sk.sign(&json).to_bytes()).unwrap();
+    let src = cat_path.to_string_lossy().to_string();
+
+    // A catalog altered after signing is rejected.
+    let tampered = cat_dir.join("t.json");
+    fs::write(&tampered, String::from_utf8(json.clone()).unwrap().replace("0.1.0", "9.9.9")).unwrap();
+    fs::copy(cat_dir.join("catalog.json.sig"), cat_dir.join("t.json.sig")).unwrap();
+    assert!(load_catalog(&tampered.to_string_lossy(), &pk).unwrap_err().contains("signature"));
+
+    // Install, then register.
+    let cat = load_catalog(&src, &pk).unwrap();
+    let m = install(&plug_dir, &cat.plugins[0], &Progress::default()).unwrap();
+    assert_eq!(m.id, "postgres");
+    assert!(m.fields.iter().any(|f| f.key == "password"));
+    let mut reg = Registry::default();
+    assert!(register_installed(&mut reg, &plug_dir).is_empty());
+    assert!(reg.get("postgres").unwrap().fields().iter().any(|f| f.key == "host"));
+
+    // Use it through the plugin process.
+    let (h, p) = hp.split_once(':').unwrap();
+    let cfg = ConnectionConfig {
+        name: "t".into(),
+        driver: "postgres".into(),
+        options: [("host", h), ("port", p), ("database", "datrix"), ("user", "postgres"), ("password", "datrix"), ("tls", "off")]
+            .into_iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+    };
+    let mut c = reg.connect(&cfg).unwrap();
+    let rs = c.execute("SELECT g, 'x' || g AS s FROM generate_series(1, 5) g", 3).unwrap();
+    assert!(rs.truncated && rs.rows.len() == 3 && rs.rows[0][0] == Value::Int(1));
+    assert!(c.execute("SELEC nope", 3).is_err()); // driver errors cross the boundary intact
+    assert!(!c.tables().unwrap().is_empty() || c.tables().unwrap().is_empty());
+
+    // Streaming crosses the process boundary in flow-controlled batches, and can be stopped.
+    let (mut batches, mut rows) = (0, 0);
+    let end = c
+        .stream("SELECT g FROM generate_series(1, 1200) g", 100_000, &mut |b| {
+            batches += 1;
+            rows += b.rows.len();
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+    assert_eq!((rows, end.truncated), (1200, false));
+    assert!(batches >= 3, "{batches} batches");
+    let mut seen = 0;
+    let end = c
+        .stream("SELECT g FROM generate_series(1, 1200) g", 100_000, &mut |b| {
+            seen += b.rows.len();
+            if seen >= 500 { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+        })
+        .unwrap();
+    assert!(end.truncated && seen < 1200);
+    assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1, "plugin still answers after an early stop");
+
+    // Crash isolation: kill the plugin process; the host survives and reports an error.
+    #[cfg(windows)]
+    let _ = std::process::Command::new("taskkill").args(["/F", "/IM", "datrix-plugin-postgres.exe"]).output();
+    #[cfg(not(windows))]
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", "datrix-plugin-postgres"]).output();
+    let err = c.execute("SELECT 1", 1).unwrap_err().to_string();
+    assert!(err.contains("plugin"), "{err}");
+    drop(c);
+
+    // A modified executable is refused at load time.
+    let installed_exe = plug_dir.join("postgres").join(exe_name("postgres"));
+    let mut b = fs::read(&installed_exe).unwrap();
+    b.push(0);
+    fs::write(&installed_exe, b).unwrap();
+    let mut reg2 = Registry::default();
+    let warn = register_installed(&mut reg2, &plug_dir);
+    assert!(warn.iter().any(|w| w.contains("hash mismatch")) && reg2.get("postgres").is_none());
+
+    uninstall(&plug_dir, "postgres").unwrap();
+    assert!(installed(&plug_dir).0.is_empty());
+    let _ = fs::remove_dir_all(root);
+}

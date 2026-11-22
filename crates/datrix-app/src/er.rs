@@ -1,0 +1,221 @@
+//! Entity-relationship diagram: tables as boxes, foreign keys as curves from the FK column to the
+//! referenced column. Layout is computed once on load; drawing is cached on a canvas.
+
+use datrix_core::{ColumnInfo, ForeignKey};
+use iced::mouse;
+use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke, Text};
+use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
+
+pub const MAX_TABLES: usize = 80;
+const ROW_H: f32 = 20.0;
+const HEAD_H: f32 = 30.0;
+const CHAR_W: f32 = 7.2;
+const GAP_X: f32 = 90.0;
+const GAP_Y: f32 = 50.0;
+const PAD: f32 = 30.0;
+
+pub struct Node {
+    pub name: String,
+    pub cols: Vec<ColumnInfo>,
+    pub pos: Point,
+    pub size: Size,
+}
+
+pub struct Er {
+    pub nodes: Vec<Node>,
+    pub fks: Vec<ForeignKey>,
+    pub size: Size,
+    /// Tables left out because of [`MAX_TABLES`].
+    pub skipped: usize,
+}
+
+fn box_size(name: &str, cols: &[ColumnInfo]) -> Size {
+    let line = |c: &ColumnInfo| c.name.chars().count() + c.data_type.chars().count() + 4;
+    let longest = cols.iter().map(line).max().unwrap_or(0).max(name.chars().count() + 2);
+    Size::new((longest as f32 * CHAR_W + 24.0).max(140.0), HEAD_H + cols.len().max(1) as f32 * ROW_H + 6.0)
+}
+
+/// Related tables end up next to each other: walk the FK graph from the best-connected table.
+fn order(names: &[String], fks: &[ForeignKey]) -> Vec<usize> {
+    let idx = |n: &str| names.iter().position(|x| x == n);
+    let mut adj = vec![vec![]; names.len()];
+    for k in fks {
+        if let (Some(a), Some(b)) = (idx(&k.table), idx(&k.ref_table))
+            && a != b {
+                adj[a].push(b);
+                adj[b].push(a);
+            }
+    }
+    let mut by_degree: Vec<usize> = (0..names.len()).collect();
+    by_degree.sort_by_key(|i| std::cmp::Reverse(adj[*i].len()));
+    let (mut seen, mut out) = (vec![false; names.len()], vec![]);
+    for start in by_degree {
+        let mut queue = std::collections::VecDeque::from([start]);
+        while let Some(i) = queue.pop_front() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            out.push(i);
+            let mut next = adj[i].clone();
+            next.sort_by_key(|j| std::cmp::Reverse(adj[*j].len()));
+            queue.extend(next);
+        }
+    }
+    out
+}
+
+pub fn build(tables: Vec<(String, Vec<ColumnInfo>)>, fks: Vec<ForeignKey>) -> Er {
+    let skipped = tables.len().saturating_sub(MAX_TABLES);
+    let tables: Vec<_> = tables.into_iter().take(MAX_TABLES).collect();
+    let names: Vec<String> = tables.iter().map(|t| t.0.clone()).collect();
+    let fks: Vec<ForeignKey> = fks.into_iter().filter(|k| names.contains(&k.table) && names.contains(&k.ref_table)).collect();
+    let sizes: Vec<Size> = tables.iter().map(|(n, c)| box_size(n, c)).collect();
+    let ord = order(&names, &fks);
+    let per_row = ((names.len() as f32).sqrt().ceil() as usize).max(1);
+
+    // Grid in walk order; column widths and row heights are the maxima so nothing overlaps.
+    let cells: Vec<(usize, usize, usize)> = ord.iter().enumerate().map(|(n, &i)| (i, n % per_row, n / per_row)).collect();
+    let rows = cells.iter().map(|c| c.2).max().map_or(0, |r| r + 1);
+    let mut col_w = vec![0f32; per_row];
+    let mut row_h = vec![0f32; rows];
+    for &(i, c, r) in &cells {
+        col_w[c] = col_w[c].max(sizes[i].width);
+        row_h[r] = row_h[r].max(sizes[i].height);
+    }
+    let x_of = |c: usize| PAD + col_w[..c].iter().map(|w| w + GAP_X).sum::<f32>();
+    let y_of = |r: usize| PAD + row_h[..r].iter().map(|h| h + GAP_Y).sum::<f32>();
+    let mut pos = vec![Point::ORIGIN; names.len()];
+    for &(i, c, r) in &cells {
+        pos[i] = Point::new(x_of(c), y_of(r));
+    }
+    let size = Size::new(x_of(per_row) - GAP_X + PAD, y_of(rows) - GAP_Y + PAD);
+    let nodes = tables
+        .into_iter()
+        .zip(pos.into_iter().zip(sizes))
+        .map(|((name, cols), (pos, size))| Node { name, cols, pos, size })
+        .collect();
+    Er { nodes, fks, size: Size::new(size.width.max(400.0), size.height.max(300.0)), skipped }
+}
+
+impl Er {
+    fn node(&self, name: &str) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.name == name)
+    }
+}
+
+pub struct View<'a> {
+    pub er: &'a Er,
+    pub cache: &'a Cache,
+}
+
+impl<M> canvas::Program<M> for View<'_> {
+    type State = ();
+
+    fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+        let k = crate::theme::tok(theme);
+        let (text_c, dim_c, line_c, fill_c, head_c, accent) = (k.ink, k.line, k.accent, k.panel, k.side, k.accent);
+        let g = self.cache.draw(renderer, bounds.size(), |f: &mut Frame| {
+            // Relationships under the boxes.
+            for k in &self.er.fks {
+                let (Some(a), Some(b)) = (self.er.node(&k.table), self.er.node(&k.ref_table)) else { continue };
+                let row_y = |n: &Node, col: Option<&String>| {
+                    let i = col.and_then(|c| n.cols.iter().position(|x| &x.name == c)).unwrap_or(0);
+                    n.pos.y + HEAD_H + i as f32 * ROW_H + ROW_H / 2.0
+                };
+                let (ay, by) = (row_y(a, k.columns.first()), row_y(b, k.ref_columns.first()));
+                let (acx, bcx) = (a.pos.x + a.size.width / 2.0, b.pos.x + b.size.width / 2.0);
+                let overlap = a.pos.x < b.pos.x + b.size.width && b.pos.x < a.pos.x + a.size.width;
+                // (start x, direction out of the start box, end x, direction out of the end box)
+                let (sx, sd, ex, ed) = if overlap {
+                    (a.pos.x + a.size.width, 1.0, b.pos.x + b.size.width, 1.0)
+                } else if acx < bcx {
+                    (a.pos.x + a.size.width, 1.0, b.pos.x, -1.0)
+                } else {
+                    (a.pos.x, -1.0, b.pos.x + b.size.width, 1.0)
+                };
+                let reach = if overlap { 70.0 } else { 45.0 };
+                let path = Path::new(|pb| {
+                    pb.move_to(Point::new(sx, ay));
+                    pb.bezier_curve_to(Point::new(sx + sd * reach, ay), Point::new(ex + ed * reach, by), Point::new(ex, by));
+                });
+                f.stroke(&path, Stroke::default().with_color(line_c).with_width(1.6));
+                f.fill(&Path::circle(Point::new(sx, ay), 3.5), line_c); // many side
+                f.fill(&Path::rectangle(Point::new(ex - 3.5, by - 3.5), Size::new(7.0, 7.0)), line_c); // one side
+            }
+            for n in &self.er.nodes {
+                let shape = Path::rounded_rectangle(n.pos, n.size, 6.0.into());
+                f.fill(&shape, fill_c);
+                f.stroke(&shape, Stroke::default().with_color(dim_c).with_width(1.0));
+                f.fill(&Path::rounded_rectangle(n.pos, Size::new(n.size.width, HEAD_H), 6.0.into()), head_c);
+                let t = |content: String, x: f32, y: f32, size: f32, color: Color| Text {
+                    content,
+                    position: Point::new(x, y),
+                    color,
+                    size: Pixels(size),
+                    ..Text::default()
+                };
+                f.fill_text(t(n.name.clone(), n.pos.x + 10.0, n.pos.y + 7.0, 15.0, text_c));
+                for (i, c) in n.cols.iter().enumerate() {
+                    let y = n.pos.y + HEAD_H + i as f32 * ROW_H + 3.0;
+                    let name = if c.primary_key { format!("🔑 {}", c.name) } else { c.name.clone() };
+                    f.fill_text(t(name, n.pos.x + 10.0, y, 13.0, if c.primary_key { accent } else { text_c }));
+                    let w = c.data_type.chars().count() as f32 * 6.4;
+                    f.fill_text(t(c.data_type.clone(), n.pos.x + n.size.width - w - 10.0, y + 1.0, 11.0, text_c.scale_alpha(0.6)));
+                }
+            }
+        });
+        vec![g]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn col(n: &str) -> ColumnInfo {
+        ColumnInfo { name: n.into(), data_type: "int".into(), nullable: false, primary_key: n == "id" }
+    }
+    fn fk(a: &str, b: &str) -> ForeignKey {
+        ForeignKey { table: a.into(), columns: vec!["id".into()], ref_table: b.into(), ref_columns: vec!["id".into()] }
+    }
+
+    #[test]
+    fn layout_places_everything_without_overlap() {
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        let cols = |n: usize| (0..n).map(|i| col(if i == 0 { "id" } else { "some_longer_column_name" })).collect::<Vec<_>>();
+        let tables = names.iter().enumerate().map(|(i, n)| (n.to_string(), cols(1 + i * 2))).collect();
+        let er = build(tables, vec![fk("a", "b"), fk("b", "c"), fk("d", "e"), fk("e", "f"), fk("f", "g"), fk("zzz", "a")]);
+        assert_eq!(er.nodes.len(), 7);
+        assert_eq!(er.fks.len(), 5, "FKs to unknown tables are dropped");
+        for (i, a) in er.nodes.iter().enumerate() {
+            assert!(a.pos.x + a.size.width <= er.size.width && a.pos.y + a.size.height <= er.size.height);
+            for b in &er.nodes[i + 1..] {
+                let apart = a.pos.x + a.size.width <= b.pos.x
+                    || b.pos.x + b.size.width <= a.pos.x
+                    || a.pos.y + a.size.height <= b.pos.y
+                    || b.pos.y + b.size.height <= a.pos.y;
+                assert!(apart, "{} overlaps {}", a.name, b.name);
+            }
+        }
+    }
+
+    #[test]
+    fn related_tables_are_adjacent_in_the_walk() {
+        let names: Vec<String> = ["x1", "y1", "x2", "y2", "x3"].iter().map(|s| s.to_string()).collect();
+        let ord = order(&names, &[fk("x1", "x2"), fk("x2", "x3"), fk("y1", "y2")]);
+        let by_name: Vec<&str> = ord.iter().map(|i| names[*i].as_str()).collect();
+        assert_eq!(by_name.len(), 5);
+        let at = |n: &str| by_name.iter().position(|x| *x == n).unwrap();
+        // the x-chain is visited as one run, then the y pair
+        assert!(at("x1").abs_diff(at("x2")) <= 2 && at("x2").abs_diff(at("x3")) <= 2);
+        assert_eq!(at("y1").abs_diff(at("y2")), 1);
+    }
+
+    #[test]
+    fn caps_table_count() {
+        let tables = (0..MAX_TABLES + 5).map(|i| (format!("t{i}"), vec![col("id")])).collect();
+        let er = build(tables, vec![]);
+        assert_eq!((er.nodes.len(), er.skipped), (MAX_TABLES, 5));
+        assert_eq!(build(vec![], vec![]).nodes.len(), 0);
+    }
+}

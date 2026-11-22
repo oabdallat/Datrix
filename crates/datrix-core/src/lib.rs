@@ -1,0 +1,437 @@
+//! Datrix core: the driver contract every database plugin implements.
+//!
+//! Drivers are deliberately synchronous and `Send`; the host runs them on worker
+//! threads so the UI never blocks. The same trait can later be served
+//! out-of-process (JSON-RPC over stdio) for isolated, separately-downloaded plugins.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("connection failed: {0}")]
+    Connect(String),
+    #[error("query failed: {0}")]
+    Query(String),
+    #[error("unknown driver: {0}")]
+    UnknownDriver(String),
+}
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// A single cell value, driver-neutral.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Value {
+    Null,
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Value::Null => f.write_str("NULL"),
+            Value::Int(i) => write!(f, "{i}"),
+            Value::Float(x) => write!(f, "{x}"),
+            Value::Text(s) => f.write_str(s),
+            Value::Blob(b) => write!(f, "<{} bytes>", b.len()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResultSet {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+    /// Rows affected, for statements that don't return rows.
+    pub affected: Option<u64>,
+    pub elapsed_ms: u128,
+    /// True when the row limit cut the result short.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TableInfo {
+    pub name: String,
+    pub is_view: bool,
+}
+
+/// A non-table database object for the browser tree (database, schema, sequence, function, index,
+/// role...). `kind` is a lowercase word the UI groups by; `ddl` is its source when cheap to get.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct DbObject {
+    pub kind: String,
+    /// Owning schema; empty for objects that live outside one (databases, roles).
+    pub schema: String,
+    pub name: String,
+    /// Short facts shown beside the name (owner, size, arguments...).
+    pub detail: String,
+    pub ddl: String,
+}
+
+impl DbObject {
+    pub fn new(kind: &str, schema: &str, name: &str, detail: &str, ddl: &str) -> Self {
+        Self { kind: kind.into(), schema: schema.into(), name: name.into(), detail: detail.into(), ddl: ddl.into() }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+/// A foreign key. Table names use the same spelling as [`TableInfo::name`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForeignKey {
+    pub table: String,
+    pub columns: Vec<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+}
+
+/// Saved connection settings. Secrets never live here; they go in the OS keyring.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionConfig {
+    pub name: String,
+    pub driver: String,
+    /// Driver-specific options (path, host, port, user, ...).
+    pub options: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FieldKind {
+    Text,
+    Number,
+    Password,
+    File,
+    /// On/off switch stored as "on" / "off". Shown under Advanced.
+    Toggle,
+}
+
+/// One input of a driver's connection form. The UI renders forms from these.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FieldSpec {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub kind: FieldKind,
+    pub default: &'static str,
+}
+
+impl FieldSpec {
+    pub const fn new(key: &'static str, label: &'static str, kind: FieldKind, default: &'static str) -> Self {
+        Self { key, label, kind, default }
+    }
+}
+
+/// How a database spells SQL. This is the one place that knows dialect differences, so the
+/// application layer never branches on a driver name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Dialect {
+    /// Double-quoted identifiers, `''` is the only string escape (SQLite, PostgreSQL, ...).
+    #[default]
+    Ansi,
+    /// Backtick identifiers; backslash is an escape character inside strings.
+    MySql,
+    /// `SELECT TOP n`, and paging needs `OFFSET .. FETCH` behind an `ORDER BY` (SQL Server).
+    SqlServer,
+    /// `FETCH FIRST n ROWS ONLY` / `OFFSET n ROWS`, statements without a trailing `;` (Oracle 12c+, DB2).
+    Fetch,
+}
+
+impl Dialect {
+    pub fn for_driver(id: &str) -> Self {
+        if id == "mysql" { Dialect::MySql } else { Dialect::Ansi }
+    }
+    /// Dialect of a catalog JDBC driver (the `jdbc_driver` option). Unknown ids keep the ANSI default.
+    pub fn for_jdbc(preset: &str) -> Self {
+        match preset {
+            "mariadb" | "mysql" => Dialect::MySql,
+            "sqlserver" => Dialect::SqlServer,
+            "oracle" | "db2" => Dialect::Fetch,
+            _ => Dialect::Ansi,
+        }
+    }
+    /// `SELECT * <rest>` cut to `n` rows; `rest` is `FROM ...` with any WHERE / ORDER BY. A statement
+    /// terminator is added only where the dialect's drivers accept one.
+    pub fn limited(self, rest: &str, n: usize) -> String {
+        match self {
+            Dialect::SqlServer => format!("SELECT TOP {n} * {rest}"),
+            Dialect::Fetch => format!("SELECT * {rest} FETCH FIRST {n} ROWS ONLY"),
+            _ => format!("SELECT * {rest} LIMIT {n};"),
+        }
+    }
+    /// Rows `offset..offset + n` of `body` (a single SELECT, no trailing `;`).
+    pub fn page(self, body: &str, offset: usize, n: usize) -> String {
+        match self {
+            Dialect::SqlServer => format!("SELECT * FROM ({body}) AS datrix_page ORDER BY (SELECT NULL) OFFSET {offset} ROWS FETCH NEXT {n} ROWS ONLY"),
+            Dialect::Fetch => format!("SELECT * FROM ({body}) datrix_page OFFSET {offset} ROWS FETCH NEXT {n} ROWS ONLY"),
+            _ => format!("SELECT * FROM ({body}) AS datrix_page LIMIT {n} OFFSET {offset}"),
+        }
+    }
+    pub fn quote_ident(self, s: &str) -> String {
+        match self {
+            Dialect::MySql => format!("`{}`", s.replace('`', "``")),
+            Dialect::Ansi | Dialect::SqlServer | Dialect::Fetch => format!("\"{}\"", s.replace('"', "\"\"")),
+        }
+    }
+    /// `schema.table` is quoted part by part.
+    pub fn quote_table(self, t: &str) -> String {
+        t.split('.').map(|p| self.quote_ident(p)).collect::<Vec<_>>().join(".")
+    }
+    pub fn quote_str(self, s: &str) -> String {
+        let s = s.replace('\'', "''");
+        format!("'{}'", if self == Dialect::MySql { s.replace('\\', "\\\\") } else { s })
+    }
+}
+
+/// What a driver can do, so the UI can say so up front instead of failing later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Capabilities {
+    pub transactions: bool,
+    pub foreign_keys: bool,
+}
+
+impl Capabilities {
+    pub fn for_driver(id: &str) -> Self {
+        // ODBC and JDBC expose no portable foreign-key metadata.
+        Capabilities { transactions: true, foreign_keys: !matches!(id, "odbc" | "jdbc") }
+    }
+}
+
+/// Rows per [`Batch`]: small enough to show quickly, big enough to amortise the hand-off.
+pub const BATCH_ROWS: usize = 500;
+
+/// A slice of a streamed result. The first batch of every stream carries the column names (and may
+/// have no rows, e.g. an empty table or a statement that returns nothing); later ones leave
+/// `columns` empty.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Batch {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Value>>,
+}
+
+/// How a stream finished.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamEnd {
+    pub affected: Option<u64>,
+    pub elapsed_ms: u128,
+    /// More rows existed than were delivered (row limit hit, or the consumer stopped early).
+    pub truncated: bool,
+}
+
+/// Receives batches; return `Break` to stop the query early.
+pub type Sink<'a> = &'a mut dyn FnMut(Batch) -> std::ops::ControlFlow<()>;
+
+/// Interrupts whatever the connection is running. Callable from any thread while a worker
+/// thread is blocked inside the driver.
+pub type Canceller = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// Delivers an already-complete result through a sink, in batches.
+pub fn emit(rs: ResultSet, sink: Sink) -> StreamEnd {
+    let end = StreamEnd { affected: rs.affected, elapsed_ms: rs.elapsed_ms, truncated: rs.truncated };
+    let mut rows = rs.rows.into_iter().peekable();
+    let mut first = Batch { columns: rs.columns, rows: vec![] };
+    loop {
+        first.rows.extend(rows.by_ref().take(BATCH_ROWS));
+        let done = rows.peek().is_none();
+        if sink(std::mem::take(&mut first)).is_break() {
+            return StreamEnd { truncated: end.truncated || !done, ..end };
+        }
+        if done {
+            return end;
+        }
+    }
+}
+
+/// Runs a stream to completion and gathers it into one [`ResultSet`].
+pub fn collect(run: impl FnOnce(Sink) -> Result<StreamEnd>) -> Result<ResultSet> {
+    let mut rs = ResultSet::default();
+    let end = run(&mut |b| {
+        if rs.columns.is_empty() {
+            rs.columns = b.columns;
+        }
+        rs.rows.extend(b.rows);
+        std::ops::ControlFlow::Continue(())
+    })?;
+    (rs.affected, rs.elapsed_ms, rs.truncated) = (end.affected, end.elapsed_ms, end.truncated);
+    Ok(rs)
+}
+
+pub trait Connection: Send {
+    /// Runs `sql`, returning at most `limit` rows (sets `truncated` if more existed).
+    fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet>;
+    /// Like [`execute`](Self::execute) but hands rows over in batches as they are read, so memory
+    /// stays bounded and the caller can stop early. The default runs `execute` and slices the
+    /// result; drivers that can read lazily override it.
+    fn stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
+        Ok(emit(self.execute(sql, limit)?, sink))
+    }
+    /// A handle that interrupts a running statement from another thread, if the driver can.
+    fn canceller(&self) -> Option<Canceller> {
+        None
+    }
+    fn tables(&mut self) -> Result<Vec<TableInfo>>;
+    /// Everything else worth browsing (schemas, sequences, functions, roles...). Best effort:
+    /// drivers skip what the user may not read. The default is "nothing", which keeps a flat table list.
+    fn objects(&mut self) -> Result<Vec<DbObject>> {
+        Ok(vec![])
+    }
+    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>>;
+    /// Every foreign key in the database. Drivers that can't tell return none.
+    fn foreign_keys(&mut self) -> Result<Vec<ForeignKey>> {
+        Ok(vec![])
+    }
+}
+
+pub trait Driver: Send + Sync {
+    fn id(&self) -> &'static str;
+    fn display_name(&self) -> &'static str;
+    fn fields(&self) -> Vec<FieldSpec>;
+    fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>>;
+    fn dialect(&self) -> Dialect {
+        Dialect::for_driver(self.id())
+    }
+    fn capabilities(&self) -> Capabilities {
+        Capabilities::for_driver(self.id())
+    }
+}
+
+/// Installed drivers. Only drivers the user installed are registered.
+#[derive(Default)]
+pub struct Registry {
+    drivers: BTreeMap<&'static str, Box<dyn Driver>>,
+}
+
+impl Registry {
+    pub fn register(&mut self, d: Box<dyn Driver>) {
+        self.drivers.insert(d.id(), d);
+    }
+    pub fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>> {
+        self.drivers
+            .get(cfg.driver.as_str())
+            .ok_or_else(|| Error::UnknownDriver(cfg.driver.clone()))?
+            .connect(cfg)
+    }
+    pub fn get(&self, id: &str) -> Option<&dyn Driver> {
+        self.drivers.get(id).map(|d| &**d)
+    }
+    pub fn ids(&self) -> impl Iterator<Item = &&'static str> {
+        self.drivers.keys()
+    }
+}
+
+/// Drivers Datrix knows about even when they are not installed, so the new-connection wizard can
+/// show the whole list and the right fields before any download. The drivers themselves reuse
+/// [`known_fields`], so the two cannot drift apart.
+pub struct KnownDriver {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub blurb: &'static str,
+}
+
+pub const KNOWN_DRIVERS: &[KnownDriver] = &[
+    KnownDriver { id: "sqlite", name: "SQLite", blurb: "A single file, or in memory" },
+    KnownDriver { id: "postgres", name: "PostgreSQL", blurb: "Server over the network" },
+    KnownDriver { id: "mysql", name: "MySQL / MariaDB", blurb: "Server over the network" },
+    KnownDriver { id: "odbc", name: "ODBC (generic)", blurb: "Any database with an ODBC driver" },
+    KnownDriver { id: "jdbc", name: "JDBC (custom jar, needs Java)", blurb: "Any database: point Datrix at a JDBC driver jar yourself" },
+];
+
+/// Connection form fields for a driver id; empty for an unknown id.
+pub fn known_fields(id: &str) -> Vec<FieldSpec> {
+    use FieldKind::*;
+    let server = |port, db, user| {
+        vec![
+            FieldSpec::new("host", "Host", Text, "localhost"),
+            FieldSpec::new("port", "Port", Number, port),
+            FieldSpec::new("database", "Database", Text, db),
+            FieldSpec::new("user", "User", Text, user),
+            FieldSpec::new("password", "Password", Password, ""),
+            // Secure by default: verified TLS. Set to "off" for local/dev servers without TLS.
+            FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
+        ]
+    };
+    match id {
+        "sqlite" => vec![FieldSpec::new("path", "Database file (empty = in-memory)", File, "")],
+        "postgres" => server("5432", "postgres", "postgres"),
+        "mysql" => server("3306", "", "root"),
+        "odbc" => vec![
+            FieldSpec::new("connection_string", "DSN or connection string (e.g. DSN=mydb or Driver={...};Server=...)", Text, ""),
+            FieldSpec::new("user", "User (optional)", Text, ""),
+            FieldSpec::new("password", "Password (optional)", Password, ""),
+        ],
+        "jdbc" => vec![
+            FieldSpec::new("url", "JDBC URL (jdbc:...)", Text, ""),
+            FieldSpec::new("driver_class", "Driver class", Text, ""),
+            FieldSpec::new("jars", "Driver jar path(s), ';' separated", File, ""),
+            FieldSpec::new("user", "User", Text, ""),
+            FieldSpec::new("password", "Password", Password, ""),
+            FieldSpec::new("java", "Java executable", Text, "java"),
+        ],
+        // A catalog JDBC driver (`jdbc_driver` option): the URL, class and jars come from the catalog,
+        // so only the usual server fields are asked; the rest are optional overrides under Advanced.
+        "jdbc-preset" => vec![
+            FieldSpec::new("host", "Host", Text, "localhost"),
+            FieldSpec::new("port", "Port", Number, ""),
+            FieldSpec::new("database", "Database", Text, ""),
+            FieldSpec::new("user", "User", Text, ""),
+            FieldSpec::new("password", "Password", Password, ""),
+            // Only offered for drivers that have a switch for it (see `datrix_plugins::jdbc::tls_off_suffix`).
+            FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
+            FieldSpec::new("url", "JDBC URL override (empty = built from the fields above)", Text, ""),
+            FieldSpec::new("driver_class", "Driver class override", Text, ""),
+            FieldSpec::new("jars", "Extra jar path(s), ';' separated", File, ""),
+            FieldSpec::new("java", "Java executable", Text, "java"),
+        ],
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_batches_and_collect_roundtrip() {
+        let rows: Vec<Vec<Value>> = (0..1203).map(|i| vec![Value::Int(i)]).collect();
+        let rs = ResultSet { columns: vec!["n".into()], rows, ..Default::default() };
+        let mut sizes = vec![];
+        emit(rs.clone(), &mut |b| {
+            sizes.push((b.columns.len(), b.rows.len()));
+            std::ops::ControlFlow::Continue(())
+        });
+        assert_eq!(sizes, [(1, 500), (0, 500), (0, 203)]);
+        let back = collect(|s| Ok(emit(rs.clone(), s))).unwrap();
+        assert_eq!((back.columns.len(), back.rows.len(), back.truncated), (1, 1203, false));
+        // an empty result still delivers its header
+        let mut n = 0;
+        emit(ResultSet { columns: vec!["a".into()], ..Default::default() }, &mut |b| {
+            n += b.columns.len();
+            std::ops::ControlFlow::Continue(())
+        });
+        assert_eq!(n, 1);
+        // stopping early marks the result truncated
+        let end = emit(rs, &mut |_| std::ops::ControlFlow::Break(()));
+        assert!(end.truncated);
+    }
+
+    #[test]
+    fn dialects_quote_differently() {
+        assert_eq!(Dialect::Ansi.quote_table("a.b\"c"), "\"a\".\"b\"\"c\"");
+        assert_eq!(Dialect::MySql.quote_table("a.b"), "`a`.`b`");
+        assert_eq!(Dialect::Ansi.quote_str("it's \\"), "'it''s \\'");
+        assert_eq!(Dialect::MySql.quote_str("it's \\"), "'it''s \\\\'");
+        assert_eq!(Dialect::for_driver("mysql"), Dialect::MySql);
+        assert_eq!([Dialect::for_jdbc("mariadb"), Dialect::for_jdbc("sqlserver"), Dialect::for_jdbc("oracle"), Dialect::for_jdbc("clickhouse")], [Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::Ansi]);
+        assert_eq!(Dialect::Ansi.limited("FROM t", 5), "SELECT * FROM t LIMIT 5;");
+        assert_eq!(Dialect::SqlServer.limited("FROM t", 5), "SELECT TOP 5 * FROM t");
+        assert_eq!(Dialect::Fetch.limited("FROM t", 5), "SELECT * FROM t FETCH FIRST 5 ROWS ONLY");
+        assert!(Dialect::Fetch.page("SELECT 1", 10, 5).ends_with("OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY"));
+        assert!(!Capabilities::for_driver("odbc").foreign_keys);
+    }
+}

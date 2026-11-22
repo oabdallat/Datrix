@@ -1,0 +1,337 @@
+//! JDBC driver: runs a small Java sidecar process (needs a JDK on the machine, only when this
+//! driver is used) that loads the user's JDBC jars. Talks to it over a line protocol on stdio.
+
+use datrix_core::*;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+const SIDECAR_SRC: &str = include_str!("../sidecar/Sidecar.java");
+/// The sidecar compiled by build.rs; empty when the build machine had no JDK.
+const SIDECAR_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/sidecar.jar"));
+
+pub struct JdbcDriver;
+
+impl Driver for JdbcDriver {
+    fn id(&self) -> &'static str {
+        "jdbc"
+    }
+    fn display_name(&self) -> &'static str {
+        "JDBC (generic, needs Java)"
+    }
+    fn fields(&self) -> Vec<FieldSpec> {
+        datrix_core::known_fields("jdbc")
+    }
+    fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>> {
+        let o = |k: &str| cfg.options.get(k).map(String::as_str).unwrap_or("");
+        let dir = dirs_dir().ok_or_else(|| Error::Connect("no user data directory".into()))?;
+        std::fs::create_dir_all(&dir).map_err(|e| Error::Connect(e.to_string()))?;
+        let java = java_exe(o("java"));
+        let mut cmd = Command::new(&java);
+        // Precompiled: a Java runtime is enough. Otherwise `java Sidecar.java` compiles it, which needs a JDK.
+        let precompiled = !SIDECAR_JAR.is_empty();
+        let target = if precompiled { dir.join("Sidecar.jar") } else { dir.join("Sidecar.java") };
+        let content: &[u8] = if precompiled { SIDECAR_JAR } else { SIDECAR_SRC.as_bytes() };
+        if std::fs::read(&target).map(|b| b != content).unwrap_or(true) {
+            std::fs::write(&target, content).map_err(|e| Error::Connect(e.to_string()))?;
+        }
+        if precompiled {
+            cmd.arg("-cp").arg(&target).arg("Sidecar");
+        } else {
+            cmd.arg(&target);
+        }
+        let mut child = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|e| {
+            Error::Connect(format!(
+                "Java 11 or newer is needed for JDBC drivers, but `{}` could not be started ({e}). Install one from Drivers & plugins (Java runtime), or set its path under Advanced.",
+                java.display()
+            ))
+        })?;
+        let stdin = child.stdin.take().unwrap();
+        let stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut conn = Jdbc { child, stdin: Arc::new(Mutex::new(stdin)), stdout };
+        // Credentials travel over stdin, never on the command line.
+        let stopped = |e: std::io::Error| {
+            let hint = if precompiled { "Is `java` version 11 or newer?" } else { "This build runs the sidecar from source, which needs a full JDK 11+ (a JRE is not enough)." };
+            Error::Connect(format!("The Java sidecar stopped before connecting. {hint} ({e})"))
+        };
+        conn.send(&["CONNECT", o("url"), o("user"), o("password"), o("driver_class"), o("jars")]).map_err(stopped)?;
+        let reply = conn.recv().map_err(stopped)?;
+        match reply[0].as_str() {
+            "OK" => Ok(Box::new(conn)),
+            _ => Err(Error::Connect(reply.get(1).cloned().unwrap_or_else(|| "unknown error".into()))),
+        }
+    }
+}
+
+/// The `java` to run: the configured path, else `$JAVA_HOME/bin/java`, else whatever is on PATH.
+fn java_exe(configured: &str) -> std::path::PathBuf {
+    let configured = configured.trim();
+    if !configured.is_empty() && configured != "java" {
+        return configured.into();
+    }
+    std::env::var_os("JAVA_HOME")
+        .map(|h| std::path::Path::new(&h).join("bin").join(format!("java{}", std::env::consts::EXE_SUFFIX)))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| "java".into())
+}
+
+fn dirs_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("XDG_DATA_HOME"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".local/share")))?;
+    Some(base.join("datrix").join("jdbc"))
+}
+
+struct Jdbc {
+    child: Child,
+    /// Shared so the canceller can write `CANCEL` while a worker thread is blocked reading rows.
+    stdin: Arc<Mutex<ChildStdin>>,
+    stdout: BufReader<ChildStdout>,
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n").replace('\r', "\\r")
+}
+
+/// `None` = SQL NULL.
+fn unesc(s: &str) -> Option<String> {
+    if s == "\\N" {
+        return None;
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+fn send_line(stdin: &Mutex<ChildStdin>, fields: &[&str]) -> std::io::Result<()> {
+    let line = fields.iter().map(|f| esc(f)).collect::<Vec<_>>().join("\t");
+    let mut w = stdin.lock().unwrap_or_else(|e| e.into_inner());
+    writeln!(w, "{line}")?;
+    w.flush()
+}
+
+impl Jdbc {
+    fn send(&mut self, fields: &[&str]) -> std::io::Result<()> {
+        send_line(&self.stdin, fields)
+    }
+
+    fn recv(&mut self) -> std::io::Result<Vec<String>> {
+        let mut line = String::new();
+        if self.stdout.read_line(&mut line)? == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "JDBC sidecar exited"));
+        }
+        let line = line.trim_end_matches(['\n', '\r']);
+        // NULL cells become the sentinel "\u{0}" so callers can tell them from empty strings.
+        Ok(line.split('\t').map(|f| unesc(f).unwrap_or_else(|| "\0".into())).collect())
+    }
+
+    fn rpc(&mut self, fields: &[&str]) -> Result<Vec<Vec<String>>> {
+        self.send(fields).map_err(|e| Error::Query(e.to_string()))?;
+        let mut out = Vec::new();
+        loop {
+            let m = self.recv().map_err(|e| Error::Query(e.to_string()))?;
+            match m[0].as_str() {
+                "ERR" => return Err(Error::Query(m.get(1).cloned().unwrap_or_default())),
+                "END" => {
+                    out.push(m);
+                    return Ok(out);
+                }
+                "AFFECTED" | "OK" => {
+                    out.push(m);
+                    return Ok(out);
+                }
+                _ => out.push(m),
+            }
+        }
+    }
+}
+
+fn cell(s: &String) -> Value {
+    if s == "\0" { Value::Null } else { Value::Text(s.clone()) }
+}
+
+impl Connection for Jdbc {
+    fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
+        collect(|sink| self.stream(sql, limit, sink))
+    }
+
+    /// The sidecar sends one line per row as it reads them; rows are grouped into batches here.
+    /// Stopping early (sink says break) sends `CANCEL` and drains the rest of the reply.
+    fn stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
+        let start = Instant::now();
+        self.send(&["EXEC", &limit.to_string(), sql]).map_err(|e| Error::Query(e.to_string()))?;
+        let end = |truncated, affected| StreamEnd { affected, elapsed_ms: start.elapsed().as_millis(), truncated };
+        let mut batch = Batch::default();
+        let (mut sent_any, mut stopped) = (false, false);
+        loop {
+            let m = self.recv().map_err(|e| Error::Query(e.to_string()))?;
+            match m[0].as_str() {
+                "RS" => batch.columns = m[1..].to_vec(),
+                "R" if !stopped => {
+                    batch.rows.push(m[1..].iter().map(cell).collect());
+                    if batch.rows.len() >= BATCH_ROWS {
+                        sent_any = true;
+                        stopped = sink(std::mem::take(&mut batch)).is_break();
+                        if stopped {
+                            let _ = self.send(&["CANCEL"]);
+                        }
+                    }
+                }
+                "END" => {
+                    let truncated = stopped || m.get(1).map(String::as_str) == Some("1");
+                    if !stopped && (!sent_any || !batch.rows.is_empty()) {
+                        let _ = sink(batch); // last (or only, possibly empty) batch carries the columns
+                    }
+                    return Ok(end(truncated, None));
+                }
+                "AFFECTED" => {
+                    let _ = sink(Batch::default());
+                    return Ok(end(false, m.get(1).and_then(|n| n.parse().ok())));
+                }
+                "ERR" if stopped => return Ok(end(true, None)), // the abort we asked for
+                "ERR" => return Err(Error::Query(m.get(1).cloned().unwrap_or_default())),
+                _ => {}
+            }
+        }
+    }
+
+    fn canceller(&self) -> Option<Canceller> {
+        let stdin = self.stdin.clone();
+        Some(Arc::new(move || {
+            let _ = send_line(&stdin, &["CANCEL"]);
+        }))
+    }
+
+    fn tables(&mut self) -> Result<Vec<TableInfo>> {
+        let mut v: Vec<TableInfo> = self
+            .rpc(&["TABLES"])?
+            .into_iter()
+            .filter(|m| m[0] == "R")
+            .map(|m| TableInfo { name: m[1].clone(), is_view: m[2] == "1" })
+            .collect();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(v)
+    }
+
+    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
+        Ok(self
+            .rpc(&["COLUMNS", table])?
+            .into_iter()
+            .filter(|m| m[0] == "R")
+            .map(|m| ColumnInfo { name: m[1].clone(), data_type: m[2].clone(), nullable: m[3] == "1", primary_key: m[4] == "1" })
+            .collect())
+    }
+}
+
+impl Drop for Jdbc {
+    fn drop(&mut self) {
+        let _ = self.send(&["QUIT"]);
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaping_roundtrip() {
+        let s = "a\tb\nc\\d\re";
+        assert_eq!(unesc(&esc(s)).as_deref(), Some(s));
+        assert_eq!(unesc("\\N"), None);
+        assert_eq!(unesc(&esc("\\N")).as_deref(), Some("\\N"));
+    }
+
+    /// Needs Java and the H2 jar (an in-memory database, no server): DATRIX_TEST_H2_JAR=/path/h2.jar,
+    /// optionally DATRIX_TEST_JDBC_JAVA. Covers the sidecar, browsing and streaming without Docker.
+    #[test]
+    fn live_h2_roundtrip() {
+        let Ok(jar) = std::env::var("DATRIX_TEST_H2_JAR") else { return };
+        let options = [
+            ("url", "jdbc:h2:mem:datrix;DB_CLOSE_DELAY=-1".to_string()),
+            ("jars", jar),
+            ("java", std::env::var("DATRIX_TEST_JDBC_JAVA").unwrap_or_else(|_| "java".into())),
+            ("driver_class", "org.h2.Driver".to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let mut c = JdbcDriver.connect(&ConnectionConfig { name: "t".into(), driver: "jdbc".into(), options }).unwrap();
+        c.execute("CREATE TABLE people(id INT PRIMARY KEY, name VARCHAR(20) NOT NULL)", 10).unwrap();
+        c.execute("INSERT INTO people VALUES (1, 'ann'), (2, 'bob')", 10).unwrap();
+        let rs = c.execute("SELECT id, name FROM people ORDER BY id", 10).unwrap();
+        assert_eq!((rs.columns.len(), rs.rows.len()), (2, 2));
+        assert!(c.tables().unwrap().iter().any(|t| t.name.eq_ignore_ascii_case("people")));
+        let cols = c.columns("PEOPLE").unwrap();
+        assert!(cols.iter().any(|x| x.name.eq_ignore_ascii_case("id") && x.primary_key));
+
+        let mut sizes = vec![];
+        let end = c.stream("SELECT x FROM SYSTEM_RANGE(1, 1200)", 10_000, &mut |b| { sizes.push(b.rows.len()); std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!((sizes.iter().sum::<usize>(), end.truncated), (1200, false));
+        let mut got = 0;
+        let end = c.stream("SELECT x FROM SYSTEM_RANGE(1, 1200)", 700, &mut |b| { got += b.rows.len(); std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!((got, end.truncated), (700, true));
+        assert!(c.execute("SELEKT 1", 1).is_err());
+        assert_eq!(c.execute("SELECT 7 AS v", 1).unwrap().rows.len(), 1); // still usable after an error
+    }
+
+    /// Needs a JDK and a JDBC driver. DATRIX_TEST_JDBC_URL (+ _JARS, _JAVA, _CLASS, _USER, _PASSWORD) against PostgreSQL.
+    #[test]
+    fn live_stream_and_cancel() {
+        let Ok(url) = std::env::var("DATRIX_TEST_JDBC_URL") else { return };
+        let env = |k: &str, d: &str| std::env::var(k).unwrap_or_else(|_| d.to_string());
+        let options = [
+            ("url", url),
+            ("jars", env("DATRIX_TEST_JDBC_JARS", "")),
+            ("java", env("DATRIX_TEST_JDBC_JAVA", "java")),
+            ("driver_class", env("DATRIX_TEST_JDBC_CLASS", "org.postgresql.Driver")),
+            ("user", env("DATRIX_TEST_JDBC_USER", "postgres")),
+            ("password", env("DATRIX_TEST_JDBC_PASSWORD", "datrix")),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let mut c = JdbcDriver.connect(&ConnectionConfig { name: "t".into(), driver: "jdbc".into(), options }).unwrap();
+        let rows = "SELECT g AS n FROM generate_series(1, 1200) g";
+
+        let mut sizes = vec![];
+        let end = c.stream(rows, 10_000, &mut |b| { sizes.push(b.rows.len()); std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!((sizes.iter().sum::<usize>(), sizes[0], end.truncated), (1200, BATCH_ROWS, false));
+
+        let mut got = 0;
+        let end = c.stream(rows, 700, &mut |b| { got += b.rows.len(); std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!((got, end.truncated), (700, true));
+
+        let mut first = 0;
+        let end = c.stream(rows, 10_000, &mut |b| { first = b.rows.len(); std::ops::ControlFlow::Break(()) }).unwrap();
+        assert!(end.truncated && first == BATCH_ROWS);
+
+        let mut cols = vec![];
+        c.stream("SELECT 1 AS x WHERE false", 10, &mut |b| { cols = b.columns; std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!(cols, ["x"]);
+
+        let cancel = c.canceller().unwrap();
+        let t = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(1500)); cancel(); });
+        let t0 = Instant::now();
+        let r = c.stream("SELECT pg_sleep(20)", 10, &mut |_| std::ops::ControlFlow::Continue(()));
+        t.join().unwrap();
+        assert!(r.is_ok() && t0.elapsed().as_secs() < 10, "cancel took {:?}: {r:?}", t0.elapsed());
+        assert_eq!(c.execute("SELECT 7 AS v", 1).unwrap().rows.len(), 1); // connection still usable
+    }
+}

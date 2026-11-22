@@ -1,0 +1,100 @@
+# Datrix architecture
+
+Hexagonal (ports and adapters) in four layers, one crate per boundary. Arrows only point inward;
+`crates/datrix-contract/tests/layers.rs` fails the build if one points out.
+
+```
+ Presentation     datrix-app         Iced UI, composition root. Owns no SQL, no driver code.
+      |
+ Application      datrix-application Use cases: commands/ (write) and queries/ (read).
+      |
+ Domain           datrix-core        Value, ResultSet, Dialect, Capabilities, and the ports:
+      ^                              Driver, Connection, Registry.
+      |
+ Infrastructure   datrix-sqlite / -postgres / -mysql / -odbc / -jdbc   driver adapters
+                  datrix-plugins + datrix-plugin-api                   out-of-process driver host
+                  datrix-store                                         saved connections + OS keyring
+                  datrix-tunnel                                        SSH tunnels
+```
+
+Support crate: `datrix-contract` holds the driver contract suite and the layer-rule test.
+
+## Rules
+
+1. `datrix-core` depends on no workspace crate. `datrix-application` depends only on `datrix-core`.
+   Adapters depend on the domain (and `plugin-api`), never on application or UI.
+2. The UI never builds SQL and never calls a `Connection` method directly. It calls a use case.
+3. Dialect differences live in `core::Dialect`; capability differences in `core::Capabilities`.
+   No `if driver == "mysql"` anywhere else.
+4. Database work runs on worker threads (`blocking()` in the UI); the UI thread only reduces messages.
+5. A new driver is finished when `datrix_contract::run` passes for it.
+
+## Adding a use case
+
+1. Add `commands/<name>.rs` (writes) or `queries/<name>.rs` (reads) in `datrix-application`.
+   Signature: `fn execute(conn: &mut dyn Connection, d: Dialect, ...) -> Result<T>`.
+   Keep a pure `sql(...)` builder next to it so it can be unit-tested without a database.
+2. Add one test: a pure assertion on the SQL, plus one SQLite round trip.
+3. In `datrix-app/src/update.rs` add a `Msg` variant, spawn the use case through `blocking(...)`,
+   and handle its result message. Rendering goes in `view.rs`.
+
+## Adding a driver
+
+Implement `Driver` + `Connection` in a new `datrix-<db>` crate (or as a plugin binary using
+`datrix-plugin-api`), add a case to `datrix-contract/tests/drivers.rs`. If its SQL dialect or
+capabilities differ, extend `Dialect::for_driver` / `Capabilities::for_driver`.
+
+## Decisions
+
+| Topic | Choice | Why |
+|---|---|---|
+| UI | Iced | already built; retained Elm loop suits message-per-operation |
+| Async | sync drivers on a blocking pool | drivers (rusqlite, odbc, jdbc bridge) are sync; `tokio::spawn_blocking` keeps the UI free |
+| Plugins | out-of-process, postcard over stdio, signed catalog | crashes and licences stay isolated |
+| CQRS | file-per-use-case, no bus | gives the structure and testability without a framework |
+| `shared` crate | not created | shared types live in the domain; DTOs live in the use case that returns them |
+| Events | Iced `Msg` + `Task` | already an event system; a second bus would duplicate it |
+
+## Streaming and cancellation
+
+```
+UI thread            worker thread (one per run)           database
+  Msg::Run  ---------> conn.stream(sql, limit, sink) ----->  cursor / row iterator
+  Msg::Stream(batch) <-- sink: bounded channel (4 batches) <-- 500 rows at a time
+  Msg::CancelRun ---> stop flag (checked per batch) + Canceller (interrupts a running statement)
+```
+
+* `Connection::stream` hands rows to a sink in `BATCH_ROWS` batches; the first batch carries the
+  column names. The sink returns `Break` to stop. `execute` is just `collect(stream)`.
+* Backpressure: the channel is bounded, so a slow UI slows the driver instead of buffering.
+* Cancel has two layers. The stop flag ends the stream at the next batch. `Connection::canceller`
+  interrupts a statement that has produced nothing yet: SQLite interrupt handle, PostgreSQL cancel
+  request, MySQL `KILL QUERY` from a second connection. Plugins stream over protocol v3 with a
+  per-batch `Continue(bool)` handshake; a v2 plugin falls back to `Execute`.
+* Postgres reads SELECTs through a server-side cursor (`FETCH FORWARD n`), MySQL and SQLite iterate
+  lazily. ODBC fetches `BATCH_ROWS` at a time through a bound text buffer and cancels with `SQLCancel` on the
+  running statement handle (the one ODBC call that is legal from another thread). JDBC's Java sidecar
+  sends rows as it reads them and keeps a reader thread, so `CANCEL` calls `Statement.cancel()`; an
+  early stop sends `CANCEL` and drains the reply.
+* The grid appends batches as they arrive; a run id drops late batches of an older run.
+* Each run reads up to `ROW_LIMIT` (100 000) rows. **Fetch more** appends the next page by re-running
+  the query as `SELECT * FROM (<sql>) AS datrix_page LIMIT n OFFSET m` (`queries/fetch_more.rs`),
+  because the shared connection can't hold a cursor open. Only a single plain SELECT/WITH is
+  pageable; unordered queries may page inconsistently; MySQL rejects duplicate column names in the
+  wrapper. Hard stop at `MAX_ROWS` (1 000 000) to bound memory.
+
+## Next on this architecture
+
+* Mid-query cancel through the plugin process (today a plugin cancels at the next batch).
+* Persistent query history and workspace layout (SQLite via the store crate).
+* Typed driver capabilities from the plugin manifest instead of `for_driver(id)`.
+
+## Driver install on demand
+
+Only SQLite ships in the binary. Every other driver is a signed plugin from the catalog
+(`DATRIX_CATALOG`). The connection form lists catalog drivers too; picking one that is not installed
+shows an install prompt (name, version, "signed catalog + pinned hash, separate process") instead of
+the fields. After `plugins::install` the registry reloads and the form fills in (defaults, and the
+saved password for an existing connection). Connecting to a saved connection whose driver is missing
+opens the same prompt and connects as soon as the install finishes. Nothing is downloaded without
+the user pressing **Install driver**.
