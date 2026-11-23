@@ -148,6 +148,10 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("role", "SELECT '', name, '', '' FROM system.roles ORDER BY name"),
         ],
         "db2" => vec![
+            // Sizes come from the admin view (KB per object kind); the user's own tables only.
+            q("tablesize", "SELECT TRIM(tabschema), tabname, CAST((data_object_p_size + index_object_p_size + long_object_p_size + lob_object_p_size + xml_object_p_size) * 1024 AS VARCHAR(30)), '' FROM TABLE(sysproc.admin_get_tab_info('', '')) WHERE tabschema NOT LIKE 'SYS%' AND tabschema NOT IN ('NULLID', 'SQLJ')"),
+            q("function", "SELECT TRIM(routineschema), routinename, '', '' FROM syscat.routines WHERE routinetype = 'F' AND routineschema NOT LIKE 'SYS%' AND routineschema NOT IN ('NULLID', 'SQLJ') ORDER BY 1, 2"),
+            q("procedure", "SELECT TRIM(routineschema), routinename, '', '' FROM syscat.routines WHERE routinetype = 'P' AND routineschema NOT LIKE 'SYS%' AND routineschema NOT IN ('NULLID', 'SQLJ') ORDER BY 1, 2"),
             q("sequence", "SELECT TRIM(seqschema), seqname, '', '' FROM syscat.sequences WHERE seqtype = 'S' AND seqschema NOT LIKE 'SYS%' ORDER BY 1, 2"),
             q("synonym", "SELECT TRIM(tabschema), tabname, base_tabname, '' FROM syscat.tables WHERE type = 'A' AND tabschema NOT LIKE 'SYS%' ORDER BY 1, 2"),
             q("index", "SELECT TRIM(indschema), indname, tabname, '' FROM syscat.indexes WHERE indschema NOT LIKE 'SYS%' ORDER BY 1, 3, 2"),

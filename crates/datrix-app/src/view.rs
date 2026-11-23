@@ -148,12 +148,13 @@ fn human_bytes(n: u64) -> String {
 
 /// A small bar (width relative to the biggest table) with the size beside it, like DBeaver's navigator.
 fn size_bar<'a>(bytes: u64, biggest: u64) -> El<'a> {
-    let w = (44.0 * bytes as f32 / biggest as f32).clamp(2.0, 44.0);
+    // Narrow on purpose: the table name gets whatever the sidebar has left, so the bar must not eat it.
+    let w = (24.0 * bytes as f32 / biggest as f32).clamp(2.0, 24.0);
     row![
-        container(container(Space::new()).width(w).height(4).style(th::size_bar)).width(44).align_x(iced::Right),
-        container(meta(human_bytes(bytes))).width(34).align_x(iced::Right),
+        container(container(Space::new()).width(w).height(4).style(th::size_bar)).width(24).align_x(iced::Right),
+        container(meta(human_bytes(bytes))).width(32).align_x(iced::Right),
     ]
-    .spacing(4)
+    .spacing(3)
     .align_y(Center)
     .into()
 }

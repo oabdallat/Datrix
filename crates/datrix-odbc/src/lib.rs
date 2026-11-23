@@ -173,12 +173,13 @@ impl Odbc {
     /// (schema, table, is_view) of every table and view; the sidebar hides the server's own schemas.
     fn listing(&mut self) -> Result<Vec<(String, String, bool)>> {
         let mut v = Vec::new();
-        for row in self.conn.tables("", "", "", "TABLE,VIEW").map_err(q)? {
+        for row in self.conn.tables("", "", "", "TABLE,VIEW,SYSTEM TABLE,SYSTEM VIEW").map_err(q)? {
             let row = row.map_err(q)?;
             let schema = row.schema.as_str().ok().flatten().unwrap_or("").to_string();
             let name = row.table.as_str().ok().flatten();
             if let Some(name) = name {
-                v.push((schema, name.to_string(), row.table_type.as_str().ok().flatten() == Some("VIEW")));
+                // PostgreSQL's driver files pg_catalog under SYSTEM TABLE; the sidebar hides them unless asked.
+                v.push((schema, name.to_string(), row.table_type.as_str().ok().flatten().is_some_and(|t| t.ends_with("VIEW"))));
             }
         }
         Ok(v)
@@ -209,6 +210,31 @@ mod tests {
         assert!(rs.truncated && rs.rows.len() == 1);
         assert!(c.tables().unwrap().iter().any(|t| t.name.to_lowercase().starts_with("datrix_t")));
         assert!(c.execute("SELEC nope", 1).is_err());
+    }
+
+    /// Any ODBC server whose driver the DBMS name maps to a catalog flavor (PostgreSQL, MySQL, MariaDB...):
+    /// DATRIX_TEST_ODBC_CAT="<connection string>". Checks the sidebar objects the flavor produces.
+    #[test]
+    fn live_catalog() {
+        let Ok(cs) = std::env::var("DATRIX_TEST_ODBC_CAT") else { return };
+        let cfg = ConnectionConfig { name: "t".into(), driver: "odbc".into(), options: [("connection_string".to_string(), cs)].into_iter().collect() };
+        let mut c = OdbcDriver.connect(&cfg).unwrap();
+        let _ = c.execute("DROP TABLE dx_cat", 1);
+        c.execute("CREATE TABLE dx_cat(id INT PRIMARY KEY, name VARCHAR(40))", 1).unwrap();
+        c.execute("INSERT INTO dx_cat VALUES (1, 'a')", 1).unwrap();
+        let tables = c.tables().unwrap();
+        let objs = c.objects().unwrap();
+        let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+        for o in &objs {
+            *kinds.entry(o.kind.as_str()).or_default() += 1;
+        }
+        eprintln!("tables={} objects={kinds:?}", tables.len());
+        let t = tables.iter().find(|t| t.name.to_lowercase().ends_with("dx_cat")).unwrap_or_else(|| panic!("dx_cat not listed: {:?}", tables.iter().take(5).map(|t| &t.name).collect::<Vec<_>>()));
+        assert!(objs.iter().any(|o| o.kind == "database" && o.detail.contains("current")), "no current database: {kinds:?}");
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == t.name), "no size row spelled {:?}", t.name);
+        assert!(objs.iter().any(|o| o.kind == "tool"), "no tools: {kinds:?}");
+        assert!(c.columns(&t.name).unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id")));
+        c.execute("DROP TABLE dx_cat", 1).unwrap();
     }
 
     /// SQL Server (LocalDB works): DATRIX_TEST_ODBC_MSSQL="Driver={ODBC Driver 17 for SQL Server};Server=(localdb)\MSSQLLocalDB;Trusted_Connection=yes;"

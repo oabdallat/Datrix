@@ -98,6 +98,14 @@ impl Connection for SqliteConn {
                 v.push(DbObject::new("sequence", "", &name, &format!("last {seq}"), &ddl));
             }
         }
+        // Bytes per table (its pages, not its indexes) for the sidebar's size bars; needs the dbstat virtual table.
+        if let Ok(mut st) = self.0.prepare("SELECT d.name, SUM(d.pgsize) FROM dbstat d JOIN sqlite_master m ON m.name = d.name AND m.type = 'table' GROUP BY d.name")
+            && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        {
+            for (name, bytes) in rows.flatten() {
+                v.push(DbObject::new("tablesize", "", &name, &bytes.to_string(), ""));
+            }
+        }
         Ok(v)
     }
 
@@ -186,6 +194,15 @@ mod tests {
         assert_eq!(c.tables().unwrap()[0].name, "u");
         let cols = c.columns("u").unwrap();
         assert!(cols[0].primary_key && !cols[1].nullable);
+    }
+
+    #[test]
+    fn table_sizes_are_reported() {
+        let mut c = SqliteDriver.connect(&mem()).unwrap();
+        c.execute("CREATE TABLE big(id INTEGER PRIMARY KEY, v TEXT)", 1).unwrap();
+        c.execute("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500) INSERT INTO big(v) SELECT hex(randomblob(40)) FROM n", 1).unwrap();
+        let size = c.objects().unwrap().into_iter().find(|o| o.kind == "tablesize" && o.name == "big").expect("no size for big");
+        assert!(size.detail.parse::<u64>().unwrap() >= 4096, "{}", size.detail);
     }
 
     #[test]
