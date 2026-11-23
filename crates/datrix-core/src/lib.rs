@@ -186,10 +186,14 @@ impl Dialect {
     /// `SELECT * <rest>` cut to `n` rows; `rest` is `FROM ...` with any WHERE / ORDER BY. A statement
     /// terminator is added only where the dialect's drivers accept one.
     pub fn limited(self, rest: &str, n: usize) -> String {
+        self.limited_cols("*", rest, n)
+    }
+    /// Like [`Dialect::limited`] with an explicit select list instead of `*`.
+    pub fn limited_cols(self, list: &str, rest: &str, n: usize) -> String {
         match self {
-            Dialect::SqlServer => format!("SELECT TOP {n} * {rest}"),
-            Dialect::Fetch => format!("SELECT * {rest} FETCH FIRST {n} ROWS ONLY"),
-            _ => format!("SELECT * {rest} LIMIT {n};"),
+            Dialect::SqlServer => format!("SELECT TOP {n} {list} {rest}"),
+            Dialect::Fetch => format!("SELECT {list} {rest} FETCH FIRST {n} ROWS ONLY"),
+            _ => format!("SELECT {list} {rest} LIMIT {n};"),
         }
     }
     /// Rows `offset..offset + n` of `body` (a single SELECT, no trailing `;`).

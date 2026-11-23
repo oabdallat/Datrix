@@ -12,9 +12,12 @@ use std::time::Duration;
 const ENV_ALLOW: &[&str] = &[
     "SystemRoot", "windir", "PATH", "TEMP", "TMP", "TMPDIR", "HOME", "LOCALAPPDATA", "XDG_DATA_HOME",
     "JAVA_HOME", "LANG", "ODBCINI", "ODBCSYSINI", "LD_LIBRARY_PATH",
-    // The JDBC plugin passes these on to its Java sidecar (see datrix-jdbc ENV_ALLOW); dropping them here broke
-    // drivers that read user.home (USERPROFILE on Windows: ClickHouse died with a NullPointerException on load),
-    // Kerberos, Oracle's TNS_ADMIN and proxies. Same list as the sidecar's: nothing new reaches the driver.
+];
+
+/// Extra variables for the JDBC plugin only, which passes them on to its Java sidecar (see datrix-jdbc
+/// ENV_ALLOW). Dropping them broke drivers that read user.home (USERPROFILE on Windows: ClickHouse died with a
+/// NullPointerException on load), Kerberos, Oracle's TNS_ADMIN and proxies. Native plugins never get them.
+const JDBC_ENV: &[&str] = &[
     "USERPROFILE", "APPDATA", "LC_ALL", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "KRB5CCNAME", "KRB5_CONFIG", "KRB5_KTNAME", "KRB5_CLIENT_KTNAME",
     "SSL_CERT_FILE", "SSL_CERT_DIR", "TNS_ADMIN", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 ];
@@ -71,7 +74,8 @@ fn stderr_sink(exe: &std::path::Path) -> Stdio {
 fn spawn(exe: &std::path::Path) -> std::io::Result<Child> {
     let mut cmd = Command::new(exe);
     cmd.env_clear();
-    for k in ENV_ALLOW {
+    let jdbc = exe.file_stem().is_some_and(|s| s.to_string_lossy().ends_with("jdbc"));
+    for k in ENV_ALLOW.iter().chain(if jdbc { JDBC_ENV } else { &[] }) {
         if let Some(v) = std::env::var_os(k) {
             cmd.env(k, v);
         }

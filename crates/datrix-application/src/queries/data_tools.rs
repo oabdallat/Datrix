@@ -267,7 +267,8 @@ pub fn condition(col: &str, v: &Value, op: Op, d: Dialect) -> Option<String> {
 pub fn and_filter(existing: &str, cond: &str) -> String {
     let f = existing.trim().trim_end_matches(';').trim();
     let f = f.strip_prefix("where ").or_else(|| f.strip_prefix("WHERE ")).unwrap_or(f).trim();
-    if f.is_empty() { cond.to_string() } else if f.contains(" or ") || f.contains(" OR ") { format!("({f}) AND {cond}") } else { format!("{f} AND {cond}") }
+    let has_or = f.split_whitespace().any(|w| w.eq_ignore_ascii_case("or"));
+    if f.is_empty() { cond.to_string() } else if has_or { format!("({f}) AND {cond}") } else { format!("{f} AND {cond}") }
 }
 
 /// What a selection holds: counts for everything, numbers for the numeric cells.
@@ -491,6 +492,8 @@ mod tests {
         assert_eq!(and_filter("", "a = 1"), "a = 1");
         assert_eq!(and_filter("WHERE x > 2;", "a = 1"), "x > 2 AND a = 1");
         assert_eq!(and_filter("x = 1 OR y = 2", "a = 1"), "(x = 1 OR y = 2) AND a = 1");
+        assert_eq!(and_filter("a=1 Or b=2", "c = 3"), "(a=1 Or b=2) AND c = 3");
+        assert_eq!(and_filter("x = 1\nor y = 2", "a = 1"), "(x = 1\nor y = 2) AND a = 1");
     }
 
     #[test]

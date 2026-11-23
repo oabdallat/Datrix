@@ -144,12 +144,17 @@ pub fn has_tree(objects: &[DbObject]) -> bool {
 
 /// Schemas that belong to the server rather than the user (SQL Server, PostgreSQL, MySQL, Oracle, Db2, ClickHouse).
 pub fn is_system_schema(s: &str) -> bool {
-    const SYSTEM: [&str; 24] = [
+    // Exact names only: a prefix rule would hide the user's own `db_app` or `system_logs`.
+    const SYSTEM: [&str; 48] = [
         "information_schema", "mysql", "performance_schema", "guest", "nullid", "sqlj", "xdb", "ctxsys", "mdsys", "ordsys", "ordplugins", "olapsys", "wmsys", "exfsys",
         "appqossys", "audsys", "outln", "dbsnmp", "lbacsys", "dvsys", "ojvmsys", "gsmadmin_internal", "anonymous", "oracle_ocm",
+        // SQL Server, Oracle, Db2
+        "sys", "system", "sysman", "sysbackup", "sysdg", "syskm", "sysrac", "sysibm", "syscat", "sysstat", "systools", "sysfun", "sysproc", "sysibmadm", "sysibminternal", "sysibmts",
+        // SQL Server's fixed database roles
+        "db_owner", "db_accessadmin", "db_securityadmin", "db_ddladmin", "db_backupoperator", "db_datareader", "db_datawriter", "db_denydatareader",
     ];
     let l = s.to_ascii_lowercase();
-    SYSTEM.contains(&l.as_str()) || l.starts_with("pg_") || l.starts_with("db_") || l.starts_with("sys")
+    SYSTEM.contains(&l.as_str()) || l == "db_denydatawriter" || l == "syspublic" || l.starts_with("pg_")
 }
 
 /// Databases the server keeps for itself (SQL Server master/model/msdb/tempdb, MySQL mysql/sys...).

@@ -62,6 +62,7 @@ impl App {
                 if let Some(t) = self.tab(id) {
                     t.editor = text_editor::Content::with_text(&sql);
                     t.total = None;
+                    t.count_gen += 1;
                     t.anchor = None;
                     t.page = 0;
                 }
@@ -507,6 +508,10 @@ impl App {
                 t.table = None;
                 t.editing = None;
                 t.inserting = None;
+                // Typed SQL is not the table's pages: row numbers and Previous/Next must not carry over.
+                t.page = 0;
+                t.total = None;
+                t.count_gen += 1;
                 // The selection if there is one, else the statement under the cursor.
                 let text = t.editor.text();
                 let cur = t.editor.cursor().position;
@@ -539,6 +544,9 @@ impl App {
                 t.table = None;
                 t.editing = None;
                 t.inserting = None;
+                t.page = 0;
+                t.total = None;
+                t.count_gen += 1;
                 t.script = (!list.is_empty()).then_some((0, list.len() + 1));
                 t.queue = list;
                 self.run_in_tab(id, first)
@@ -550,7 +558,8 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::StartEdit => {
+            Msg::EditKey if !self.grid_ready() => Task::none(),
+            Msg::EditKey | Msg::StartEdit => {
                 let id = self.active;
                 let Some(t) = self.tab(id) else { return Task::none() };
                 match (t.selected, &t.table) {
@@ -1534,10 +1543,27 @@ impl App {
                 let pks: Vec<String> =
                     s.cols.get(table).into_iter().flatten().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
                 let (d, table, rs) = (self.dialect(sess), table.clone(), rs.clone());
+                // A block of rows is all-or-nothing, unless the session already holds a manual transaction
+                // (the user's Commit/Rollback decides) or the database has no explicit BEGIN (Oracle, Db2).
+                let own_tx = if last > first && !s.manual { begin_sql(d) } else { None };
                 self.exec_one(id, s.conn.clone(), true, move |conn| {
                     let pks: Vec<&str> = pks.iter().map(String::as_str).collect();
+                    if let Some(b) = own_tx {
+                        conn.execute(b, 1)?;
+                    }
                     for row in first..=last {
-                        delete_row::execute(conn, d, &table, &rs, &pks, row).map_err(|e| format!("{e} (row {}; {} before it were deleted)", row + 1, row - first))?;
+                        if let Err(e) = delete_row::execute(conn, d, &table, &rs, &pks, row) {
+                            let kept = if own_tx.is_some() {
+                                let _ = conn.execute("ROLLBACK", 1);
+                                "none were deleted".to_string()
+                            } else {
+                                format!("{} before it were deleted", row - first)
+                            };
+                            return Err(format!("{e} (row {}; {kept})", row + 1).into());
+                        }
+                    }
+                    if own_tx.is_some() {
+                        conn.execute("COMMIT", 1)?;
                     }
                     Ok(())
                 })
@@ -1850,7 +1876,9 @@ impl App {
                 }
                 let page = (t.page as i64 + i64::from(dir)).max(0) as usize;
                 // Stable pages need a stable order: the user's sort, else the primary key.
-                let pk = self.session(&sess).and_then(|s| s.cols.get(&table)).and_then(|c| c.iter().find(|c| c.primary_key)).map(|c| c.name.clone());
+                // No key either: the first column, so SQL Server (which has no implicit order) still pages consistently.
+                let cols = self.session(&sess).and_then(|s| s.cols.get(&table));
+                let pk = cols.and_then(|c| c.iter().find(|c| c.primary_key).or(c.first())).map(|c| c.name.clone());
                 let order = t.order.clone().or(pk.map(|p| (p, false)));
                 let n = browse_table::PREVIEW_ROWS;
                 let sql = browse_table::sql_page(&table, self.dialect(&sess), &t.filter, order.as_ref().map(|(c, d)| (c.as_str(), *d)), page * n, n);
@@ -1870,6 +1898,7 @@ impl App {
                 let Some(s) = self.session(sess) else { return Task::none() };
                 let sql = browse_table::count_sql(table, self.dialect(sess), &t.filter);
                 let conn = s.conn.clone();
+                let cg = t.count_gen;
                 self.status = "Counting rows...".into();
                 Task::perform(
                     blocking(move || {
@@ -1880,10 +1909,13 @@ impl App {
                             _ => Err("the database returned no count".to_string()),
                         })
                     }),
-                    move |r| Msg::Counted(id, r),
+                    move |r| Msg::Counted(id, cg, r),
                 )
             }
-            Msg::Counted(id, r) => {
+            Msg::Counted(id, cg, r) => {
+                if self.tab(id).is_none_or(|t| t.count_gen != cg) {
+                    return Task::none(); // the filter or query changed while counting
+                }
                 match r {
                     Ok(n) => {
                         self.status = format!("{n} rows match");

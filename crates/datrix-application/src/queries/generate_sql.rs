@@ -35,7 +35,7 @@ pub fn sql(kind: Kind, table: &str, cols: &[ColumnInfo], d: Dialect) -> String {
             let list = if names.is_empty() { "*".to_string() } else { names.join(",
        ") };
             format!("{}
-", d.limited(&format!("FROM {t}"), 100).replacen("SELECT *", &format!("SELECT {list}"), 1))
+", d.limited_cols(&list, &format!("FROM {t}"), 100))
         }
         Kind::Ddl => {
             let mut lines: Vec<String> = cols.iter().map(|c| format!("  {} {}{}", q(c), if c.data_type.is_empty() { "TEXT" } else { &c.data_type }, if c.nullable { "" } else { " NOT NULL" })).collect();
@@ -106,6 +106,16 @@ mod tests {
 
     fn col(n: &str, pk: bool) -> ColumnInfo {
         ColumnInfo { name: n.into(), data_type: "int".into(), nullable: true, primary_key: pk }
+    }
+
+    #[test]
+    fn select_columns_lists_them_in_every_dialect() {
+        let cols = [col("id", true), col("name", false)];
+        for d in [Dialect::Ansi, Dialect::SqlServer, Dialect::Fetch] {
+            let s = sql(Kind::SelectColumns, "t", &cols, d);
+            assert!(s.contains("\"id\"") && !s.contains('*'), "{s}");
+        }
+        assert!(sql(Kind::SelectColumns, "t", &cols, Dialect::SqlServer).starts_with("SELECT TOP 100 "));
     }
 
     #[test]

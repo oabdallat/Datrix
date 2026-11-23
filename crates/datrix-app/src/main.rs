@@ -350,6 +350,8 @@ struct Tab {
     total: Option<u64>,
     /// Page of the table preview (0 = first PREVIEW_ROWS rows).
     page: usize,
+    /// Bumped whenever the rows a count would describe change, so a count still in flight is dropped.
+    count_gen: u32,
     /// Find-in-results text; Enter jumps to the next cell containing it.
     find: String,
     /// Statements of a running script still to go, and (done, total).
@@ -819,7 +821,9 @@ enum Msg {
     CountRows,
     /// Previous (-1) / next (+1) page of the table preview.
     Page(i32),
-    Counted(u64, Result<u64, String>),
+    Counted(u64, u32, Result<u64, String>),
+    /// Enter / F2 in the grid: edit the selected cell unless a dialog or page is on top.
+    EditKey,
     /// Header click: none -> ascending -> descending -> none.
     SortCycle(usize),
     FindText(String),
@@ -966,6 +970,7 @@ impl App {
             total: None,
             find: String::new(),
             page: 0,
+            count_gen: 0,
             queue: Default::default(),
             script: None,
         });
@@ -1075,7 +1080,7 @@ impl App {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::GlobalUp),
             Event::Window(window::Event::Resized(s)) | Event::Window(window::Event::Opened { size: s, .. }) => Some(Msg::Resized(s)),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => Some(Msg::Escape),
-            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F2), .. }) => Some(Msg::StartEdit),
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F2), .. }) => Some(Msg::EditKey),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "w" => Some(Msg::CloseActive),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "t" => Some(Msg::NewTab),
             Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Msg::Mods(m)),
@@ -1096,7 +1101,7 @@ impl App {
                         Named::Home => Some(Msg::MoveSel(0, -1_000_000, ext)),
                         Named::End => Some(Msg::MoveSel(0, 1_000_000, ext)),
                         Named::Delete => Some(Msg::DeleteRow), // two steps: the first press asks, the second deletes
-                        Named::Enter | Named::F2 => Some(Msg::StartEdit),
+                        Named::Enter | Named::F2 => Some(Msg::EditKey),
                         _ => None,
                     }
                 }
