@@ -117,19 +117,106 @@ public class Sidecar {
         }
     }
 
-    static void tables() throws Exception {
-        DatabaseMetaData m = conn.getMetaData();
-        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW"})) {
-            while (rs.next()) send("R", rs.getString("TABLE_NAME"), "VIEW".equals(rs.getString("TABLE_TYPE")) ? "1" : "0");
+    /** Schemas that belong to the server, not the user (PostgreSQL, SQL Server, Oracle, Db2, ClickHouse, H2...). */
+    static final Set<String> SYSTEM = new HashSet<>(java.util.Arrays.asList(
+            "information_schema", "sys", "system", "guest",
+            // Oracle
+            "sysman", "outln", "dbsnmp", "xdb", "ctxsys", "mdsys", "ordsys", "ordplugins", "olapsys", "wmsys", "exfsys", "appqossys",
+            "audsys", "gsmadmin_internal", "lbacsys", "dvsys", "dvf", "ojvmsys", "remote_scheduler_agent", "dip", "anonymous", "xs$null",
+            "oracle_ocm", "ords_metadata", "ords_public_user", "gsmcatuser", "gsmuser", "gsmrootuser", "sys$umf", "sysbackup", "sysdg", "syskm", "sysrac",
+            // Db2
+            "sysibm", "syscat", "sysstat", "systools", "sysfun", "sysproc", "sysibmadm", "sysibminternal", "sysibmts", "syspublic", "nullid", "sqlj", "syscat_ext"));
+
+    static boolean system(String s) {
+        if (s == null) return false; // MySQL-style drivers have no schemas, and their tables are not system ones
+        String l = s.toLowerCase();
+        return SYSTEM.contains(l) || l.startsWith("pg_") || l.startsWith("db_");
+    }
+
+    static String defaultSchema() {
+        try { return conn.getSchema(); } catch (Throwable t) { return null; }
+    }
+
+    /** SCHEMAS: the default schema first (marked "1"), then the other user schemas. */
+    static void schemas() throws Exception {
+        String def = defaultSchema();
+        try (ResultSet rs = conn.getMetaData().getSchemas()) {
+            while (rs.next()) {
+                String s = rs.getString("TABLE_SCHEM");
+                if (!system(s)) send("R", s, s.equals(def) ? "1" : "0");
+            }
         }
         send("END", "0");
     }
 
+    /** TABLES: schema, name, view flag. System schemas are left out. */
+    static void tables() throws Exception {
+        DatabaseMetaData m = conn.getMetaData();
+        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW"})) {
+            while (rs.next()) {
+                String s = rs.getString("TABLE_SCHEM");
+                if (!system(s)) send("R", s == null ? "" : s, rs.getString("TABLE_NAME"), "VIEW".equals(rs.getString("TABLE_TYPE")) ? "1" : "0");
+            }
+        }
+        send("END", "0");
+    }
+
+    /** ROUTINES: schema, name, "1" for a procedure. Best effort, capped. */
+    static void routines() throws Exception {
+        int n = 0;
+        try (ResultSet rs = conn.getMetaData().getProcedures(null, null, "%")) {
+            while (rs.next() && n < 2000) {
+                String s = rs.getString("PROCEDURE_SCHEM");
+                if (system(s)) continue;
+                String name = rs.getString("PROCEDURE_NAME");
+                int semi = name.indexOf(';'); // SQL Server appends ";1"
+                if (semi > 0) name = name.substring(0, semi);
+                send("R", s == null ? "" : s, name, rs.getShort("PROCEDURE_TYPE") == DatabaseMetaData.procedureReturnsResult ? "0" : "1");
+                n++;
+            }
+        }
+        send("END", "0");
+    }
+
+    /** FKS: table schema, table, referenced schema, referenced table, columns and referenced columns (joined by ). */
+    static void foreignKeys() throws Exception {
+        DatabaseMetaData m = conn.getMetaData();
+        List<String[]> tabs = new ArrayList<>();
+        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE"})) {
+            while (rs.next() && tabs.size() < 1000) {
+                String s = rs.getString("TABLE_SCHEM");
+                if (!system(s)) tabs.add(new String[]{s, rs.getString("TABLE_NAME")});
+            }
+        }
+        for (String[] t : tabs) {
+            Map<String, String[]> fks = new LinkedHashMap<>();
+            try (ResultSet rs = m.getImportedKeys(null, t[0], t[1])) {
+                while (rs.next()) {
+                    String ps = nz(rs.getString("PKTABLE_SCHEM")), pt = rs.getString("PKTABLE_NAME");
+                    String key = rs.getString("FK_NAME") + "|" + ps + "|" + pt;
+                    String[] f = fks.get(key);
+                    if (f == null) { f = new String[]{ps, pt, "", ""}; fks.put(key, f); }
+                    String sep = String.valueOf((char) 31); // joins the column names of one key
+                    f[2] += (f[2].isEmpty() ? "" : sep) + rs.getString("FKCOLUMN_NAME");
+                    f[3] += (f[3].isEmpty() ? "" : sep) + rs.getString("PKCOLUMN_NAME");
+                }
+            } catch (SQLException ignored) { continue; } // one unreadable table must not hide the rest
+            for (String[] f : fks.values()) send("R", nz(t[0]), t[1], f[0], f[1], f[2], f[3]);
+        }
+        send("END", "0");
+    }
+
+    static String nz(String s) { return s == null ? "" : s; }
+
     static void columns(String[] a) throws Exception {
         DatabaseMetaData m = conn.getMetaData();
+        // "schema.table" as listed by TABLES; a bare name lives in the default schema.
+        int dot = a[1].indexOf('.');
+        String schema = dot < 0 ? defaultSchema() : a[1].substring(0, dot);
+        String table = dot < 0 ? a[1] : a[1].substring(dot + 1);
         Set<String> pk = new HashSet<>();
-        try (ResultSet rs = m.getPrimaryKeys(null, null, a[1])) { while (rs.next()) pk.add(rs.getString("COLUMN_NAME")); }
-        try (ResultSet rs = m.getColumns(null, null, a[1], "%")) {
+        try (ResultSet rs = m.getPrimaryKeys(null, schema, table)) { while (rs.next()) pk.add(rs.getString("COLUMN_NAME")); }
+        try (ResultSet rs = m.getColumns(null, schema, table, "%")) {
             while (rs.next()) {
                 String name = rs.getString("COLUMN_NAME");
                 send("R", name, rs.getString("TYPE_NAME"),
@@ -166,6 +253,9 @@ public class Sidecar {
                         case "CONNECT": connect(a); break;
                         case "EXEC": exec(a); break;
                         case "TABLES": tables(); break;
+                        case "SCHEMAS": schemas(); break;
+                        case "ROUTINES": routines(); break;
+                        case "FKS": foreignKeys(); break;
                         case "COLUMNS": columns(a); break;
                         default: send("ERR", "unknown command " + a[0]);
                     }

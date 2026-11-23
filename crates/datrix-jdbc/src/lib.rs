@@ -203,6 +203,11 @@ impl Jdbc {
     }
 }
 
+/// `schema.table`, or the bare name for `public` (like the native PostgreSQL driver) and for schema-less databases.
+fn qualify(schema: &str, table: &str) -> String {
+    if schema.is_empty() || schema.eq_ignore_ascii_case("public") { table.to_string() } else { format!("{schema}.{table}") }
+}
+
 fn cell(s: &String) -> Value {
     if s == "\0" { Value::Null } else { Value::Text(s.clone()) }
 }
@@ -264,10 +269,33 @@ impl Connection for Jdbc {
             .rpc(&["TABLES"])?
             .into_iter()
             .filter(|m| m[0] == "R")
-            .map(|m| TableInfo { name: m[1].clone(), is_view: m[2] == "1" })
+            .map(|m| TableInfo { name: qualify(&m[1], &m[2]), is_view: m[3] == "1" })
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(v)
+    }
+
+    /// User schemas (the sidebar nests tables under them) and stored routines; routines are best effort.
+    fn objects(&mut self) -> Result<Vec<DbObject>> {
+        let schema_name = |s: &str| if s.eq_ignore_ascii_case("public") { "public".to_string() } else { s.to_string() };
+        let mut out: Vec<DbObject> =
+            self.rpc(&["SCHEMAS"])?.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new("schema", "", &schema_name(&m[1]), "", "")).collect();
+        if let Ok(rows) = self.rpc(&["ROUTINES"]) {
+            out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| {
+                DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")
+            }));
+        }
+        Ok(out)
+    }
+
+    fn foreign_keys(&mut self) -> Result<Vec<ForeignKey>> {
+        let list = |s: &str| s.split('\u{1f}').map(String::from).collect::<Vec<_>>();
+        Ok(self
+            .rpc(&["FKS"])?
+            .into_iter()
+            .filter(|m| m[0] == "R")
+            .map(|m| ForeignKey { table: qualify(&m[1], &m[2]), ref_table: qualify(&m[3], &m[4]), columns: list(&m[5]), ref_columns: list(&m[6]) })
+            .collect())
     }
 
     fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
@@ -292,6 +320,14 @@ impl Drop for Jdbc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_are_qualified_like_the_native_drivers() {
+        assert_eq!(qualify("public", "t"), "t");
+        assert_eq!(qualify("PUBLIC", "T"), "T");
+        assert_eq!(qualify("", "t"), "t");
+        assert_eq!(qualify("dbo", "t"), "dbo.t");
+    }
 
     #[test]
     fn escaping_roundtrip() {
@@ -323,6 +359,19 @@ mod tests {
         assert!(c.tables().unwrap().iter().any(|t| t.name.eq_ignore_ascii_case("people")));
         let cols = c.columns("PEOPLE").unwrap();
         assert!(cols.iter().any(|x| x.name.eq_ignore_ascii_case("id") && x.primary_key));
+
+        // Schema layout: user schemas only, other schemas' tables qualified, keys and routines listed.
+        c.execute("CREATE SCHEMA audit", 1).unwrap();
+        c.execute("CREATE TABLE audit.log(id INT PRIMARY KEY, person INT, FOREIGN KEY (person) REFERENCES public.people(id))", 1).unwrap();
+        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_lowercase()).collect();
+        assert!(names.contains(&"people".into()) && names.contains(&"audit.log".into()), "{names:?}");
+        assert!(names.iter().all(|n| !n.contains("information_schema") && !n.starts_with("sys.")), "{names:?}");
+        let objs = c.objects().unwrap();
+        let schemas: Vec<String> = objs.iter().filter(|o| o.kind == "schema").map(|o| o.name.to_lowercase()).collect();
+        assert!(schemas.contains(&"public".into()) && schemas.contains(&"audit".into()) && !schemas.contains(&"information_schema".into()), "{schemas:?}");
+        assert!(c.columns("AUDIT.LOG").unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id") && x.primary_key));
+        let fks = c.foreign_keys().unwrap();
+        assert!(fks.iter().any(|f| f.table.eq_ignore_ascii_case("audit.log") && f.ref_table.eq_ignore_ascii_case("people") && f.columns == ["PERSON"]), "{fks:?}");
 
         let mut sizes = vec![];
         let end = c.stream("SELECT x FROM SYSTEM_RANGE(1, 1200)", 10_000, &mut |b| { sizes.push(b.rows.len()); std::ops::ControlFlow::Continue(()) }).unwrap();
