@@ -547,13 +547,6 @@ impl App {
                     _ => Task::none(),
                 }
             }
-            Msg::CancelEdit => {
-                let id = self.active;
-                if let Some(t) = self.tab(id) {
-                    t.editing = None;
-                }
-                Task::none()
-            }
             Msg::CloseActive => {
                 let id = self.active;
                 self.update(Msg::CloseTab(id))
@@ -1341,16 +1334,9 @@ impl App {
             Msg::SelectCell(r, c) => {
                 let id = self.active;
                 let Some(t) = self.tab(id) else { return Task::none() };
-                // A changed value waits for Save or Cancel; clicking elsewhere must not drop it silently.
-                if let (Some((er, ec)), Some(Ok(rs))) = (t.editing, &t.result) {
-                    let before = match rs.rows.get(er).and_then(|row| row.get(ec)) {
-                        Some(Value::Null) | None => String::new(),
-                        Some(v) => v.to_string(),
-                    };
-                    if before != t.edit && (er, ec) != (r, c) {
-                        self.status = "Save or cancel the edit first".into();
-                        return Task::none();
-                    }
+                // Clicking elsewhere stages the open edit; nothing is written until Save.
+                if t.editing != Some((r, c)) {
+                    t.stage();
                 }
                 // A second click on the same cell within 350 ms edits it in place.
                 let now = std::time::Instant::now();
@@ -1358,13 +1344,9 @@ impl App {
                 t.last_click = Some((r, c, now));
                 t.selected = Some((r, c));
                 t.confirm_delete = false;
-                t.edit = match &t.result {
-                    Some(Ok(rs)) => match rs.rows.get(r).and_then(|row| row.get(c)) {
-                        Some(Value::Null) | None => String::new(),
-                        Some(v) => v.to_string(),
-                    },
-                    _ => String::new(),
-                };
+                if t.editing != Some((r, c)) {
+                    t.edit = t.current(r, c);
+                }
                 if double && t.table.is_some() {
                     t.editing = Some((r, c));
                     return Task::batch([iced::widget::operation::focus(grid::EDIT_ID), iced::widget::operation::select_all(grid::EDIT_ID)]);
@@ -1379,42 +1361,75 @@ impl App {
                 }
                 Task::none()
             }
+            // Enter: stage the text box. Set NULL: stage NULL. Nothing is written until SaveEdits.
             Msg::Apply(null) => {
                 let id = self.active;
+                let Some(t) = self.tab(id) else { return Task::none() };
+                if null {
+                    if let Some((r, c)) = t.editing.or(t.selected) {
+                        t.editing = None;
+                        if t.original_is_null(r, c) {
+                            t.pending.remove(&(r, c));
+                        } else {
+                            t.pending.insert((r, c), None);
+                        }
+                        t.edit = t.current(r, c);
+                    }
+                } else {
+                    t.stage();
+                }
+                Task::none()
+            }
+            Msg::DiscardEdits => {
+                let id = self.active;
+                if let Some(t) = self.tab(id) {
+                    t.editing = None;
+                    t.pending.clear();
+                    if let Some((r, c)) = t.selected {
+                        t.edit = t.current(r, c);
+                    }
+                }
+                Task::none()
+            }
+            Msg::SaveEdits => {
+                let id = self.active;
+                if let Some(t) = self.tab(id) {
+                    t.stage();
+                }
                 let t = self.active_tab();
-                let (Some(table), Some((r, c)), Some(Ok(rs)), Some(sess)) = (&t.table, t.selected, &t.result, &t.session) else {
+                let (Some(table), Some(Ok(rs)), Some(sess)) = (&t.table, &t.result, &t.session) else { return Task::none() };
+                if t.pending.is_empty() {
                     return Task::none();
-                };
+                }
                 let Some(s) = self.session(sess) else { return Task::none() };
                 let pks: Vec<String> =
                     s.cols.get(table).into_iter().flatten().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
-                let (d, table, rs, new) = (self.dialect(sess), table.clone(), rs.clone(), (!null).then(|| t.edit.clone()));
-                // Enter on an unchanged value just leaves edit mode.
-                let before = match rs.rows.get(r).and_then(|row| row.get(c)) {
-                    Some(Value::Null) | None => String::new(),
-                    Some(v) => v.to_string(),
-                };
-                if !null && new.as_deref() == Some(before.as_str()) {
-                    if let Some(t) = self.tab(id) {
-                        t.editing = None;
-                    }
-                    return Task::none();
-                }
+                // Key columns last, so a row's other cells are still found by its old key.
+                let mut edits: Vec<(usize, usize, Option<String>)> = t.pending.iter().map(|(&(r, c), v)| (r, c, v.clone())).collect();
+                edits.sort_by_key(|&(_, c, _)| rs.columns.get(c).is_some_and(|n| pks.contains(n)));
+                let (d, table, rs) = (self.dialect(sess), table.clone(), rs.clone());
                 self.exec_one(id, s.conn.clone(), false, move |conn| {
                     let pks: Vec<&str> = pks.iter().map(String::as_str).collect();
-                    edit_cell::execute(conn, d, &EditCell { table: &table, rows: &rs, pks: &pks, row: r, col: c, new: new.as_deref() })
+                    let total = edits.len();
+                    for (done, (r, c, new)) in edits.into_iter().enumerate() {
+                        edit_cell::execute(conn, d, &EditCell { table: &table, rows: &rs, pks: &pks, row: r, col: c, new: new.as_deref() })
+                            .map_err(|e| format!("{e} ({done} of {total} edits were already written; the rest are still staged)"))?;
+                    }
+                    Ok(())
                 })
             }
             Msg::Applied(id, clear, r) => match r {
                 Ok(()) => {
-                    self.status = "1 row changed".into();
                     let Some(t) = self.tab(id) else { return Task::none() };
+                    let n = t.pending.len();
                     t.confirm_delete = false;
                     t.inserting = None;
                     t.editing = None;
+                    t.pending.clear();
                     if clear {
                         t.selected = None;
                     }
+                    self.status = if n > 1 { format!("{n} cells changed") } else { "1 row changed".into() };
                     self.rerun(id)
                 }
                 Err(e) => {
