@@ -811,6 +811,12 @@ pub fn cell_bg(state: CellState) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+/// A cell with a staged (unsaved) edit: warm wash, like DBeaver's orange.
+pub fn cell_pending(t: &Theme) -> container::Style {
+    let k = tok(t);
+    container::Style { background: Some(Background::Color(alpha(k.warn, 0.28))), ..Default::default() }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum CellState {
     Plain,

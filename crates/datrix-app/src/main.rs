@@ -325,11 +325,53 @@ struct Tab {
     show_sql: bool,
     /// The cell being edited in place.
     editing: Option<(usize, usize)>,
+    /// Staged cell edits (row, col) -> new value (`None` = NULL), written together by Save.
+    pending: BTreeMap<(usize, usize), Option<String>>,
     /// Last cell click, to recognise a double click.
     last_click: Option<(usize, usize, std::time::Instant)>,
     /// Statements of a running script still to go, and (done, total).
     queue: std::collections::VecDeque<String>,
     script: Option<(usize, usize)>,
+}
+
+impl Tab {
+    /// Text of a cell as loaded (NULL shows as empty).
+    fn original(&self, r: usize, c: usize) -> String {
+        match &self.result {
+            Some(Ok(rs)) => match rs.rows.get(r).and_then(|row| row.get(c)) {
+                Some(Value::Null) | None => String::new(),
+                Some(v) => v.to_string(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    fn original_is_null(&self, r: usize, c: usize) -> bool {
+        matches!(&self.result, Some(Ok(rs)) if matches!(rs.rows.get(r).and_then(|row| row.get(c)), Some(Value::Null)))
+    }
+
+    /// Text a cell should open with: its staged value if it has one.
+    fn current(&self, r: usize, c: usize) -> String {
+        match self.pending.get(&(r, c)) {
+            Some(v) => v.clone().unwrap_or_default(),
+            None => self.original(r, c),
+        }
+    }
+
+    /// Moves the text box content into the staged edits (or drops the stage when it equals the loaded value)
+    /// and closes the text box.
+    fn stage(&mut self) {
+        if let Some((r, c)) = self.editing.take() {
+            // Untouched text box (even over a staged NULL): nothing to do.
+            if self.edit != self.current(r, c) {
+                if self.edit == self.original(r, c) {
+                    self.pending.remove(&(r, c));
+                } else {
+                    self.pending.insert((r, c), Some(self.edit.clone()));
+                }
+            }
+        }
+    }
 }
 
 struct Form {
@@ -625,7 +667,10 @@ enum Msg {
     Explain,
     ToggleSql,
     StartEdit,
-    CancelEdit,
+    /// Write every staged cell edit.
+    SaveEdits,
+    /// Drop every staged cell edit.
+    DiscardEdits,
     CloseActive,
     Stream(u64, u64, StreamEvent),
     CancelRun,
@@ -825,6 +870,7 @@ impl App {
             append_from: None,
             show_sql: true,
             editing: None,
+            pending: BTreeMap::new(),
             last_click: None,
             queue: Default::default(),
             script: None,
@@ -848,6 +894,7 @@ impl App {
         t.result = None;
         t.selected = None;
         t.editing = None;
+        t.pending.clear();
     }
 
     /// Sessions of a connection (itself and its `name / database` ones) holding uncommitted changes.
@@ -988,6 +1035,7 @@ impl App {
             } else {
                 t.result = None;
                 t.selected = None;
+                t.pending.clear();
                 t.append_from = None;
             }
             t.sql = shown_sql;

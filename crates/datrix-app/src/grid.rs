@@ -69,6 +69,8 @@ pub fn view<'a, M: Clone + 'static>(
     // Column types and primary-key flags (by column index) when the result is a table; may be empty.
     types: &[String],
     pks: &[bool],
+    // Staged edits (row, col) -> new value; shown instead of the loaded value and tinted.
+    pending: &std::collections::BTreeMap<(usize, usize), Option<String>>,
     // Grab a column's right edge to resize it / open the column menu.
     on_resize: &dyn Fn(usize) -> M,
     on_head: &dyn Fn(usize) -> M,
@@ -113,6 +115,13 @@ pub fn view<'a, M: Clone + 'static>(
                     .height(ROW_H - 1.0)
                     .into()
             } else {
+                let staged = pending.get(&(idx, ci));
+                let shown = match staged {
+                    Some(Some(s)) => Value::Text(s.clone()),
+                    Some(None) => Value::Null,
+                    None => v.clone(),
+                };
+                let v = &shown;
                 let num = matches!(v, Value::Int(_) | Value::Float(_));
                 let t = match v {
                     Value::Null => text("NULL").size(11.5).font(th::mono_italic()).style(th::t_faint),
@@ -120,7 +129,7 @@ pub fn view<'a, M: Clone + 'static>(
                     v => text(v.to_string()).size(11.5).font(th::mono()).wrapping(iced::widget::text::Wrapping::None),
                 };
                 let t = container(t).width(Fill).align_x(if num { iced::alignment::Horizontal::Right } else { iced::alignment::Horizontal::Left });
-                match on_cell {
+                let cell: Element<'a, M> = match on_cell {
                     None => container(t).width(*w).height(ROW_H - 1.0).padding([0, 10]).align_y(iced::Center).clip(true).into(),
                     Some(f) => button(container(t).clip(true))
                         .width(*w)
@@ -129,7 +138,8 @@ pub fn view<'a, M: Clone + 'static>(
                         .style(th::cell(selected == Some((idx, ci))))
                         .on_press(f(idx, ci))
                         .into(),
-                }
+                };
+                if staged.is_some() { container(cell).style(th::cell_pending).into() } else { cell }
             };
             cells = cells.push(cell).push(vline(ROW_H - 1.0));
         }

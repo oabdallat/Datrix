@@ -1447,7 +1447,7 @@ impl App {
             Some(Ok(rs)) => {
                 let cb: &dyn Fn(usize, usize) -> Msg = &Msg::SelectCell;
                 let edit = tab.editing.map(|(r, c)| grid::Edit { row: r, col: c, value: &tab.edit, on_input, submit: Msg::Apply(false) });
-                grid::view(rs, &tab.widths, tab.scroll_y, tab.view_h, Msg::Scrolled, tab.table.is_some().then_some(cb), tab.selected, edit, &types, &pks, &Msg::ColStart, &Msg::ColMenu)
+                grid::view(rs, &tab.widths, tab.scroll_y, tab.view_h, Msg::Scrolled, tab.table.is_some().then_some(cb), tab.selected, edit, &types, &pks, &tab.pending, &Msg::ColStart, &Msg::ColMenu)
             }
         };
         let results: El = match self.res_tab {
@@ -1495,26 +1495,21 @@ impl App {
             _ => None,
         };
         let mut show_bar = false;
-        if let Some(col) = editing_col {
+        let staged = tab.pending.len() + usize::from(tab.editing.is_some_and(|(r, c)| tab.edit != tab.current(r, c) && !tab.pending.contains_key(&(r, c))));
+        if editing_col.is_some() || staged > 0 {
             show_bar = true;
-            let before = match (tab.editing, &tab.result) {
-                (Some((r, c)), Some(Ok(rs))) => match rs.rows.get(r).and_then(|row| row.get(c)) {
-                    Some(datrix_core::Value::Null) | None => String::new(),
-                    Some(v) => v.to_string(),
-                },
-                _ => String::new(),
-            };
-            let dirty = before != tab.edit;
-            bar = bar.push(icon(Ico::Edit, 14.0, Tone::Accent)).push(text(format!("Editing {col}")).size(12.5).font(th::medium()));
-            if dirty {
-                let clip = |v: &str| if v.chars().count() > 24 { format!("{}...", v.chars().take(24).collect::<String>()) } else { v.to_string() };
-                let old = if before.is_empty() { "NULL".to_string() } else { clip(&before) };
-                bar = bar.push(text(format!("{old}  ->  {}", clip(&tab.edit))).size(11.5).font(th::mono()).style(th::t_warn));
-                bar = bar.push(sbtn(Ico::Check, Tone::OnAccent, "Save change", Some(Msg::Apply(false)), th::primary));
-            } else {
-                bar = bar.push(text("Type a new value").size(11.5).style(th::t_faint));
+            if let Some(col) = editing_col {
+                bar = bar.push(icon(Ico::Edit, 14.0, Tone::Accent)).push(text(format!("Editing {col}")).size(12.5).font(th::medium()));
+                bar = bar.push(sbtn(Ico::Trash, Tone::Ink, "Set NULL", Some(Msg::Apply(true)), th::subtle));
+                if staged == 0 {
+                    bar = bar.push(text("Enter keeps the change, Esc undoes it").size(11.5).style(th::t_faint));
+                }
             }
-            bar = bar.push(sbtn(Ico::Close, Tone::Ink, "Cancel", Some(Msg::CancelEdit), th::subtle)).push(sbtn(Ico::Trash, Tone::Ink, "Set NULL", Some(Msg::Apply(true)), th::subtle));
+            if staged > 0 {
+                bar = bar.push(text(format!("{staged} unsaved {}", if staged == 1 { "change" } else { "changes" })).size(12).font(th::medium()).style(th::t_warn));
+                bar = bar.push(sbtn(Ico::Check, Tone::OnAccent, "Save", Some(Msg::SaveEdits), th::primary));
+                bar = bar.push(sbtn(Ico::Close, Tone::Ink, "Cancel", Some(Msg::DiscardEdits), th::subtle));
+            }
         } else if tab.table.is_some() {
             show_bar = true;
             bar = bar.push(sbtn(Ico::AddRow, Tone::Ink, "Row", Some(Msg::StartInsert), th::subtle)).push(sbtn(Ico::Upload, Tone::Ink, "Import CSV", Some(Msg::StartImport), th::subtle));
