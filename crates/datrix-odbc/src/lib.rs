@@ -132,20 +132,24 @@ impl Connection for Odbc {
     }
 
     fn tables(&mut self) -> Result<Vec<TableInfo>> {
-        let mut v = Vec::new();
-        for row in self.conn.tables("", "", "", "TABLE,VIEW").map_err(q)? {
-            let row = row.map_err(q)?;
-            if let Some(name) = row.table.as_str().ok().flatten() {
-                v.push(TableInfo { name: name.to_string(), is_view: row.table_type.as_str().ok().flatten() == Some("VIEW") });
-            }
-        }
+        let mut v: Vec<TableInfo> = self.listing()?.into_iter().map(|(s, name, is_view)| TableInfo { name: qualify(&s, &name), is_view }).collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(v)
     }
 
+    /// The schemas that hold user tables, so the sidebar nests them like the other drivers.
+    fn objects(&mut self) -> Result<Vec<DbObject>> {
+        let mut schemas: Vec<String> = self.listing()?.into_iter().map(|(s, _, _)| s).filter(|s| !s.is_empty()).collect();
+        schemas.sort();
+        schemas.dedup();
+        Ok(schemas.iter().map(|s| DbObject::new("schema", "", if s.eq_ignore_ascii_case("public") { "public" } else { s }, "", "")).collect())
+    }
+
     fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
+        // "schema.table" as listed by `tables`; a bare name matches in any schema.
+        let (schema, table) = table.split_once('.').unwrap_or(("", table));
         let mut v = Vec::new();
-        for row in self.conn.columns("", "", table, "").map_err(q)? {
+        for row in self.conn.columns("", schema, table, "").map_err(q)? {
             let row = row.map_err(q)?;
             if let Some(name) = row.column_name.as_str().ok().flatten() {
                 v.push(ColumnInfo {
@@ -158,6 +162,36 @@ impl Connection for Odbc {
         }
         Ok(v)
     }
+}
+
+impl Odbc {
+    /// (schema, table, is_view) of every user table and view; the server's own schemas are left out.
+    fn listing(&mut self) -> Result<Vec<(String, String, bool)>> {
+        let mut v = Vec::new();
+        for row in self.conn.tables("", "", "", "TABLE,VIEW").map_err(q)? {
+            let row = row.map_err(q)?;
+            let schema = row.schema.as_str().ok().flatten().unwrap_or("").to_string();
+            let name = row.table.as_str().ok().flatten();
+            if let (Some(name), false) = (name, is_system_schema(&schema)) {
+                v.push((schema, name.to_string(), row.table_type.as_str().ok().flatten() == Some("VIEW")));
+            }
+        }
+        Ok(v)
+    }
+}
+
+/// Schemas that belong to the server, not the user (SQL Server, PostgreSQL, Oracle, Db2...).
+fn is_system_schema(s: &str) -> bool {
+    const SYSTEM: [&str; 16] = [
+        "information_schema", "sys", "system", "guest", "sysibm", "syscat", "sysstat", "systools", "sysfun", "sysproc", "sysibmadm", "nullid", "sqlj", "xdb", "ctxsys", "mdsys",
+    ];
+    let l = s.to_ascii_lowercase();
+    SYSTEM.contains(&l.as_str()) || l.starts_with("pg_") || l.starts_with("db_")
+}
+
+/// `schema.table`, or the bare name for `public` and for databases without schemas.
+fn qualify(schema: &str, table: &str) -> String {
+    if schema.is_empty() || schema.eq_ignore_ascii_case("public") { table.to_string() } else { format!("{schema}.{table}") }
 }
 
 #[cfg(test)]
@@ -187,6 +221,14 @@ mod tests {
         let Ok(cs) = std::env::var("DATRIX_TEST_ODBC_MSSQL") else { return };
         let cfg = ConnectionConfig { name: "t".into(), driver: "odbc".into(), options: [("connection_string".to_string(), cs)].into_iter().collect() };
         let mut c = OdbcDriver.connect(&cfg).unwrap();
+        // Layout: no system views, user schemas listed, tables qualified by schema (dbo is not "public").
+        c.execute("IF OBJECT_ID('dbo.datrix_lay') IS NULL CREATE TABLE dbo.datrix_lay(id INT PRIMARY KEY)", 1).unwrap();
+        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
+        assert!(names.contains(&"dbo.datrix_lay".to_string()), "{names:?}");
+        assert!(names.iter().all(|n| !n.to_lowercase().contains("information_schema") && !n.starts_with("sys.")), "{names:?}");
+        assert!(c.objects().unwrap().iter().any(|o| o.kind == "schema" && o.name == "dbo"));
+        assert!(c.columns("dbo.datrix_lay").unwrap().iter().any(|x| x.name == "id"));
+        c.execute("DROP TABLE dbo.datrix_lay", 1).unwrap();
         let rows = "SELECT TOP 1200 ROW_NUMBER() OVER (ORDER BY a.object_id) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b";
 
         let mut sizes = vec![];
