@@ -197,4 +197,4 @@ jobs:
       - name: Publish the public release
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        run: gh release edit "v${{ needs.version.outputs.version }}" --repo "$PUBLIC_REPO" --draft=false --latest
+        run: gh release edit "v${{ needs.version.outputs.version }}" --repo "$PUBLIC_REPO" --draft=false --prerelease=false --latest
