@@ -134,9 +134,9 @@ Versions start at **0.0.1** and live in one place: `[workspace.package] version`
 inherits it). Nothing is released by pushing a tag. You do it by hand:
 
 1. Bump `version` in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), commit, push to `main`.
-2. On GitHub create a release: tag `v<version>` (exactly the Cargo.toml version, e.g. `v0.0.1`) on that
+2. On GitHub create a release: a tag that contains the Cargo.toml version as a whole token (`v0.0.1`, `Datrix-v0.0.1`, `v0.0.1-alpha`; not `v0.0.10`) on that
    commit, write the notes, **Publish release**.
-3. Publishing triggers `release.yml`, which first fails if the tag differs from `Cargo.toml`, then builds
+3. Publishing triggers `release.yml`, which first fails if the tag does not contain the `Cargo.toml` version (file names use the Cargo.toml version, not the tag), then builds
    everything and **attaches** it to your release (it never creates or tags one):
    * the driver plugins for Windows, Linux and macOS, plus the signed `catalog.json` / `catalog.json.sig`;
    * the app per OS: a portable archive (`datrix-<version>-<platform>.zip|tar.gz`) **and an installer**,
