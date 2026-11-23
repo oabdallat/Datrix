@@ -417,7 +417,7 @@ impl App {
         let body = trow(
             8.0 + f32::from(depth) * 14.0,
             connected.is_some().then_some(!shut),
-            monogram(&crate::providers::pick_of(&c.driver, &c.options), connected.is_some()), // a catalog JDBC connection shows its database's logo
+            monogram(&self.pick(c), connected.is_some()), // a catalog JDBC or ODBC connection shows its database's logo
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
             if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::visible_tables(&s.tables, &s.objects, self.show_system).to_string())) },
         );

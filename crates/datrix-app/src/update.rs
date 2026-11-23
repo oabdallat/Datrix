@@ -835,6 +835,14 @@ impl App {
                             self.status.push_str(&format!(" · {n}"));
                         }
                         self.shut_conns.remove(&name);
+                        if let Some(p) = objects.iter().find(|o| o.kind == "product").map(|o| o.name.clone())
+                            && self.products.get(&name) != Some(&p)
+                        {
+                            self.products.insert(name.clone(), p);
+                            if let Some(st) = &self.store {
+                                let _ = st.save_products(&self.products);
+                            }
+                        }
                         self.sessions.push(Session {
                             name: name.clone(),
                             dialect,

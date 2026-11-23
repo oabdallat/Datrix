@@ -238,6 +238,15 @@ fn objects_or_note(c: &mut dyn Connection) -> (Vec<DbObject>, Option<String>) {
 
 /// Asks a generic (ODBC / custom JDBC) server what it is, so quoting matches the real database:
 /// a MySQL behind ODBC needs backslash escaping, SQL Server needs `N''`. None = unknown (ANSI).
+/// Best guess of the database behind an ODBC connection string from the driver or DSN it names.
+fn odbc_guess(cs: &str) -> Option<&'static str> {
+    let l = cs.to_ascii_lowercase();
+    [("sql server", "sqlserver"), ("sqlserver", "sqlserver"), ("mssql", "sqlserver"), ("postgres", "postgresql"), ("mariadb", "mariadb"), ("maria", "mariadb"), ("mysql", "mysql"), ("oracle", "oracle"), ("db2", "db2"), ("clickhouse", "clickhouse"), ("sqlite", "sqlite")]
+        .into_iter()
+        .find(|(k, _)| l.contains(k))
+        .map(|(_, id)| id)
+}
+
 fn probe_dialect(c: &mut dyn Connection) -> Option<Dialect> {
     // A stock MySQL answers VERSION() with just "8.0.36", so the last probe asks for the server's comment
     // ("MySQL Community Server - GPL", "mariadb.org binary distribution"), which names the product.
@@ -581,6 +590,9 @@ struct App {
     folder_edit: Option<FolderEdit>,
     /// Connected connections whose table list is folded away.
     shut_conns: BTreeSet<String>,
+    /// What an ODBC connection turned out to be (`postgresql`, `sqlserver`...), remembered across runs so its
+    /// logo shows before it is connected. A DSN name says nothing about the database behind it.
+    products: BTreeMap<String, String>,
     /// Sidebar shows the server's own schemas, databases and tables (pg_catalog, sys, sqlite_*...).
     show_system: bool,
     registry: Arc<Registry>,
@@ -817,6 +829,7 @@ impl App {
             collapsed: BTreeSet::new(),
             folder_edit: None,
             shut_conns: BTreeSet::new(),
+            products: store.as_ref().map(|s| s.products()).unwrap_or_default(),
             show_system: false,
             registry: Arc::new(reg),
             plugins: PluginsView { jdbc: plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default(), system_java: plugins::java::system_java().is_some(), java: plugins::java::java_dir().and_then(|d| plugins::java::installed_java(&d)).map(|(d, _)| d), ..Default::default() },
@@ -1117,10 +1130,22 @@ impl App {
         self.saved.iter().find(|c| c.name == sess).or_else(|| sess.split_once(" / ").and_then(|(b, _)| self.saved.iter().find(|c| c.name == b)))
     }
 
+    /// Pick id used for a connection's logo and family: JDBC catalog drivers are `jdbc:<id>`, and an ODBC
+    /// connection is whatever database it was last seen to be, or what its connection string names.
+    fn pick(&self, c: &ConnectionConfig) -> String {
+        if c.driver == "odbc" {
+            let guess = c.options.get("connection_string").map(|s| odbc_guess(s));
+            if let Some(p) = self.products.get(&c.name).map(String::as_str).or(guess.flatten()) {
+                return format!("jdbc:{p}"); // the same ids as the catalog JDBC drivers, so logos and providers line up
+            }
+        }
+        providers::pick_of(&c.driver, &c.options)
+    }
+
     /// Database family of a session (`postgres`, `sqlserver`...), whichever way it is reached.
     fn flavor(&self, sess: &str) -> &'static str {
         let Some(c) = self.saved_of(sess) else { return "other" };
-        match providers::provider_of(&providers::pick_of(&c.driver, &c.options)).map(|p| p.id) {
+        match providers::provider_of(&self.pick(c)).map(|p| p.id) {
             Some("sqlite") => "sqlite",
             Some("postgres") => "postgres",
             Some("mysql") => "mysql",

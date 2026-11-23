@@ -147,6 +147,10 @@ impl Connection for Odbc {
         let flavor = self.conn.database_management_system_name().map(|n| datrix_core::catalog::flavor_of_dbms(&n)).unwrap_or_default();
         out.extend(datrix_core::catalog::list(self, &flavor));
         datrix_core::catalog::mark_system(&mut out);
+        // Tells the sidebar which database this DSN really is (for its logo and the right admin SQL).
+        if !flavor.is_empty() {
+            out.push(DbObject::new("product", "", &flavor, "", ""));
+        }
         Ok(out)
     }
 

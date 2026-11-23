@@ -139,7 +139,7 @@ const PLAIN: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictio
 const DB_LEVEL: [Kind; 9] = [Kind::DbTrigger, Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 
 pub fn has_tree(objects: &[DbObject]) -> bool {
-    objects.iter().any(|o| o.kind != "tablesize")
+    objects.iter().any(|o| !matches!(o.kind.as_str(), "tablesize" | "product"))
 }
 
 /// Schemas that belong to the server rather than the user (SQL Server, PostgreSQL, MySQL, Oracle, Db2, ClickHouse).
