@@ -1,8 +1,11 @@
-# Releases are made by hand: create a GitHub release whose tag contains the version in Cargo.toml
-# (workspace.package.version) as a whole token: `v0.0.1`, `Datrix-v0.0.1`, `v0.0.1-alpha` (not `v0.0.10`). Publishing it starts this workflow, which builds the plugins, the signed
-# catalog and the app, and attaches them to that release. Nothing here creates or tags a release.
-# The app fetches https://github.com/<repo>/releases/latest/download/catalog.json; plugin files
-# are referenced relative to it, so each release is self-contained. See docs/RELEASING.md.
+# This repo is private. Releases are made by hand here: create a GitHub release whose tag contains the version
+# in Cargo.toml (workspace.package.version) as a whole token (`v0.0.1`, `Datrix-v0.0.1`, `v0.0.1-alpha`; not
+# `v0.0.10`) and publish it. That starts this workflow, which builds the plugins, the signed catalog and the app,
+# and uploads everything to a PUBLIC repo (datrix-releases), because users cannot download from a private one.
+# There the release is created as a draft, filled by the jobs below, and published only when every job passed,
+# as tag `v<Cargo.toml version>` (whatever the private tag was called), so `releases/latest/download/` is stable.
+# The app fetches https://github.com/<owner>/datrix-releases/releases/latest/download/catalog.json; plugin files
+# are referenced relative to it. Needs the RELEASES_TOKEN secret. See docs/RELEASING.md.
 name: release
 
 on:
@@ -14,6 +17,7 @@ permissions:
 
 env:
   TAG: ${{ github.event.release.tag_name }}
+  PUBLIC_REPO: ${{ github.repository_owner }}/datrix-releases
 
 jobs:
   # Fail early (before any build) if the tag is not the version in the source.
@@ -34,6 +38,24 @@ jobs:
           esc=$(printf '%s' "$v" | sed 's/\./\\./g')
           printf '%s' "$TAG" | grep -Eq "(^|[^0-9.])${esc}([^0-9.]|\$)" || { echo "Release tag '$TAG' does not contain Cargo.toml version $v"; exit 1; }
           echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  # Creates the (draft) release in the public repo that the jobs below fill.
+  public-release:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+          NOTES: ${{ github.event.release.body }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          : "${GH_TOKEN:?add the RELEASES_TOKEN secret (docs/RELEASING.md)}"
+          if gh release view "v$VERSION" --repo "$PUBLIC_REPO" >/dev/null 2>&1; then
+            echo "release v$VERSION already exists in $PUBLIC_REPO (re-run): reusing it"
+          else
+            gh release create "v$VERSION" --repo "$PUBLIC_REPO" --draft --title "Datrix $VERSION" --notes "${NOTES:-Datrix $VERSION}"
+          fi
 
   # Build the plugins on each OS. No signing key here: untrusted build steps never see it.
   plugins:
@@ -81,10 +103,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [version, plugins]
+    needs: [version, plugins, public-release]
     runs-on: ubuntu-latest
-    permissions:
-      contents: write # attach files to the release
     steps:
       - uses: actions/checkout@v4
         with:
@@ -115,15 +135,15 @@ jobs:
           target/release/datrix-pack sign dist "$key"
           rm -f "$key"
           rm dist/entries-*.json dist/jdbc-lock.json dist/jre-lock.json
-      - name: Publish
+      - name: Upload to the public release
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$TAG" dist/* --clobber
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: gh release upload "v${{ needs.version.outputs.version }}" dist/* --repo "$PUBLIC_REPO" --clobber
 
   # The app itself, attached to the same release: a portable archive and an installer per OS
   # (Windows Inno Setup .exe, macOS .dmg, Linux AppImage; scripts in packaging/). Code signing is still open.
   app:
-    needs: version
+    needs: [version, public-release]
     strategy:
       fail-fast: false
       matrix:
@@ -132,8 +152,6 @@ jobs:
           - { os: ubuntu-latest, name: linux-x64 }
           - { os: macos-latest, name: macos-arm64 }
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -147,14 +165,14 @@ jobs:
       - run: cargo build --release --locked -p datrix-app
         env:
           DATRIX_PUBLISHER_KEY: ${{ vars.DATRIX_PUBLISHER_KEY }}
-          DATRIX_CATALOG_URL: https://github.com/${{ github.repository }}/releases/latest/download/catalog.json
+          DATRIX_CATALOG_URL: https://github.com/${{ env.PUBLIC_REPO }}/releases/latest/download/catalog.json
       - name: Install Inno Setup
         if: runner.os == 'Windows'
         run: choco install innosetup -y --no-progress
-      - name: Package and attach
+      - name: Package and upload
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
           out="datrix-${{ needs.version.outputs.version }}-${{ matrix.name }}"
           mkdir "$out"; cp LICENSE THIRD_PARTY.md "$out/"
@@ -169,4 +187,14 @@ jobs:
             macOS) bash packaging/macos/make-dmg.sh "$v" target/release/datrix-app dist ;;
             Linux) bash packaging/linux/make-appimage.sh "$v" target/release/datrix-app dist ;;
           esac
-          gh release upload "$TAG" "$f" dist/* --clobber
+          gh release upload "v$v" "$f" dist/* --repo "$PUBLIC_REPO" --clobber
+
+  # Only when every file is attached: make the release public (and the one `latest` points at).
+  finalize:
+    needs: [version, publish, app]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the public release
+        env:
+          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        run: gh release edit "v${{ needs.version.outputs.version }}" --repo "$PUBLIC_REPO" --draft=false --latest
