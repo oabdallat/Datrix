@@ -20,6 +20,12 @@ env:
   PUBLIC_REPO: ${{ github.repository_owner }}/datrix-releases
 
 jobs:
+  # The whole test matrix (Linux, Windows, macOS) must pass before anything is built or published.
+  ci:
+    uses: ./.github/workflows/ci.yml
+    with:
+      full: true
+
   # Fail early (before any build) if the tag is not the version in the source.
   version:
     runs-on: ubuntu-latest
@@ -41,7 +47,7 @@ jobs:
 
   # Creates the (draft) release in the public repo that the jobs below fill.
   public-release:
-    needs: version
+    needs: [version, ci]
     runs-on: ubuntu-latest
     steps:
       - name: Create draft release
@@ -59,7 +65,7 @@ jobs:
 
   # Build the plugins on each OS. No signing key here: untrusted build steps never see it.
   plugins:
-    needs: version
+    needs: [version, ci]
     strategy:
       fail-fast: true
       matrix:
@@ -143,7 +149,7 @@ jobs:
   # The app itself, attached to the same release: a portable archive and an installer per OS
   # (Windows Inno Setup .exe, macOS .dmg, Linux AppImage; scripts in packaging/). Code signing is still open.
   app:
-    needs: [version, public-release]
+    needs: [version, public-release, ci]
     strategy:
       fail-fast: false
       matrix:
