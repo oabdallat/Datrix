@@ -24,6 +24,10 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             ("procedure", format!("SELECT n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', '', pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {PG_USER} AND p.prokind = 'p' ORDER BY 1, 2")),
             q("index", "SELECT schemaname::text, indexname::text, tablename::text, indexdef FROM pg_indexes WHERE schemaname NOT LIKE 'pg\\_%' AND schemaname <> 'information_schema' ORDER BY 1, 3, 2"),
             ("trigger", format!("SELECT n.nspname::text, t.tgname::text, c.relname::text, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND {PG_USER} ORDER BY 1, 3, 2")),
+            ("foreigntable", format!("SELECT n.nspname::text, c.relname::text, '', 'SELECT * FROM ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'f' AND {PG_USER} ORDER BY 1, 2")),
+            ("aggregate", format!("SELECT n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', '', 'SELECT * FROM pg_aggregate WHERE aggfnoid = ' || p.oid FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind = 'a' AND {PG_USER} ORDER BY 1, 2")),
+            q("sys", "SELECT 'Languages', lanname::text, CASE WHEN lanpltrusted THEN 'trusted' ELSE 'untrusted' END, 'SELECT * FROM pg_language' FROM pg_language ORDER BY 2"),
+            q("sys", "SELECT 'Access Methods', amname::text, CASE amtype WHEN 't' THEN 'table' ELSE 'index' END, 'SELECT * FROM pg_am' FROM pg_am ORDER BY 2"),
             q("role", "SELECT '', rolname::text, concat_ws(', ', CASE WHEN rolsuper THEN 'superuser' END, CASE WHEN rolcanlogin THEN 'login' END), '' FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 2"),
             q("extension", "SELECT '', extname::text, extversion, '' FROM pg_extension ORDER BY 2"),
         ],
@@ -36,7 +40,9 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("procedure", "SELECT SCHEMA_NAME(schema_id), name, '', OBJECT_DEFINITION(object_id) FROM sys.objects WHERE type = 'P' AND is_ms_shipped = 0 ORDER BY 1, 2"),
             q("index", "SELECT SCHEMA_NAME(t.schema_id), i.name, t.name + CASE WHEN i.is_unique = 1 THEN ' - unique' ELSE '' END, '' FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL AND t.is_ms_shipped = 0 ORDER BY 1, t.name, i.name"),
             q("trigger", "SELECT SCHEMA_NAME(o.schema_id), tr.name, o.name, OBJECT_DEFINITION(tr.object_id) FROM sys.triggers tr JOIN sys.objects o ON o.object_id = tr.parent_id WHERE tr.is_ms_shipped = 0 AND tr.parent_class = 1 ORDER BY 1, 3, 2"),
-            q("user", "SELECT '', name, type_desc, '' FROM sys.server_principals WHERE type IN ('S','U','G') AND name NOT LIKE '##%' ORDER BY name"),
+            q("externaltable", "SELECT SCHEMA_NAME(schema_id), name, '', 'SELECT * FROM ' + QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) FROM sys.external_tables ORDER BY 1, 2"),
+            q("dbtrigger", "SELECT '', name, '', OBJECT_DEFINITION(object_id) FROM sys.triggers WHERE parent_class = 0 AND is_ms_shipped = 0 ORDER BY name"),
+            q("login", "SELECT '', name, type_desc, '' FROM sys.server_principals WHERE type IN ('S','U','G') AND name NOT LIKE '##%' ORDER BY name"),
             q("role", "SELECT '', name, '', '' FROM sys.server_principals WHERE type = 'R' AND name NOT LIKE '##%' ORDER BY name"),
         ],
         "mariadb" | "mysql" => vec![
@@ -48,6 +54,10 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("trigger", "SELECT '', trigger_name, event_object_table, action_statement FROM information_schema.triggers WHERE trigger_schema = DATABASE() ORDER BY 2"),
             q("event", "SELECT '', event_name, status, event_definition FROM information_schema.events WHERE event_schema = DATABASE() ORDER BY 2"),
             q("user", "SELECT '', CONCAT(user, '@', host), '', '' FROM mysql.user ORDER BY 2"),
+            q("sys", "SELECT 'Storage Engines', engine, support, 'SELECT * FROM information_schema.engines' FROM information_schema.engines ORDER BY 2"),
+            q("sys", "SELECT 'Charsets', character_set_name, default_collate_name, 'SELECT * FROM information_schema.character_sets' FROM information_schema.character_sets ORDER BY 2"),
+            q("sys", "SELECT 'Collations', collation_name, character_set_name, 'SELECT * FROM information_schema.collations' FROM information_schema.collations ORDER BY 2"),
+            q("sys", "SELECT 'Plugins', plugin_name, plugin_status, 'SELECT * FROM information_schema.plugins' FROM information_schema.plugins ORDER BY 2"),
         ],
         "oracle" => vec![
             ("matview", format!("SELECT owner, mview_name, '', '' FROM all_mviews WHERE owner IN {ORA_USER} ORDER BY 1, 2")),
@@ -56,16 +66,23 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             ("procedure", format!("SELECT owner, object_name, '', '' FROM all_objects WHERE object_type = 'PROCEDURE' AND owner IN {ORA_USER} ORDER BY 1, 2")),
             ("index", format!("SELECT owner, index_name, table_name || CASE WHEN uniqueness = 'UNIQUE' THEN ' - unique' ELSE '' END, '' FROM all_indexes WHERE owner IN {ORA_USER} ORDER BY 1, 3, 2")),
             ("trigger", format!("SELECT owner, trigger_name, table_name, '' FROM all_triggers WHERE owner IN {ORA_USER} ORDER BY 1, 3, 2")),
+            ("synonym", format!("SELECT owner, synonym_name, table_owner || '.' || table_name, '' FROM all_synonyms WHERE owner IN {ORA_USER} ORDER BY 1, 2")),
+            ("datatype", format!("SELECT owner, type_name, typecode, '' FROM all_types WHERE owner IN {ORA_USER} ORDER BY 1, 2")),
+            ("package", format!("SELECT owner, object_name, '', '' FROM all_objects WHERE object_type = 'PACKAGE' AND owner IN {ORA_USER} ORDER BY 1, 2")),
             ("user", "SELECT '', username, '', '' FROM all_users WHERE oracle_maintained = 'N' ORDER BY 2".to_string()),
             q("tablespace", "SELECT '', tablespace_name, status, '' FROM user_tablespaces ORDER BY 2"),
         ],
         "clickhouse" => vec![
             q("database", "SELECT '', name, CASE WHEN name = currentDatabase() THEN 'current' ELSE '' END, '' FROM system.databases WHERE name NOT IN ('system','INFORMATION_SCHEMA','information_schema') ORDER BY name"),
+            q("dictionary", "SELECT database, name, status, 'SELECT * FROM system.dictionaries' FROM system.dictionaries ORDER BY 1, 2"),
             q("user", "SELECT '', name, storage, '' FROM system.users ORDER BY name"),
+            q("sys", "SELECT 'Table Engines', name, '', 'SELECT * FROM system.table_engines' FROM system.table_engines ORDER BY name"),
+            q("sys", "SELECT 'Data Types', name, '', 'SELECT * FROM system.data_type_families' FROM system.data_type_families ORDER BY name"),
             q("role", "SELECT '', name, '', '' FROM system.roles ORDER BY name"),
         ],
         "db2" => vec![
             q("sequence", "SELECT TRIM(seqschema), seqname, '', '' FROM syscat.sequences WHERE seqtype = 'S' AND seqschema NOT LIKE 'SYS%' ORDER BY 1, 2"),
+            q("synonym", "SELECT TRIM(tabschema), tabname, base_tabname, '' FROM syscat.tables WHERE type = 'A' AND tabschema NOT LIKE 'SYS%' ORDER BY 1, 2"),
             q("index", "SELECT TRIM(indschema), indname, tabname, '' FROM syscat.indexes WHERE indschema NOT LIKE 'SYS%' ORDER BY 1, 3, 2"),
             q("trigger", "SELECT TRIM(trigschema), trigname, tabname, text FROM syscat.triggers WHERE trigschema NOT LIKE 'SYS%' ORDER BY 1, 3, 2"),
         ],
@@ -75,6 +92,36 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("trigger", "SELECT trigger_schema, trigger_name, event_object_table, '' FROM information_schema.triggers WHERE trigger_schema <> 'INFORMATION_SCHEMA' ORDER BY 1, 3, 2"),
         ],
         _ => vec![],
+    }
+}
+
+/// Administer entries: (name, detail, query). Each opens its query's result in a tab.
+pub fn tools(flavor: &str) -> &'static [(&'static str, &'static str, &'static str)] {
+    match flavor {
+        "postgresql" => &[
+            ("Session Manager", "pg_stat_activity", "SELECT pid, usename, datname, state, wait_event, query_start, query FROM pg_stat_activity ORDER BY pid"),
+            ("Lock Manager", "pg_locks", "SELECT l.pid, l.locktype, l.mode, l.granted, c.relname FROM pg_locks l LEFT JOIN pg_class c ON c.oid = l.relation ORDER BY l.pid"),
+        ],
+        "sqlserver" => &[
+            ("Sessions", "dm_exec_sessions", "SELECT session_id, login_name, host_name, program_name, status, cpu_time, reads, writes FROM sys.dm_exec_sessions WHERE is_user_process = 1"),
+            ("Lock Manager", "dm_tran_locks", "SELECT request_session_id, resource_type, resource_database_id, request_mode, request_status FROM sys.dm_tran_locks"),
+        ],
+        "mariadb" | "mysql" => &[
+            ("Session Manager", "processlist", "SHOW FULL PROCESSLIST"),
+            ("Server Status", "global status", "SHOW GLOBAL STATUS"),
+            ("Server Variables", "global variables", "SHOW GLOBAL VARIABLES"),
+            ("InnoDB Status", "engine status", "SHOW ENGINE INNODB STATUS"),
+        ],
+        "oracle" => &[
+            ("Session Manager", "v$session", "SELECT sid, serial#, username, status, osuser, machine, program FROM v$session WHERE type = 'USER'"),
+            ("Lock Manager", "v$lock", "SELECT sid, type, lmode, request, block FROM v$lock WHERE type IN ('TM','TX')"),
+        ],
+        "clickhouse" => &[
+            ("Session Manager", "system.processes", "SELECT query_id, user, elapsed, read_rows, query FROM system.processes"),
+            ("Server Settings", "system.settings", "SELECT name, value, changed FROM system.settings"),
+        ],
+        "db2" => &[("Session Manager", "mon_get_connection", "SELECT application_handle, application_name, client_hostname FROM TABLE(MON_GET_CONNECTION(CAST(NULL AS BIGINT), -1))")],
+        _ => &[],
     }
 }
 
@@ -95,10 +142,10 @@ mod tests {
         for f in ["postgresql", "sqlserver", "mariadb", "oracle", "clickhouse", "db2", "h2"] {
             let q = queries(f);
             assert!(!q.is_empty(), "{f}");
-            let mut kinds: Vec<_> = q.iter().map(|(k, _)| *k).collect();
-            kinds.sort();
-            kinds.dedup();
-            assert_eq!(kinds.len(), q.len(), "{f} repeats a kind");
+            let mut sqls: Vec<_> = q.iter().map(|(_, s)| s.as_str()).collect();
+            sqls.sort();
+            sqls.dedup();
+            assert_eq!(sqls.len(), q.len(), "{f} repeats a query");
         }
         assert!(queries("unknown").is_empty());
     }

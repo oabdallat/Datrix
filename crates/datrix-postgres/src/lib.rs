@@ -264,6 +264,20 @@ impl Connection for PgConn {
         );
         run(
             format!(
+                "SELECT n.nspname::text, c.relname::text, '', 'SELECT * FROM ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'f' AND {USER_SCHEMA} ORDER BY 1, 2"
+            ),
+            &|r| DbObject::new("foreigntable", &s(r, 0), &s(r, 1), &s(r, 2), &s(r, 3)),
+        );
+        run(
+            format!(
+                "SELECT n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', '', 'SELECT * FROM pg_aggregate WHERE aggfnoid = ' || p.oid \
+                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind = 'a' AND {USER_SCHEMA} ORDER BY 1, 2"
+            ),
+            &|r| DbObject::new("aggregate", &s(r, 0), &s(r, 1), &s(r, 2), &s(r, 3)),
+        );
+        run(
+            format!(
                 "SELECT n.nspname::text, p.proname::text, pg_get_function_identity_arguments(p.oid), p.prokind::text, pg_get_functiondef(p.oid) \
                  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
                  WHERE {USER_SCHEMA} AND p.prokind IN ('f','p') \

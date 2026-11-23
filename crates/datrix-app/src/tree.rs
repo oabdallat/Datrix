@@ -16,6 +16,14 @@ pub enum Kind {
     Sequence,
     Synonym,
     DataType,
+    ForeignTable,
+    ExternalTable,
+    Aggregate,
+    Package,
+    Dictionary,
+    DbTrigger,
+    Login,
+    Security,
     Function,
     Procedure,
     Index,
@@ -47,6 +55,14 @@ impl Kind {
             Kind::Sequence => "Sequences",
             Kind::Synonym => "Synonyms",
             Kind::DataType => "Data types",
+            Kind::ForeignTable => "Foreign Tables",
+            Kind::ExternalTable => "External Tables",
+            Kind::Aggregate => "Aggregate functions",
+            Kind::Package => "Packages",
+            Kind::Dictionary => "Dictionaries",
+            Kind::DbTrigger => "Database triggers",
+            Kind::Login => "Logins",
+            Kind::Security => "Security",
             Kind::Function => "Functions",
             Kind::Procedure => "Procedures",
             Kind::Index => "Indexes",
@@ -74,6 +90,13 @@ impl Kind {
             "sequence" => Kind::Sequence,
             "synonym" => Kind::Synonym,
             "datatype" => Kind::DataType,
+            "foreigntable" => Kind::ForeignTable,
+            "externaltable" => Kind::ExternalTable,
+            "aggregate" => Kind::Aggregate,
+            "package" => Kind::Package,
+            "dictionary" => Kind::Dictionary,
+            "dbtrigger" => Kind::DbTrigger,
+            "login" => Kind::Login,
             "function" => Kind::Function,
             "procedure" => Kind::Procedure,
             "index" => Kind::Index,
@@ -109,11 +132,11 @@ fn schema_of(name: &str) -> &str {
 }
 
 /// Kinds listed inside a schema, in display order.
-const IN_SCHEMA: [Kind; 8] = [Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const IN_SCHEMA: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Kinds listed at the top of a schema-less database, after tables and views.
-const PLAIN: [Kind; 8] = [Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const PLAIN: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Groups of a database that sit beside its schemas, in display order.
-const DB_LEVEL: [Kind; 8] = [Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
+const DB_LEVEL: [Kind; 9] = [Kind::DbTrigger, Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 
 pub fn has_tree(objects: &[DbObject]) -> bool {
     !objects.is_empty()
@@ -160,6 +183,10 @@ fn conn_level(out: &mut Vec<Row>, objects: &[DbObject], group: GroupFn) {
             }
             out.extend(tools.into_iter().map(|idx| Row::Item { idx, depth: 1 }));
         }
+    }
+    let logins = idx("login");
+    if !logins.is_empty() && group(out, "security".into(), Kind::Security, 1, 0) && group(out, "sec:Logins".into(), Kind::Login, logins.len(), 1) {
+        out.extend(logins.into_iter().map(|idx| Row::Item { idx, depth: 2 }));
     }
     let sys = idx("sys");
     if !sys.is_empty() {
@@ -341,6 +368,23 @@ mod tests {
         // inside the database: its own groups only
         open.insert("k:Storage".into());
         assert_eq!(labels(&rows(&tables, &objs, &open, false)), ["Schemas", "Storage", "  o6"]);
+    }
+
+    #[test]
+    fn new_kinds_get_their_own_folders_and_logins_sit_under_security() {
+        let tables = [t("dbo.a", false)];
+        let mut db = o("database", "", "app");
+        db.detail = "current".into();
+        let objs = [db, o("schema", "", "dbo"), o("synonym", "dbo", "syn"), o("foreigntable", "dbo", "ft"), o("dbtrigger", "", "dt"), o("login", "", "sa")];
+        let open: BTreeSet<String> = ["database", "security", "sec:Logins", "k:DbTrigger"].map(String::from).into();
+        let l = labels(&rows(&tables, &objs, &open, true));
+        assert!(l.contains(&"Security".to_string()) && l.contains(&"  Logins".to_string()) && l.contains(&"    o5".to_string()), "{l:?}");
+        let inner = labels(&rows(&tables, &objs, &open, false));
+        assert!(inner.contains(&"Database triggers".to_string()) && inner.contains(&"  o4".to_string()), "{inner:?}");
+        let mut open = default_open(&tables, &objs);
+        open.extend(["schema".to_string(), "s:dbo".to_string(), "s:dbo/Synonym".to_string(), "s:dbo/ForeignTable".to_string()]);
+        let inner = labels(&rows(&tables, &objs, &open, false));
+        assert!(inner.contains(&"    Synonyms".to_string()) && inner.contains(&"    Foreign Tables".to_string()), "{inner:?}");
     }
 
     #[test]

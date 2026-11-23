@@ -297,6 +297,7 @@ impl Connection for Jdbc {
                 }));
             }
         }
+        out.extend(objects::tools(&self.flavor).iter().map(|(n, d, sql)| DbObject::new("tool", "", n, d, sql)));
         for (kind, sql) in queries {
             let Ok(rs) = self.execute(&sql, 3000) else { continue };
             let text = |r: &[Value], i: usize| match r.get(i) {
