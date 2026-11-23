@@ -27,9 +27,23 @@ pub struct JavaDef {
     pub license: String,
 }
 
+/// The app has no console of its own on Windows, so a child console program would flash a window.
+fn no_window(cmd: &mut std::process::Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(not(windows))]
+    let _ = cmd;
+}
+
 /// True when `java -version` exits successfully within `limit`; a hung runtime is killed.
 fn runs_within(java: &std::path::Path, limit: std::time::Duration) -> bool {
-    let Ok(mut child) = std::process::Command::new(java).arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn() else {
+    let mut cmd = std::process::Command::new(java);
+    cmd.arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    no_window(&mut cmd);
+    let Ok(mut child) = cmd.spawn() else {
         return false;
     };
     let start = std::time::Instant::now();
@@ -128,7 +142,10 @@ pub fn java_major(java: &Path) -> Option<u32> {
     let java = java.to_path_buf();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let out = std::process::Command::new(java).arg("-version").output().ok();
+        let mut cmd = std::process::Command::new(java);
+        cmd.arg("-version");
+        no_window(&mut cmd);
+        let out = cmd.output().ok();
         let _ = tx.send(out.and_then(|o| parse_java_major(&String::from_utf8_lossy(&o.stderr))));
     });
     rx.recv_timeout(std::time::Duration::from_secs(10)).ok().flatten()

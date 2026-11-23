@@ -1,3 +1,6 @@
+// Release builds on Windows are GUI programs: without this, Windows opens a console window beside the app.
+#![cfg_attr(all(not(debug_assertions), target_os = "windows"), windows_subsystem = "windows")]
+
 mod update;
 mod providers;
 mod view;
