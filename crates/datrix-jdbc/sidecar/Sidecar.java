@@ -260,7 +260,11 @@ public class Sidecar {
                         default: send("ERR", "unknown command " + a[0]);
                     }
                 } catch (Throwable t) {
-                    send("ERR", String.valueOf(t.getMessage() != null ? t.getMessage() : t));
+                    // Errors such as ExceptionInInitializerError carry no text: the cause chain says what really failed.
+                    String m = t.getMessage() != null ? t.getMessage() : t.toString();
+                    for (Throwable c = t.getCause(); c != null && c != c.getCause() && m.length() < 600; c = c.getCause())
+                        m += " <- " + (c.getMessage() != null ? c.getMessage() : c.toString());
+                    send("ERR", m);
                 }
             });
         }

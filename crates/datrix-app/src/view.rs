@@ -417,7 +417,7 @@ impl App {
         let body = trow(
             8.0 + f32::from(depth) * 14.0,
             connected.is_some().then_some(!shut),
-            monogram(&c.driver, connected.is_some()),
+            monogram(&crate::providers::pick_of(&c.driver, &c.options), connected.is_some()), // a catalog JDBC connection shows its database's logo
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
             if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::visible_tables(&s.tables, &s.objects, self.show_system).to_string())) },
         );
@@ -586,7 +586,8 @@ impl App {
                 ind(d),
                 Some(open),
                 icon(if t.is_view { Ico::Eye } else { Ico::Table }, 14.0, Tone::Dim).into(),
-                text(t.name.clone()).size(12.5).wrapping(text::Wrapping::None).into(),
+                // Inside a schema folder the schema is already the parent: show just the table, like DBeaver.
+                text(if tree::has_tree(&s.objects) { t.name.split_once('.').map_or(t.name.clone(), |(_, n)| n.to_string()) } else { t.name.clone() }).size(12.5).wrapping(text::Wrapping::None).into(),
                 sizes.get(t.name.as_str()).map(|&n| size_bar(n, biggest)),
             );
             col = col.push(

@@ -77,7 +77,7 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
     let q = |k: &'static str, s: &str| (k, s.to_string());
     match flavor {
         "postgresql" => vec![
-            q("database", "SELECT '', datname::text, CASE WHEN datname = current_database() THEN 'current' ELSE '' END, '' FROM pg_database WHERE NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY 2"),
+            q("database", "SELECT '', datname::text, concat_ws(' · ', CASE WHEN datname = current_database() THEN 'current' END, pg_size_pretty(pg_database_size(datname))), '' FROM pg_database WHERE NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY 2"),
             ("tablesize", format!("SELECT n.nspname::text, c.relname::text, pg_total_relation_size(c.oid)::text, '' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','m','p') AND {PG_USER}")),
             ("matview", format!("SELECT n.nspname::text, c.relname::text, '', '' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'm' AND {PG_USER} ORDER BY 1, 2")),
             q("sequence", "SELECT schemaname::text, sequencename::text, '', '' FROM pg_sequences WHERE schemaname NOT LIKE 'pg\\_%' AND schemaname <> 'information_schema' ORDER BY 1, 2"),

@@ -12,6 +12,11 @@ use std::time::Duration;
 const ENV_ALLOW: &[&str] = &[
     "SystemRoot", "windir", "PATH", "TEMP", "TMP", "TMPDIR", "HOME", "LOCALAPPDATA", "XDG_DATA_HOME",
     "JAVA_HOME", "LANG", "ODBCINI", "ODBCSYSINI", "LD_LIBRARY_PATH",
+    // The JDBC plugin passes these on to its Java sidecar (see datrix-jdbc ENV_ALLOW); dropping them here broke
+    // drivers that read user.home (USERPROFILE on Windows: ClickHouse died with a NullPointerException on load),
+    // Kerberos, Oracle's TNS_ADMIN and proxies. Same list as the sidecar's: nothing new reaches the driver.
+    "USERPROFILE", "APPDATA", "LC_ALL", "JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "KRB5CCNAME", "KRB5_CONFIG", "KRB5_KTNAME", "KRB5_CLIENT_KTNAME",
+    "SSL_CERT_FILE", "SSL_CERT_DIR", "TNS_ADMIN", "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
 ];
 
 pub struct ProcessDriver {

@@ -830,7 +830,7 @@ impl App {
                 let asker = self.connect_tab.remove(&name);
                 match r {
                     Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
-                        self.status = format!("Connected to {name} · {} tables", tables.len());
+                        self.status = format!("Connected to {name} · {} tables", tree::visible_tables(&tables, &objects, self.show_system));
                         if let Some(n) = objects_note {
                             self.status.push_str(&format!(" · {n}"));
                         }
