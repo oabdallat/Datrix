@@ -142,7 +142,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: System libraries (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config desktop-file-utils # desktop-file-utils: appimagetool validates the .desktop file
       # Compile-time settings the release build requires (docs/RELEASING.md).
       - run: cargo build --release --locked -p datrix-app
         env:
