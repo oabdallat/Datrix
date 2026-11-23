@@ -1,5 +1,5 @@
-# Releases are made by hand: create a GitHub release whose tag is `v` + the version in Cargo.toml
-# (workspace.package.version). Publishing it starts this workflow, which builds the plugins, the signed
+# Releases are made by hand: create a GitHub release whose tag contains the version in Cargo.toml
+# (workspace.package.version) as a whole token: `v0.0.1`, `Datrix-v0.0.1`, `v0.0.1-alpha` (not `v0.0.10`). Publishing it starts this workflow, which builds the plugins, the signed
 # catalog and the app, and attaches them to that release. Nothing here creates or tags a release.
 # The app fetches https://github.com/<repo>/releases/latest/download/catalog.json; plugin files
 # are referenced relative to it, so each release is self-contained. See docs/RELEASING.md.
@@ -19,14 +19,21 @@ jobs:
   # Fail early (before any build) if the tag is not the version in the source.
   version:
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.release.tag_name }}
-      - name: Tag matches Cargo.toml
+      - name: Tag contains the Cargo.toml version
+        id: v
         run: |
           v=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          [ "v$v" = "$TAG" ] || { echo "Release tag $TAG != Cargo.toml version v$v"; exit 1; }
+          [ -n "$v" ] || { echo "no version in Cargo.toml"; exit 1; }
+          # The version must stand alone in the tag: no digit or dot before or after it (0.0.1 is not in 0.0.10).
+          esc=$(printf '%s' "$v" | sed 's/\./\\./g')
+          printf '%s' "$TAG" | grep -Eq "(^|[^0-9.])${esc}([^0-9.]|\$)" || { echo "Release tag '$TAG' does not contain Cargo.toml version $v"; exit 1; }
+          echo "version=$v" >> "$GITHUB_OUTPUT"
 
   # Build the plugins on each OS. No signing key here: untrusted build steps never see it.
   plugins:
@@ -59,7 +66,7 @@ jobs:
       - name: Pack
         shell: bash
         run: |
-          v="${TAG#v}"
+          v="${{ needs.version.outputs.version }}"
           x=""; if [ "$RUNNER_OS" = Windows ]; then x=".exe"; fi
           t=target/release
           $t/datrix-pack$x entries dist "$v" \
@@ -74,7 +81,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: plugins
+    needs: [version, plugins]
     runs-on: ubuntu-latest
     permissions:
       contents: write # attach files to the release
@@ -149,14 +156,14 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          out="datrix-${TAG#v}-${{ matrix.name }}"
+          out="datrix-${{ needs.version.outputs.version }}-${{ matrix.name }}"
           mkdir "$out"; cp LICENSE THIRD_PARTY.md "$out/"
           if [ "$RUNNER_OS" = Windows ]; then
             cp target/release/datrix-app.exe "$out/Datrix.exe"; 7z a "$out.zip" "$out" >/dev/null; f="$out.zip"
           else
             cp target/release/datrix-app "$out/datrix"; tar czf "$out.tar.gz" "$out"; f="$out.tar.gz"
           fi
-          v="${TAG#v}"; mkdir -p dist
+          v="${{ needs.version.outputs.version }}"; mkdir -p dist
           case "$RUNNER_OS" in
             Windows) "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DAppVersion=$v" "//DExe=$(cygpath -w "$PWD/target/release/datrix-app.exe")" packaging/windows/datrix.iss ;;
             macOS) packaging/macos/make-dmg.sh "$v" target/release/datrix-app dist ;;
