@@ -3,6 +3,55 @@
 //! query per kind. Every query returns four text columns: schema, name, detail, ddl (use '' for none).
 //! Queries are best effort: one that fails (no privilege, old server) only hides its group.
 
+use crate::{Connection, DbObject, Value};
+
+/// `Microsoft SQL Server` (ODBC DBMS name) -> `sqlserver`.
+pub fn flavor_of_dbms(name: &str) -> String {
+    let l = name.to_ascii_lowercase();
+    let f = if l.contains("sql server") {
+        "sqlserver"
+    } else if l.contains("postgres") {
+        "postgresql"
+    } else if l.contains("mariadb") {
+        "mariadb"
+    } else if l.contains("mysql") {
+        "mysql"
+    } else if l.contains("oracle") {
+        "oracle"
+    } else if l.contains("clickhouse") {
+        "clickhouse"
+    } else if l.contains("db2") {
+        "db2"
+    } else {
+        ""
+    };
+    f.into()
+}
+
+/// Runs a flavor's catalog queries (best effort) and returns the objects they find, plus its tools.
+/// `tablesize` rows are named like the table list names tables (`schema.table`, bare for `public`/none).
+pub fn list(conn: &mut dyn Connection, flavor: &str) -> Vec<DbObject> {
+    let mut out: Vec<DbObject> = tools(flavor).iter().map(|(n, d, sql)| DbObject::new("tool", "", n, d, sql)).collect();
+    let text = |r: &[Value], i: usize| match r.get(i) {
+        Some(Value::Text(t)) => t.trim().to_string(),
+        Some(Value::Int(n)) => n.to_string(),
+        _ => String::new(),
+    };
+    let schema_name = |s: String| if s.eq_ignore_ascii_case("public") { "public".to_string() } else { s };
+    for (kind, sql) in queries(flavor) {
+        let Ok(rs) = conn.execute(&sql, 3000) else { continue };
+        out.extend(rs.rows.iter().filter(|r| !text(r, 1).is_empty()).map(|r| {
+            let (s, n) = (text(r, 0), text(r, 1));
+            match kind {
+                "database" => DbObject::new(kind, "", &n, &text(r, 2), &text(r, 3)),
+                "tablesize" => DbObject::new(kind, "", &if s.is_empty() || s.eq_ignore_ascii_case("public") { n } else { format!("{s}.{n}") }, &text(r, 2), ""),
+                _ => DbObject::new(kind, &schema_name(s), &n, &text(r, 2), &text(r, 3)),
+            }
+        }));
+    }
+    out
+}
+
 /// `jdbc:sqlserver://...` -> `sqlserver`.
 pub fn flavor_of(url: &str) -> String {
     url.strip_prefix("jdbc:").and_then(|r| r.split([':', ';']).next()).unwrap_or("").to_ascii_lowercase()
@@ -17,6 +66,7 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
     match flavor {
         "postgresql" => vec![
             q("database", "SELECT '', datname::text, CASE WHEN datname = current_database() THEN 'current' ELSE '' END, '' FROM pg_database WHERE NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY 2"),
+            ("tablesize", format!("SELECT n.nspname::text, c.relname::text, pg_total_relation_size(c.oid)::text, '' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','m','p') AND {PG_USER}")),
             ("matview", format!("SELECT n.nspname::text, c.relname::text, '', '' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'm' AND {PG_USER} ORDER BY 1, 2")),
             q("sequence", "SELECT schemaname::text, sequencename::text, '', '' FROM pg_sequences WHERE schemaname NOT LIKE 'pg\\_%' AND schemaname <> 'information_schema' ORDER BY 1, 2"),
             ("datatype", format!("SELECT n.nspname::text, t.typname::text, CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' ELSE 'composite' END, 'SELECT * FROM pg_type WHERE oid = ' || t.oid FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typtype IN ('e','d') OR (t.typtype = 'c' AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c')) AND {PG_USER} ORDER BY 1, 2")),
@@ -32,7 +82,8 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("extension", "SELECT '', extname::text, extversion, '' FROM pg_extension ORDER BY 2"),
         ],
         "sqlserver" => vec![
-            q("database", "SELECT '', name, CASE WHEN name = DB_NAME() THEN 'current' ELSE '' END, '' FROM sys.databases WHERE database_id > 4 OR name = DB_NAME() ORDER BY name"),
+            q("database", "SELECT '', name, CASE WHEN name = DB_NAME() THEN 'current' ELSE '' END, '' FROM sys.databases ORDER BY name"),
+            q("tablesize", "SELECT SCHEMA_NAME(t.schema_id), t.name, CAST(SUM(ps.reserved_page_count) * 8192 AS varchar(30)), '' FROM sys.tables t JOIN sys.dm_db_partition_stats ps ON ps.object_id = t.object_id WHERE t.is_ms_shipped = 0 GROUP BY t.schema_id, t.name"),
             q("sequence", "SELECT SCHEMA_NAME(schema_id), name, '', '' FROM sys.sequences ORDER BY 1, 2"),
             q("synonym", "SELECT SCHEMA_NAME(schema_id), name, base_object_name, 'CREATE SYNONYM ' + QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) + ' FOR ' + base_object_name FROM sys.synonyms ORDER BY 1, 2"),
             q("datatype", "SELECT SCHEMA_NAME(schema_id), name, TYPE_NAME(system_type_id), 'CREATE TYPE ' + QUOTENAME(SCHEMA_NAME(schema_id)) + '.' + QUOTENAME(name) + ' FROM ' + TYPE_NAME(system_type_id) FROM sys.types WHERE is_user_defined = 1 ORDER BY 1, 2"),
@@ -46,7 +97,8 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("role", "SELECT '', name, '', '' FROM sys.server_principals WHERE type = 'R' AND name NOT LIKE '##%' ORDER BY name"),
         ],
         "mariadb" | "mysql" => vec![
-            q("database", "SELECT '', schema_name, CASE WHEN schema_name = DATABASE() THEN 'current' ELSE '' END, '' FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') OR schema_name = DATABASE() ORDER BY 2"),
+            q("database", "SELECT '', schema_name, CASE WHEN schema_name = DATABASE() THEN 'current' ELSE '' END, '' FROM information_schema.schemata ORDER BY 2"),
+            q("tablesize", "SELECT '', table_name, CAST(data_length + index_length AS CHAR), '' FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'"),
             q("sequence", "SELECT '', table_name, '', '' FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'SEQUENCE' ORDER BY 2"),
             q("function", "SELECT '', routine_name, '', routine_definition FROM information_schema.routines WHERE routine_schema = DATABASE() AND routine_type = 'FUNCTION' ORDER BY 2"),
             q("procedure", "SELECT '', routine_name, '', routine_definition FROM information_schema.routines WHERE routine_schema = DATABASE() AND routine_type = 'PROCEDURE' ORDER BY 2"),
@@ -60,6 +112,7 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("sys", "SELECT 'Plugins', plugin_name, plugin_status, 'SELECT * FROM information_schema.plugins' FROM information_schema.plugins ORDER BY 2"),
         ],
         "oracle" => vec![
+            q("tablesize", "SELECT USER, segment_name, TO_CHAR(SUM(bytes)), '' FROM user_segments WHERE segment_type = 'TABLE' GROUP BY segment_name"),
             ("matview", format!("SELECT owner, mview_name, '', '' FROM all_mviews WHERE owner IN {ORA_USER} ORDER BY 1, 2")),
             ("sequence", format!("SELECT sequence_owner, sequence_name, '', '' FROM all_sequences WHERE sequence_owner IN {ORA_USER} ORDER BY 1, 2")),
             ("function", format!("SELECT owner, object_name, '', '' FROM all_objects WHERE object_type = 'FUNCTION' AND owner IN {ORA_USER} ORDER BY 1, 2")),
@@ -73,7 +126,8 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
             q("tablespace", "SELECT '', tablespace_name, status, '' FROM user_tablespaces ORDER BY 2"),
         ],
         "clickhouse" => vec![
-            q("database", "SELECT '', name, CASE WHEN name = currentDatabase() THEN 'current' ELSE '' END, '' FROM system.databases WHERE name NOT IN ('system','INFORMATION_SCHEMA','information_schema') ORDER BY name"),
+            q("database", "SELECT '', name, CASE WHEN name = currentDatabase() THEN 'current' ELSE '' END, '' FROM system.databases ORDER BY name"),
+            q("tablesize", "SELECT database, name, toString(total_bytes), '' FROM system.tables WHERE total_bytes IS NOT NULL AND database NOT IN ('system','INFORMATION_SCHEMA','information_schema')"),
             q("dictionary", "SELECT database, name, status, 'SELECT * FROM system.dictionaries' FROM system.dictionaries ORDER BY 1, 2"),
             q("user", "SELECT '', name, storage, '' FROM system.users ORDER BY name"),
             q("sys", "SELECT 'Table Engines', name, '', 'SELECT * FROM system.table_engines' FROM system.table_engines ORDER BY name"),

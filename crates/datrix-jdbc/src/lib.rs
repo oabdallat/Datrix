@@ -1,13 +1,13 @@
 //! JDBC driver: runs a small Java sidecar process (needs a JDK on the machine, only when this
 //! driver is used) that loads the user's JDBC jars. Talks to it over a line protocol on stdio.
 
+use datrix_core::catalog;
 use datrix_core::*;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-mod objects;
 
 /// Environment variables passed on to the Java sidecar (everything else is dropped).
 const ENV_ALLOW: &[&str] = &[
@@ -72,7 +72,7 @@ impl Driver for JdbcDriver {
         })?;
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut conn = Jdbc { child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)), stdout, flavor: objects::flavor_of(o("url")) };
+        let mut conn = Jdbc { child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)), stdout, flavor: catalog::flavor_of(o("url")) };
         // Credentials travel over stdin, never on the command line.
         let stopped = |e: std::io::Error| {
             let hint = if precompiled { "Is `java` version 11 or newer?" } else { "This build runs the sidecar from source, which needs a full JDK 11+ (a JRE is not enough)." };
@@ -288,26 +288,15 @@ impl Connection for Jdbc {
         if self.flavor != "clickhouse" {
             out.extend(self.rpc(&["SCHEMAS"])?.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new("schema", "", &schema_name(&m[1]), "", "")));
         }
-        let queries = objects::queries(&self.flavor);
-        let has_routines = queries.iter().any(|(k, _)| matches!(*k, "function" | "procedure"));
-        if !has_routines {
+        // The flavor's own catalog (databases, indexes, triggers, tools...) replaces the generic routine list.
+        let flavor = self.flavor.clone();
+        let found = catalog::list(self, &flavor);
+        if !found.iter().any(|o| matches!(o.kind.as_str(), "function" | "procedure")) {
             if let Ok(rows) = self.rpc(&["ROUTINES"]) {
-                out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| {
-                    DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")
-                }));
+                out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")));
             }
         }
-        out.extend(objects::tools(&self.flavor).iter().map(|(n, d, sql)| DbObject::new("tool", "", n, d, sql)));
-        for (kind, sql) in queries {
-            let Ok(rs) = self.execute(&sql, 3000) else { continue };
-            let text = |r: &[Value], i: usize| match r.get(i) {
-                Some(Value::Text(t)) => t.trim().to_string(),
-                _ => String::new(),
-            };
-            out.extend(rs.rows.iter().filter(|r| !text(r, 1).is_empty()).map(|r| {
-                DbObject::new(kind, &if kind == "database" { String::new() } else { schema_name(&text(r, 0)) }, &text(r, 1), &text(r, 2), &text(r, 3))
-            }));
-        }
+        out.extend(found);
         Ok(out)
     }
 

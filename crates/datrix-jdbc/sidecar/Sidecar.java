@@ -143,7 +143,7 @@ public class Sidecar {
         try (ResultSet rs = conn.getMetaData().getSchemas()) {
             while (rs.next()) {
                 String s = rs.getString("TABLE_SCHEM");
-                if (!system(s)) send("R", s, s.equals(def) ? "1" : "0");
+                send("R", s, s != null && s.equals(def) ? "1" : "0");
             }
         }
         send("END", "0");
@@ -155,7 +155,7 @@ public class Sidecar {
         try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW"})) {
             while (rs.next()) {
                 String s = rs.getString("TABLE_SCHEM");
-                if (!system(s)) send("R", s == null ? "" : s, rs.getString("TABLE_NAME"), "VIEW".equals(rs.getString("TABLE_TYPE")) ? "1" : "0");
+                send("R", s == null ? "" : s, rs.getString("TABLE_NAME"), "VIEW".equals(rs.getString("TABLE_TYPE")) ? "1" : "0");
             }
         }
         send("END", "0");

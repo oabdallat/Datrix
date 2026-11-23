@@ -209,7 +209,7 @@ impl Connection for PgConn {
             .0
             .query(
                 "SELECT table_schema, table_name, table_type FROM information_schema.tables \
-                 WHERE table_schema NOT IN ('pg_catalog','information_schema') \
+                 WHERE table_schema NOT LIKE 'pg\\_toast%' AND table_schema NOT LIKE 'pg\\_temp\\_%' \
                  ORDER BY table_schema, table_name",
                 &[],
             )
@@ -244,8 +244,12 @@ impl Connection for PgConn {
             },
         );
         run(
-            format!("SELECT n.nspname::text, pg_get_userbyid(n.nspowner)::text FROM pg_namespace n WHERE {USER_SCHEMA} ORDER BY 1"),
+            "SELECT n.nspname::text, pg_get_userbyid(n.nspowner)::text FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' ORDER BY 1".to_string(),
             &|r| DbObject::new("schema", "", &s(r, 0), &s(r, 1), ""),
+        );
+        run(
+            format!("SELECT n.nspname::text, c.relname::text, pg_total_relation_size(c.oid)::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','m','p') AND {USER_SCHEMA}"),
+            &|r| DbObject::new("tablesize", "", &if s(r, 0) == "public" { s(r, 1) } else { format!("{}.{}", s(r, 0), s(r, 1)) }, &s(r, 2), ""),
         );
         run(
             format!("SELECT schemaname::text, matviewname::text, definition FROM pg_matviews WHERE {PLAIN} ORDER BY 1, 2"),

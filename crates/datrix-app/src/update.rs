@@ -300,6 +300,10 @@ impl App {
                 Task::none()
             }
             Msg::RefreshConn(name) => self.refresh(&name),
+            Msg::ToggleSystem => {
+                self.show_system = !self.show_system;
+                Task::none()
+            }
             Msg::ClickTable(sess, table) => {
                 self.picked = Some(format!("t:{sess}/{table}"));
                 self.update(Msg::ToggleTable(sess, table))
@@ -321,6 +325,13 @@ impl App {
                         })
                     }
                 }
+            }
+            Msg::AdminSql(sess, table, what) => {
+                let sql = admin_sql::sql(what, self.flavor(&sess), self.dialect(&sess), &table);
+                let title = if table.is_empty() { format!("Create {}", what.label().to_lowercase()) } else { format!("{} {table}", what.label()) };
+                let id = self.add_tab(title, &sql, Some(sess));
+                self.active = id;
+                Task::none()
             }
             Msg::SqlReady(sess, table, kind, r) => {
                 match r {

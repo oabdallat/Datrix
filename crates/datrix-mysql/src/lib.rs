@@ -172,7 +172,7 @@ impl Connection for MyConn {
         for (n, d) in pairs(
             c,
             "SELECT schema_name, CONCAT(default_character_set_name, IF(schema_name = DATABASE(), ' · current', '')) FROM information_schema.schemata \
-             WHERE schema_name NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY 1",
+             ORDER BY 1",
         ) {
             out.push(DbObject::new("database", "", &n, &d, ""));
         }
@@ -184,6 +184,9 @@ impl Connection for MyConn {
                 .map(|(a, b, d)| (a.unwrap_or_default(), b.unwrap_or_default(), d.unwrap_or_default()))
                 .collect()
         };
+        for (n, sz) in pairs(c, "SELECT table_name, CAST(data_length + index_length AS CHAR) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'") {
+            out.push(DbObject::new("tablesize", "", &n, &sz, ""));
+        }
         for (n, t, body) in triples(c, "SELECT routine_name, routine_type, routine_definition FROM information_schema.routines WHERE routine_schema = DATABASE() ORDER BY 1") {
             out.push(DbObject::new(if t == "PROCEDURE" { "procedure" } else { "function" }, "", &n, "", &body));
         }

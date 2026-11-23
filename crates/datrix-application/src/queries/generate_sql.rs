@@ -5,10 +5,16 @@ use datrix_core::{ColumnInfo, Dialect};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Select,
+    /// SELECT with every column named.
+    SelectColumns,
     Count,
     Insert,
     Update,
     Delete,
+    /// INSERT that updates the row when the key exists.
+    Upsert,
+    /// CREATE TABLE rebuilt from the column list (names, types, nullability, primary key).
+    Ddl,
 }
 
 /// `cols` may be empty for [`Kind::Select`] and [`Kind::Count`]. Writes always carry a WHERE so a
@@ -24,6 +30,62 @@ pub fn sql(kind: Kind, table: &str, cols: &[ColumnInfo], d: Dialect) -> String {
     let wh = if key.is_empty() { "<condition>".to_string() } else { key.join("\n  AND ") };
     match kind {
         Kind::Select => format!("{}\n", d.limited(&format!("FROM {t}"), 100)),
+        Kind::SelectColumns => {
+            let names: Vec<_> = cols.iter().map(q).collect();
+            let list = if names.is_empty() { "*".to_string() } else { names.join(",
+       ") };
+            format!("{}
+", d.limited(&format!("FROM {t}"), 100).replacen("SELECT *", &format!("SELECT {list}"), 1))
+        }
+        Kind::Ddl => {
+            let mut lines: Vec<String> = cols.iter().map(|c| format!("  {} {}{}", q(c), if c.data_type.is_empty() { "TEXT" } else { &c.data_type }, if c.nullable { "" } else { " NOT NULL" })).collect();
+            let pk: Vec<_> = cols.iter().filter(|c| c.primary_key).map(q).collect();
+            if !pk.is_empty() {
+                lines.push(format!("  PRIMARY KEY ({})", pk.join(", ")));
+            }
+            format!("CREATE TABLE {t} (
+{}
+);
+", lines.join(",
+"))
+        }
+        Kind::Upsert => {
+            let names: Vec<_> = cols.iter().map(q).collect();
+            let pk: Vec<_> = cols.iter().filter(|c| c.primary_key).map(q).collect();
+            let others: Vec<_> = cols.iter().filter(|c| !c.primary_key).map(q).collect();
+            let vals = vec!["NULL"; cols.len()].join(", ");
+            let key = if pk.is_empty() { "<key>".to_string() } else { pk.join(", ") };
+            match d {
+                Dialect::MySql => {
+                    let set: Vec<_> = others.iter().map(|c| format!("{c} = VALUES({c})")).collect();
+                    format!("INSERT INTO {t} ({})
+VALUES ({vals})
+ON DUPLICATE KEY UPDATE {};
+", names.join(", "), if set.is_empty() { format!("{key} = {key}") } else { set.join(", ") })
+                }
+                Dialect::Ansi => {
+                    let set: Vec<_> = others.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect();
+                    let act = if set.is_empty() { "DO NOTHING".to_string() } else { format!("DO UPDATE SET {}", set.join(", ")) };
+                    format!("INSERT INTO {t} ({})
+VALUES ({vals})
+ON CONFLICT ({key}) {act};
+", names.join(", "))
+                }
+                Dialect::SqlServer | Dialect::Fetch => {
+                    let on: Vec<_> = if pk.is_empty() { vec!["<key> = <key>".into()] } else { pk.iter().map(|c| format!("t.{c} = s.{c}")).collect() };
+                    let set: Vec<_> = others.iter().map(|c| format!("t.{c} = s.{c}")).collect();
+                    let srcs: Vec<_> = names.iter().map(|n| format!("s.{n}")).collect();
+                    let using = format!("(SELECT {}{}) s", vals.split(", ").zip(&names).map(|(v, n)| format!("{v} AS {n}")).collect::<Vec<_>>().join(", "), if d == Dialect::Fetch { " FROM DUAL" } else { "" });
+                    let upd = if set.is_empty() { String::new() } else { format!("
+WHEN MATCHED THEN UPDATE SET {}", set.join(", ")) };
+                    format!("MERGE INTO {t} t
+USING {using}
+ON ({}){upd}
+WHEN NOT MATCHED THEN INSERT ({}) VALUES ({});
+", on.join(" AND "), names.join(", "), srcs.join(", "))
+                }
+            }
+        }
         Kind::Count => format!("SELECT COUNT(*)\nFROM {t};\n"),
         Kind::Insert => {
             let names: Vec<_> = cols.iter().map(q).collect();

@@ -4,6 +4,8 @@
 //! threads so the UI never blocks. The same trait can later be served
 //! out-of-process (JSON-RPC over stdio) for isolated, separately-downloaded plugins.
 
+pub mod catalog;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;

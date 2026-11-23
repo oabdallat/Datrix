@@ -3,6 +3,7 @@
 use crate::icons::{icon, Ico, Tone};
 use crate::theme as th;
 use crate::*;
+use datrix_application::queries::admin_sql::{self, Admin};
 use datrix_application::queries::generate_sql::Kind;
 use crate::theme::txt as text;
 use iced::widget::column;
@@ -65,7 +66,10 @@ impl App {
                 if self.session(n).is_some() {
                     v.push(item(Ico::Script, "New SQL script", Msg::NewScript(n.clone())));
                     v.push(item(Ico::Er, "ER diagram", Msg::ShowEr(n.clone())));
+                    let fl = self.flavor(n);
+                    v.push(Mi::Sub(Ico::Plus, "Create", admin_sql::create_on_connection(fl).into_iter().map(|a| item(Ico::Script, a.label(), Msg::AdminSql(n.clone(), String::new(), a))).collect()));
                     v.push(item(Ico::Refresh, "Refresh tables", Msg::RefreshConn(n.clone())));
+                    v.push(item(Ico::Eye, if self.show_system { "Hide system objects" } else { "Show system objects" }, Msg::ToggleSystem));
                     v.push(Mi::Sep);
                     v.push(item(Ico::Unplug, "Disconnect", Msg::Disconnect(n.clone())));
                 } else {
@@ -105,6 +109,7 @@ impl App {
             }
             Target::Table(s, tb) => {
                 let g = |k| Msg::GenSql(s.clone(), tb.clone(), k);
+                let fl = self.flavor(s);
                 vec![
                     item(Ico::Table, "View Data", Msg::OpenTable(s.clone(), tb.clone())),
                     Mi::Sub(
@@ -112,12 +117,17 @@ impl App {
                         "Generate SQL",
                         vec![
                             item(Ico::Script, "SELECT rows", g(Kind::Select)),
+                            item(Ico::Script, "SELECT columns", g(Kind::SelectColumns)),
                             item(Ico::Script, "SELECT COUNT(*)", g(Kind::Count)),
                             item(Ico::Script, "INSERT", g(Kind::Insert)),
                             item(Ico::Script, "UPDATE", g(Kind::Update)),
                             item(Ico::Script, "DELETE", g(Kind::Delete)),
+                            item(Ico::Script, "UPSERT", g(Kind::Upsert)),
+                            item(Ico::Script, "DDL", g(Kind::Ddl)),
                         ],
                     ),
+                    Mi::Sub(Ico::Plus, "Create", admin_sql::create_on_table(fl).into_iter().map(|a| item(Ico::Script, a.label(), Msg::AdminSql(s.clone(), tb.clone(), a))).collect()),
+                    Mi::Sub(Ico::Sliders, "Tools", admin_sql::tools_on_table(fl).into_iter().map(|a| if matches!(a, Admin::Drop | Admin::Truncate) { danger(Ico::Script, a.label(), Msg::AdminSql(s.clone(), tb.clone(), a)) } else { item(Ico::Script, a.label(), Msg::AdminSql(s.clone(), tb.clone(), a)) }).collect()),
                     Mi::Sep,
                     item(Ico::Copy, "Copy name", Msg::CopyText(tb.clone())),
                 ]

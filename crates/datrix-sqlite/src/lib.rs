@@ -68,7 +68,7 @@ impl Connection for SqliteConn {
     fn tables(&mut self) -> Result<Vec<TableInfo>> {
         let mut stmt = self
             .0
-            .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND substr(name, 1, 7) <> 'sqlite_' ORDER BY name")
+            .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') ORDER BY name")
             .map_err(q)?;
         let v = stmt
             .query_map([], |r| Ok(TableInfo { name: r.get(0)?, is_view: r.get::<_, String>(1)? == "view" }))

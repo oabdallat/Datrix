@@ -135,6 +135,29 @@ fn trow<'a>(indent: f32, chev: Option<bool>, lead: El<'a>, label: El<'a>, meta: 
     r.push(Space::new().width(4)).into()
 }
 
+/// "40K", "1.2M": bytes in the unit the sidebar can fit.
+fn human_bytes(n: u64) -> String {
+    const U: [&str; 5] = ["B", "K", "M", "G", "T"];
+    let (mut v, mut i) = (n as f64, 0);
+    while v >= 1024.0 && i < U.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 || v >= 10.0 { format!("{v:.0}{}", U[i]) } else { format!("{v:.1}{}", U[i]) }
+}
+
+/// A small bar (width relative to the biggest table) with the size beside it, like DBeaver's navigator.
+fn size_bar<'a>(bytes: u64, biggest: u64) -> El<'a> {
+    let w = (44.0 * bytes as f32 / biggest as f32).clamp(2.0, 44.0);
+    row![
+        container(container(Space::new()).width(w).height(4).style(th::size_bar)).width(44).align_x(iced::Right),
+        container(meta(human_bytes(bytes))).width(34).align_x(iced::Right),
+    ]
+    .spacing(4)
+    .align_y(Center)
+    .into()
+}
+
 fn meta<'a>(s: impl text::IntoFragment<'a>) -> El<'a> {
     text(s).size(11.5).style(th::t_faint).wrapping(text::Wrapping::None).into()
 }
@@ -395,7 +418,7 @@ impl App {
             connected.is_some().then_some(!shut),
             monogram(&c.driver, connected.is_some()),
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
-            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(s.tables.len().to_string())) },
+            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::visible_tables(&s.tables, self.show_system).to_string())) },
         );
         col = col.push(self.rowbox(format!("c:{}", c.name), Target::Conn(c.name.clone()), body, is_active, false));
         if let Some(s) = connected.filter(|_| !shut) {
@@ -444,7 +467,11 @@ impl App {
                 .interaction(iced::mouse::Interaction::Pointer)
                 .into()
         };
-        for r in tree::rows(&s.tables, &s.objects, &s.nodes, !body) {
+        // Table sizes the driver reported (kind "tablesize"), drawn as a bar relative to the biggest table.
+        let sizes: std::collections::HashMap<&str, u64> =
+            s.objects.iter().filter(|o| o.kind == "tablesize").filter_map(|o| Some((o.name.as_str(), o.detail.parse::<u64>().ok()?))).collect();
+        let biggest = sizes.values().copied().max().unwrap_or(0).max(1);
+        for r in tree::rows(&s.tables, &s.objects, &s.nodes, !body, self.show_system) {
             let (t, d) = match r {
                 tree::Row::Table { idx, depth } => (&s.tables[idx], depth),
                 tree::Row::Group { key, kind, label, count, depth, open } => {
@@ -559,7 +586,7 @@ impl App {
                 Some(open),
                 icon(if t.is_view { Ico::Eye } else { Ico::Table }, 14.0, Tone::Dim).into(),
                 text(t.name.clone()).size(12.5).wrapping(text::Wrapping::None).into(),
-                None,
+                sizes.get(t.name.as_str()).map(|&n| size_bar(n, biggest)),
             );
             col = col.push(
                 mouse_area(tree_row(b, self.picked.as_deref() == Some(key.as_str()), hot, false))

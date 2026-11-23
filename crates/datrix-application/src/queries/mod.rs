@@ -1,5 +1,6 @@
 //! Queries: operations that only read.
 
+pub mod admin_sql;
 pub mod autocomplete;
 pub mod browse_table;
 pub mod export_result;

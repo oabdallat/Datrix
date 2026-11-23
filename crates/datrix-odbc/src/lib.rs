@@ -142,7 +142,11 @@ impl Connection for Odbc {
         let mut schemas: Vec<String> = self.listing()?.into_iter().map(|(s, _, _)| s).filter(|s| !s.is_empty()).collect();
         schemas.sort();
         schemas.dedup();
-        Ok(schemas.iter().map(|s| DbObject::new("schema", "", if s.eq_ignore_ascii_case("public") { "public" } else { s }, "", "")).collect())
+        let mut out: Vec<DbObject> = schemas.iter().map(|s| DbObject::new("schema", "", if s.eq_ignore_ascii_case("public") { "public" } else { s }, "", "")).collect();
+        // What the server calls itself picks the catalog queries (databases, indexes, triggers, sizes, tools...).
+        let flavor = self.conn.database_management_system_name().map(|n| datrix_core::catalog::flavor_of_dbms(&n)).unwrap_or_default();
+        out.extend(datrix_core::catalog::list(self, &flavor));
+        Ok(out)
     }
 
     fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
@@ -165,28 +169,19 @@ impl Connection for Odbc {
 }
 
 impl Odbc {
-    /// (schema, table, is_view) of every user table and view; the server's own schemas are left out.
+    /// (schema, table, is_view) of every table and view; the sidebar hides the server's own schemas.
     fn listing(&mut self) -> Result<Vec<(String, String, bool)>> {
         let mut v = Vec::new();
         for row in self.conn.tables("", "", "", "TABLE,VIEW").map_err(q)? {
             let row = row.map_err(q)?;
             let schema = row.schema.as_str().ok().flatten().unwrap_or("").to_string();
             let name = row.table.as_str().ok().flatten();
-            if let (Some(name), false) = (name, is_system_schema(&schema)) {
+            if let Some(name) = name {
                 v.push((schema, name.to_string(), row.table_type.as_str().ok().flatten() == Some("VIEW")));
             }
         }
         Ok(v)
     }
-}
-
-/// Schemas that belong to the server, not the user (SQL Server, PostgreSQL, Oracle, Db2...).
-fn is_system_schema(s: &str) -> bool {
-    const SYSTEM: [&str; 16] = [
-        "information_schema", "sys", "system", "guest", "sysibm", "syscat", "sysstat", "systools", "sysfun", "sysproc", "sysibmadm", "nullid", "sqlj", "xdb", "ctxsys", "mdsys",
-    ];
-    let l = s.to_ascii_lowercase();
-    SYSTEM.contains(&l.as_str()) || l.starts_with("pg_") || l.starts_with("db_")
 }
 
 /// `schema.table`, or the bare name for `public` and for databases without schemas.
@@ -225,8 +220,13 @@ mod tests {
         c.execute("IF OBJECT_ID('dbo.datrix_lay') IS NULL CREATE TABLE dbo.datrix_lay(id INT PRIMARY KEY)", 1).unwrap();
         let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
         assert!(names.contains(&"dbo.datrix_lay".to_string()), "{names:?}");
-        assert!(names.iter().all(|n| !n.to_lowercase().contains("information_schema") && !n.starts_with("sys.")), "{names:?}");
-        assert!(c.objects().unwrap().iter().any(|o| o.kind == "schema" && o.name == "dbo"));
+        let objs = c.objects().unwrap();
+        assert!(objs.iter().any(|o| o.kind == "schema" && o.name == "dbo"));
+        // The server's own schemas are listed too (the sidebar hides them unless asked), plus the flavor's catalog.
+        assert!(names.iter().any(|n| n.starts_with("sys.")), "{names:?}");
+        assert!(objs.iter().any(|o| o.kind == "database" && o.detail.contains("current")), "no current database");
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == "dbo.datrix_lay"), "no size for the new table");
+        assert!(objs.iter().any(|o| o.kind == "tool"));
         assert!(c.columns("dbo.datrix_lay").unwrap().iter().any(|x| x.name == "id"));
         c.execute("DROP TABLE dbo.datrix_lay", 1).unwrap();
         let rows = "SELECT TOP 1200 ROW_NUMBER() OVER (ORDER BY a.object_id) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b";

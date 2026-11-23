@@ -13,7 +13,7 @@ mod menu;
 mod theme;
 
 use datrix_application::commands::{delete_row, edit_cell::{self, EditCell}, import_csv, insert_row};
-use datrix_application::queries::{autocomplete, browse_table, export_result, fetch_more, generate_sql, schema_snapshot};
+use datrix_application::queries::{admin_sql, autocomplete, browse_table, export_result, fetch_more, generate_sql, schema_snapshot};
 use datrix_core::{Batch, Canceller, ColumnInfo, Connection, ConnectionConfig, Dialect, FieldKind, Registry, ResultSet, StreamEnd, TableInfo, Value, DbObject};
 use datrix_tunnel as tunnel;
 use datrix_plugins as plugins;
@@ -581,6 +581,8 @@ struct App {
     folder_edit: Option<FolderEdit>,
     /// Connected connections whose table list is folded away.
     shut_conns: BTreeSet<String>,
+    /// Sidebar shows the server's own schemas, databases and tables (pg_catalog, sys, sqlite_*...).
+    show_system: bool,
     registry: Arc<Registry>,
     store: Option<Store>,
     saved: Vec<ConnectionConfig>,
@@ -639,6 +641,9 @@ enum Msg {
     ConfirmNo,
     ClickTable(String, String),
     GenSql(String, String, generate_sql::Kind),
+    ToggleSystem,
+    /// Create / Tools submenu: opens the statement in a new tab (session, table or empty, what).
+    AdminSql(String, String, admin_sql::Admin),
     SqlReady(String, String, generate_sql::Kind, Result<Vec<ColumnInfo>, String>),
     NewScript(String),
     RefreshConn(String),
@@ -812,6 +817,7 @@ impl App {
             collapsed: BTreeSet::new(),
             folder_edit: None,
             shut_conns: BTreeSet::new(),
+            show_system: false,
             registry: Arc::new(reg),
             plugins: PluginsView { jdbc: plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default(), system_java: plugins::java::system_java().is_some(), java: plugins::java::java_dir().and_then(|d| plugins::java::installed_java(&d)).map(|(d, _)| d), ..Default::default() },
             home: false,
@@ -1109,6 +1115,21 @@ impl App {
     /// session named `connection / database`.
     fn saved_of(&self, sess: &str) -> Option<&ConnectionConfig> {
         self.saved.iter().find(|c| c.name == sess).or_else(|| sess.split_once(" / ").and_then(|(b, _)| self.saved.iter().find(|c| c.name == b)))
+    }
+
+    /// Database family of a session (`postgres`, `sqlserver`...), whichever way it is reached.
+    fn flavor(&self, sess: &str) -> &'static str {
+        let Some(c) = self.saved_of(sess) else { return "other" };
+        match providers::provider_of(&providers::pick_of(&c.driver, &c.options)).map(|p| p.id) {
+            Some("sqlite") => "sqlite",
+            Some("postgres") => "postgres",
+            Some("mysql") => "mysql",
+            Some("sqlserver") => "sqlserver",
+            Some("oracle") => "oracle",
+            Some("clickhouse") => "clickhouse",
+            Some("db2") => "db2",
+            _ => "other",
+        }
     }
 
     fn dialect(&self, sess: &str) -> Dialect {
