@@ -22,6 +22,8 @@ enum Mi {
     /// A row that opens a submenu to its right.
     Sub(Ico, &'static str, Vec<Mi>),
     Sep,
+    /// An item whose label is built at run time (table names).
+    Dyn(Ico, String, Msg),
     /// A line of read-only text.
     Info(String),
 }
@@ -85,6 +87,31 @@ impl App {
                 ));
                 v
             }
+            Target::Export => {
+                let mut v = vec![
+                    item(Ico::Export, "CSV (.csv)", Msg::Export(Fmt::Csv)),
+                    item(Ico::Export, "JSON (.json)", Msg::Export(Fmt::Json)),
+                    item(Ico::Export, "Tab separated (.tsv)", Msg::Export(Fmt::Tsv)),
+                    item(Ico::Export, "SQL INSERT statements (.sql)", Msg::Export(Fmt::Sql)),
+                    item(Ico::Export, "Markdown table (.md)", Msg::Export(Fmt::Markdown)),
+                ];
+                if self.active_tab().table.is_some() {
+                    v.push(Mi::Sep);
+                    v.push(Mi::Sub(
+                        Ico::Database,
+                        "Every row of the table",
+                        vec![
+                            item(Ico::Export, "CSV (.csv)", Msg::ExportAll(Fmt::Csv)),
+                            item(Ico::Export, "JSON (.json)", Msg::ExportAll(Fmt::Json)),
+                            item(Ico::Export, "Tab separated (.tsv)", Msg::ExportAll(Fmt::Tsv)),
+                            item(Ico::Export, "SQL INSERT (.sql)", Msg::ExportAll(Fmt::Sql)),
+                            item(Ico::Export, "Markdown (.md)", Msg::ExportAll(Fmt::Markdown)),
+                        ],
+                    ));
+                }
+                v
+            }
+            Target::Cell(r, c) => self.cell_menu(*r, *c),
             Target::Column(c) => {
                 let t = self.active_tab();
                 let info = t.table.as_ref().zip(t.session.as_deref().and_then(|s| self.session(s))).and_then(|(tb, s)| s.cols.get(tb)).and_then(|v| v.iter().find(|x| &x.name == c));
@@ -146,6 +173,14 @@ impl App {
                         .padding([4, 10])
                         .width(Fill)
                         .style(th::menu_item(bad));
+                    col = col.push(if main { Element::from(mouse_area(b).on_enter(Msg::MenuSub(None))) } else { Element::from(b) });
+                }
+                Mi::Dyn(i, label, msg) => {
+                    let b = button(row![icon(i, 14.0, Tone::Dim), text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)].spacing(10).align_y(Center))
+                        .on_press(Msg::MenuPick(Box::new(msg)))
+                        .padding([4, 10])
+                        .width(Fill)
+                        .style(th::menu_item(false));
                     col = col.push(if main { Element::from(mouse_area(b).on_enter(Msg::MenuSub(None))) } else { Element::from(b) });
                 }
                 Mi::Sub(i, label, _) => {
@@ -233,5 +268,54 @@ impl App {
         };
         let pill = container(row![icon(ico, 14.0, Tone::Accent), text(name).size(12)].spacing(6).align_y(Center)).padding([4, 10]).style(th::ghost_pill);
         container(pill).padding(Padding { top: self.cursor.y + 12.0, right: 0.0, bottom: 0.0, left: self.cursor.x + 14.0 }).width(Fill).height(Fill).into()
+    }
+}
+
+impl App {
+    /// Right-click menu of a grid cell: copy in many shapes, filter by the value, follow foreign keys, edit.
+    fn cell_menu(&self, r: usize, c: usize) -> Vec<Mi> {
+        let t = self.active_tab();
+        let Some(Ok(rs)) = &t.result else { return vec![] };
+        let val = rs.rows.get(r).and_then(|row| row.get(c)).cloned().unwrap_or(Value::Null);
+        let multi = t.span().is_some_and(|(r0, c0, r1, c1)| (r0, c0) != (r1, c1));
+        let mut v = vec![
+            item(Ico::Copy, if multi { "Copy selection" } else { "Copy value" }, Msg::CopySel(CopyFmt::Tsv, false)),
+            Mi::Sub(Ico::Copy, "Copy as", CopyFmt::ALL.into_iter().map(|f| item(Ico::Copy, f.label(), Msg::CopySel(f, true))).collect()),
+        ];
+        if let (Some(table), Some(sess)) = (&t.table, &t.session) {
+            v.push(Mi::Sep);
+            v.push(Mi::Sub(Ico::Sliders, "Filter by this value", Op::for_value(&val).into_iter().map(|op| item(Ico::Script, op.label(), Msg::FilterBy(r, c, op))).collect()));
+            v.push(item(Ico::Edit, "Edit cell", Msg::StartEdit));
+            v.push(item(Ico::Trash, "Set NULL", Msg::NullSel));
+            let col = rs.columns.get(c).cloned().unwrap_or_default();
+            if let Some(fks) = self.session(sess).and_then(|s| s.fks.as_ref()) {
+                if let Some(fk) = fks.iter().find(|k| &k.table == table && k.columns.contains(&col)) {
+                    v.push(Mi::Dyn(Ico::Right, format!("Go to {}", fk.ref_table), Msg::FollowFk(r, c)));
+                }
+                let incoming: Vec<Mi> = fks
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, k)| &k.ref_table == table)
+                    .take(12)
+                    .map(|(i, k)| Mi::Dyn(Ico::Table, format!("{} ({})", k.table, k.columns.join(", ")), Msg::FollowRef(r, i)))
+                    .collect();
+                if !incoming.is_empty() {
+                    v.push(Mi::Sub(Ico::Table, "Rows referencing this row", incoming));
+                }
+            }
+        }
+        v.push(Mi::Sep);
+        v.push(item(Ico::Eye, "Value panel  F7", Msg::TogglePanel));
+        v.push(item(Ico::Layers, "Record view", Msg::ToggleRecord));
+        v.push(item(Ico::Hash, "Select all  Ctrl+A", Msg::SelectAll));
+        if t.table.is_some() && !multi {
+            v.push(Mi::Sep);
+            v.push(item(Ico::AddRow, "Duplicate row", Msg::DuplicateRow));
+            v.push(danger(Ico::Trash, "Delete row", Msg::DeleteRow));
+        } else if t.table.is_some() {
+            v.push(Mi::Sep);
+            v.push(danger(Ico::Trash, "Delete selected rows", Msg::DeleteRow));
+        }
+        v
     }
 }

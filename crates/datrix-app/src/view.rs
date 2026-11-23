@@ -135,6 +135,33 @@ fn trow<'a>(indent: f32, chev: Option<bool>, lead: El<'a>, label: El<'a>, meta: 
     r.push(Space::new().width(4)).into()
 }
 
+/// Characters of a table's label in the tree (the schema is left off inside schema folders).
+fn tab_label_len(name: &str, in_schema: bool) -> usize {
+    if in_schema { name.split_once('.').map_or(name, |(_, n)| n).chars().count() } else { name.chars().count() }
+}
+
+/// What a multi-cell selection holds, spreadsheet style: the numbers add up in the status bar.
+fn sel_info(tab: &Tab, rs: &ResultSet) -> Option<String> {
+    let (r0, c0, r1, c1) = tab.span().filter(|&(r0, c0, r1, c1)| (r0, c0) != (r1, c1))?;
+    let cells = (r1 - r0 + 1) * (c1 - c0 + 1);
+    if cells > 200_000 {
+        return Some(format!("{cells} cells"));
+    }
+    let last = r1.min(rs.rows.len().saturating_sub(1));
+    let st = data_tools::stats(rs.rows.get(r0..=last).unwrap_or_default().iter().flat_map(|row| row.get(c0..=c1.min(row.len().saturating_sub(1))).unwrap_or_default().iter()));
+    Some(if st.numbers > 0 {
+        format!(
+            "{cells} cells \u{b7} sum {} \u{b7} avg {} \u{b7} min {} \u{b7} max {}",
+            data_tools::fmt_num(st.sum),
+            data_tools::fmt_num(st.avg().unwrap_or(0.0)),
+            data_tools::fmt_num(st.min),
+            data_tools::fmt_num(st.max)
+        )
+    } else {
+        format!("{cells} cells")
+    })
+}
+
 /// "40K", "1.2M": bytes in the unit the sidebar can fit.
 fn human_bytes(n: u64) -> String {
     const U: [&str; 5] = ["B", "K", "M", "G", "T"];
@@ -147,16 +174,14 @@ fn human_bytes(n: u64) -> String {
 }
 
 /// A small bar (width relative to the biggest table) with the size beside it, like DBeaver's navigator.
-fn size_bar<'a>(bytes: u64, biggest: u64) -> El<'a> {
+fn size_bar<'a>(bytes: u64, biggest: u64, with_text: bool) -> El<'a> {
     // Narrow on purpose: the table name gets whatever the sidebar has left, so the bar must not eat it.
     let w = (24.0 * bytes as f32 / biggest as f32).clamp(2.0, 24.0);
-    row![
-        container(container(Space::new()).width(w).height(4).style(th::size_bar)).width(24).align_x(iced::Right),
-        container(meta(human_bytes(bytes))).width(32).align_x(iced::Right),
-    ]
-    .spacing(3)
-    .align_y(Center)
-    .into()
+    let bar = container(container(Space::new()).width(w).height(4).style(th::size_bar)).width(24).align_x(iced::Right);
+    if !with_text {
+        return bar.into();
+    }
+    row![bar, container(meta(human_bytes(bytes))).width(32).align_x(iced::Right)].spacing(3).align_y(Center).into()
 }
 
 fn meta<'a>(s: impl text::IntoFragment<'a>) -> El<'a> {
@@ -303,7 +328,11 @@ impl App {
             let c = t.editor.cursor().position;
             text(format!("Ln {}, Col {}", c.line + 1, c.column + 1)).size(11.5).style(th::t_dim).into()
         } else if let Some(Ok(rs)) = &t.result {
-            text(format!("{} rows", rs.rows.len())).size(11.5).style(th::t_dim).into()
+            let rows = text(format!("{} rows", rs.rows.len())).size(11.5).style(th::t_dim);
+            match sel_info(t, rs) {
+                Some(info) => row![text(info).size(11.5).style(th::t_accent), Space::new().width(16), rows].into(),
+                None => rows.into(),
+            }
         } else {
             Space::new().into()
         };
@@ -588,7 +617,18 @@ impl App {
                 icon(if t.is_view { Ico::Eye } else { Ico::Table }, 14.0, Tone::Dim).into(),
                 // Inside a schema folder the schema is already the parent: show just the table, like DBeaver.
                 text(if tree::has_tree(&s.objects) { t.name.split_once('.').map_or(t.name.clone(), |(_, n)| n.to_string()) } else { t.name.clone() }).size(12.5).wrapping(text::Wrapping::None).into(),
-                sizes.get(t.name.as_str()).map(|&n| size_bar(n, biggest)),
+                sizes.get(t.name.as_str()).and_then(|&n| {
+                    // The name comes first: the bar (and then its number) only appear when they fit beside it.
+                    let label_px = tab_label_len(&t.name, tree::has_tree(&s.objects)) as f32 * 6.8;
+                    let avail = self.side_w - ind(d) - 80.0;
+                    if label_px + 65.0 <= avail {
+                        Some(size_bar(n, biggest, true))
+                    } else if label_px + 30.0 <= avail {
+                        Some(size_bar(n, biggest, false))
+                    } else {
+                        None
+                    }
+                }),
             );
             col = col.push(
                 mouse_area(tree_row(b, self.picked.as_deref() == Some(key.as_str()), hot, false))
@@ -1430,6 +1470,7 @@ impl App {
                 segmented(&[(TableView::Data, "Data"), (TableView::Structure, "Structure")], tab.view, Msg::TableView),
                 container(filter).max_width(420).width(Fill),
                 small(Ico::Refresh, "Refresh", Msg::Refresh, false),
+                tip(container(input("Find in rows", &tab.find).on_input(Msg::FindText).on_submit(Msg::FindNext)).width(150), "Enter jumps to the next cell containing this text (loaded rows)"),
                 Space::new().width(Fill),
                 sql_toggle,
             ]
@@ -1483,9 +1524,30 @@ impl App {
             Some(Err(e)) => container(scrollable(container(text(e.clone()).size(12.5)).padding([8, 12]).width(Fill).style(th::banner(false))).style(th::scroll)).padding(12).into(),
             Some(Ok(rs)) if rs.columns.is_empty() => empty("Statement executed", "It returned no rows."),
             Some(Ok(rs)) => {
-                let cb: &dyn Fn(usize, usize) -> Msg = &Msg::SelectCell;
                 let edit = tab.editing.map(|(r, c)| grid::Edit { row: r, col: c, value: &tab.edit, on_input, submit: Msg::Apply(false) });
-                grid::view(rs, &tab.widths, tab.scroll_y, tab.view_h, Msg::Scrolled, tab.table.is_some().then_some(cb), tab.selected, edit, &types, &pks, &tab.pending, &Msg::ColStart, &Msg::ColMenu)
+                let gutter: &dyn Fn(usize) -> Msg = &Msg::SelectRow;
+                let ctx: &dyn Fn(usize, usize) -> Msg = &Msg::CellMenu;
+                let sort: &dyn Fn(usize) -> Msg = &Msg::SortCycle;
+                let hooks = grid::Hooks {
+                    span: tab.span(),
+                    on_gutter: gutter,
+                    on_ctx: Some(ctx),
+                    on_sort: tab.table.is_some().then_some(sort),
+                    order: tab.order.as_ref().map(|(c, d)| (c.as_str(), *d)),
+                    row_base: tab.page * browse_table::PREVIEW_ROWS,
+                };
+                // Reading cells (select, copy, record view, value panel) works on any result; editing needs a table.
+                let cb: &dyn Fn(usize, usize) -> Msg = &Msg::SelectCell;
+                let main: El = if tab.record {
+                    self.record_view(tab, rs, &types, &pks)
+                } else {
+                    grid::view(rs, &tab.widths, tab.scroll_y, tab.view_h, Msg::Scrolled, Some(cb), tab.selected, edit, &types, &pks, &tab.pending, &Msg::ColStart, &Msg::ColMenu, hooks)
+                };
+                if tab.panel {
+                    row![container(main).width(Fill).height(Fill), th::vline(), self.value_panel(tab, rs, &types)].into()
+                } else {
+                    main
+                }
             }
         };
         let results: El = match self.res_tab {
@@ -1511,18 +1573,41 @@ impl App {
         };
         let mut strip = row![rtab(ResTab::Results, "Results"), rtab(ResTab::Messages, "Messages"), Space::new().width(Fill)].spacing(0).align_y(Center);
         if has_rows && let Some(Ok(rs)) = &tab.result {
-            strip = strip
-                .push(container(Space::new()).width(7).height(7).style(th::dot(true)))
-                .push(Space::new().width(6))
-                .push(text(format!("{} rows in {} ms", rs.rows.len(), rs.elapsed_ms)).size(11.5).style(th::t_dim))
-                .push(Space::new().width(10));
+            let base = tab.page * browse_table::PREVIEW_ROWS;
+            let rows_txt = match tab.total {
+                Some(n) if n as usize > rs.rows.len() => format!("{}-{} of {n} rows in {} ms", base + 1, base + rs.rows.len(), rs.elapsed_ms),
+                _ if tab.page > 0 => format!("rows {}-{} in {} ms", base + 1, base + rs.rows.len(), rs.elapsed_ms),
+                _ => format!("{} {} in {} ms", rs.rows.len(), if rs.rows.len() == 1 { "row" } else { "rows" }, rs.elapsed_ms),
+            };
+            // A full page may be followed by more: page buttons for table tabs.
+            let more_after = tab.total.map_or(rs.rows.len() >= browse_table::PREVIEW_ROWS, |n| (base + rs.rows.len()) < n as usize);
+            if tab.table.is_some() && (tab.page > 0 || more_after) {
+                if tab.page > 0 {
+                    strip = strip.push(small(Ico::Left, "Previous page", Msg::Page(-1), false));
+                } else {
+                    strip = strip.push(Space::new().width(22));
+                }
+                strip = strip.push(Space::new().width(2));
+                if more_after {
+                    strip = strip.push(small(Ico::Right, "Next page", Msg::Page(1), false));
+                } else {
+                    strip = strip.push(Space::new().width(22));
+                }
+                strip = strip.push(Space::new().width(8));
+            }
+            strip = strip.push(container(Space::new()).width(7).height(7).style(th::dot(true))).push(Space::new().width(6)).push(text(rows_txt).size(11.5).style(th::t_dim)).push(Space::new().width(10));
+            if tab.table.is_some() && tab.total.is_none() && !tab.running && rs.rows.len() >= browse_table::PREVIEW_ROWS {
+                strip = strip.push(tip(sbtn(Ico::Hash, Tone::Ink, "Count", Some(Msg::CountRows), th::subtle), "Count every row the table (with its filter) holds")).push(Space::new().width(6));
+            }
             if tab.can_more && !tab.running {
                 strip = strip.push(sbtn(Ico::Download, Tone::Ink, format!("Fetch more (+{ROW_LIMIT})"), Some(Msg::FetchMore), th::subtle)).push(Space::new().width(6));
             }
             strip = strip
-                .push(sbtn(Ico::Export, Tone::Ink, "CSV", Some(Msg::Export(Fmt::Csv)), th::subtle))
+                .push(tip(sbtn(Ico::Eye, Tone::Ink, "Value", Some(Msg::TogglePanel), if tab.panel { th::primary } else { th::subtle }), "Show the selected cell's whole value \u{b7} F7"))
                 .push(Space::new().width(6))
-                .push(sbtn(Ico::Export, Tone::Ink, "JSON", Some(Msg::Export(Fmt::Json)), th::subtle));
+                .push(tip(sbtn(Ico::Layers, Tone::Ink, "Record", Some(Msg::ToggleRecord), if tab.record { th::primary } else { th::subtle }), "Show one row as a form"))
+                .push(Space::new().width(6))
+                .push(tip(sbtn(Ico::Export, Tone::Ink, "Export", Some(Msg::MenuOpen(Target::Export)), th::subtle), "Save the rows as CSV, JSON, TSV, SQL or Markdown"));
         }
         let strip = column![container(strip).height(32).padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 }).width(Fill).align_y(Center).style(th::strip), th::hline()];
 
@@ -1546,13 +1631,16 @@ impl App {
             if staged > 0 {
                 bar = bar.push(text(format!("{staged} unsaved {}", if staged == 1 { "change" } else { "changes" })).size(12).font(th::medium()).style(th::t_warn));
                 bar = bar.push(sbtn(Ico::Check, Tone::OnAccent, "Save", Some(Msg::SaveEdits), th::primary));
+                bar = bar.push(tip(sbtn(Ico::Script, Tone::Ink, "Preview SQL", Some(Msg::PreviewEdits), th::subtle), "Open the UPDATE statements these edits will run, without running them"));
                 bar = bar.push(sbtn(Ico::Close, Tone::Ink, "Cancel", Some(Msg::DiscardEdits), th::subtle));
             }
         } else if tab.table.is_some() {
             show_bar = true;
             bar = bar.push(sbtn(Ico::AddRow, Tone::Ink, "Row", Some(Msg::StartInsert), th::subtle)).push(sbtn(Ico::Upload, Tone::Ink, "Import CSV", Some(Msg::StartImport), th::subtle));
             if tab.selected.is_some() {
-                bar = bar.push(sbtn(Ico::Trash, Tone::OnAccent, if tab.confirm_delete { "Click again to delete" } else { "Delete" }, Some(Msg::DeleteRow), th::danger));
+                let n = tab.span().map_or(1, |(r0, _, r1, _)| r1 - r0 + 1);
+                let what = if n > 1 { format!("{n} rows") } else { "row".to_string() };
+                bar = bar.push(sbtn(Ico::Trash, Tone::OnAccent, if tab.confirm_delete { format!("Click again to delete {what}") } else { format!("Delete {what}") }, Some(Msg::DeleteRow), th::danger));
             }
             if !tab.show_sql {
                 let one_line: String = tab.sql.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1760,4 +1848,108 @@ fn switch<'a>(on: bool, m: Msg) -> El<'a> {
         .align_y(Center)
         .style(th::switch_track(on));
     mouse_area(track).on_press(m).interaction(iced::mouse::Interaction::Pointer).into()
+}
+
+
+/// Data grid side views: the value panel and the record (form) view.
+impl App {
+    /// Right-hand panel with the whole value of the selected cell: JSON indented, long text readable, blobs as hex.
+    fn value_panel<'a>(&'a self, tab: &'a Tab, rs: &'a ResultSet, types: &[String]) -> El<'a> {
+        let head = |title: String, sub: String| -> El<'a> {
+            row![
+                column![text(title).size(12.5).font(th::semibold()).wrapping(text::Wrapping::None), text(sub).size(11).style(th::t_faint).wrapping(text::Wrapping::None)].spacing(1).width(Fill),
+                small(Ico::Close, "Close \u{b7} F7", Msg::TogglePanel, false)
+            ]
+            .align_y(Center)
+            .padding([8, 10])
+            .into()
+        };
+        let Some((r, c)) = tab.selected else {
+            return container(column![head("Value".into(), "Select a cell".into())]).width(320).height(Fill).style(th::chrome).into();
+        };
+        let name = rs.columns.get(c).cloned().unwrap_or_default();
+        let ty = types.get(c).map(|t| grid::short_type(t)).filter(|t| !t.is_empty());
+        let v = match tab.pending.get(&(r, c)) {
+            Some(Some(s)) => Value::Text(s.clone()),
+            Some(None) => Value::Null,
+            None => grid::shown(rs.rows.get(r).and_then(|x| x.get(c)).unwrap_or(&Value::Null), types.get(c).map_or("", String::as_str)),
+        };
+        let (body, note, is_null): (String, String, bool) = match &v {
+            Value::Null => ("NULL".into(), "NULL".into(), true),
+            Value::Blob(b) => {
+                let hex: String = b.iter().take(4096).map(|x| format!("{x:02x} ")).collect();
+                (hex, format!("{} bytes", b.len()), false)
+            }
+            v => {
+                let raw = v.to_string();
+                let n = raw.chars().count();
+                match data_tools::pretty_json(&raw) {
+                    Some(p) => (p, format!("JSON \u{b7} {n} chars"), false),
+                    None => (raw, format!("{n} chars"), false),
+                }
+            }
+        };
+        let shown: El = if is_null {
+            text(body).size(12).font(th::mono_italic()).style(th::t_faint).into()
+        } else {
+            text(body).size(12).font(th::mono()).into()
+        };
+        let sub = format!("{} row {}", ty.map(|t| format!("{t} \u{b7}")).unwrap_or_default(), r + 1);
+        container(column![
+            head(name, sub),
+            th::hline(),
+            scrollable(container(shown).padding(10).width(Fill)).style(th::scroll).height(Fill).width(Fill),
+            th::hline(),
+            container(row![text(note).size(11.5).style(th::t_dim), Space::new().width(Fill), sbtn(Ico::Copy, Tone::Ink, "Copy", Some(Msg::CopySel(CopyFmt::Tsv, false)), th::subtle)].align_y(Center))
+                .padding([6, 10])
+                .height(36),
+        ])
+        .width(320)
+        .height(Fill)
+        .style(th::chrome)
+        .into()
+    }
+
+    /// One row as a form: a line per column (name, type, value). Click a value to select it, arrows step rows.
+    fn record_view<'a>(&'a self, tab: &'a Tab, rs: &'a ResultSet, types: &[String], pks: &[bool]) -> El<'a> {
+        if rs.rows.is_empty() {
+            return empty("No rows", "There is no row to show as a record.");
+        }
+        let r = tab.selected.map_or(0, |(r, _)| r).min(rs.rows.len() - 1);
+        let sel_c = tab.selected.map(|(_, c)| c);
+        let bar = row![
+            small(Ico::Left, "Previous row \u{b7} Up", Msg::MoveSel(-1, 0, false), false),
+            text(format!("Row {} of {}", r + 1, rs.rows.len())).size(12).font(th::medium()),
+            small(Ico::Right, "Next row \u{b7} Down", Msg::MoveSel(1, 0, false), false),
+        ]
+        .spacing(8)
+        .align_y(Center);
+        let mut col = Column::new();
+        for (i, name) in rs.columns.iter().enumerate() {
+            let v = match tab.pending.get(&(r, i)) {
+                Some(Some(s)) => Value::Text(s.clone()),
+                Some(None) => Value::Null,
+                None => grid::shown(rs.rows[r].get(i).unwrap_or(&Value::Null), types.get(i).map_or("", String::as_str)),
+            };
+            let val: El = match &v {
+                Value::Null => text("NULL").size(12).font(th::mono_italic()).style(th::t_faint).into(),
+                v => text(v.to_string()).size(12).font(th::mono()).into(),
+            };
+            let mut label = row![text(name.clone()).size(12).font(th::medium()).wrapping(text::Wrapping::None)].spacing(6).align_y(Center);
+            if pks.get(i).copied().unwrap_or(false) {
+                label = label.push(text("PK").size(10).font(th::semibold()).style(th::t_warn));
+            }
+            let ty = types.get(i).map(|t| grid::short_type(t)).filter(|t| !t.is_empty());
+            let left = column![label, text(ty.unwrap_or_default()).size(10.5).font(th::mono()).style(th::t_faint)].spacing(1);
+            col = col.push(
+                button(row![container(left).width(240).clip(true), container(val).width(Fill).clip(true)].spacing(12).align_y(Center))
+                    .on_press(Msg::SelectCell(r, i))
+                    .width(Fill)
+                    .padding([6, 12])
+                    .style(th::cell(sel_c == Some(i))),
+            );
+            col = col.push(th::hline());
+        }
+        column![container(bar).padding([6, 12]).width(Fill).style(th::chrome), th::hline(), scrollable(col).style(th::scroll).width(Fill).height(Fill)].into()
+    }
 }

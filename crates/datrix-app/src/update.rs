@@ -61,6 +61,9 @@ impl App {
                 let sql = browse_table::sql_filtered(&table, self.dialect(&sess), &f, order.as_ref().map(|(c, d)| (c.as_str(), *d)));
                 if let Some(t) = self.tab(id) {
                     t.editor = text_editor::Content::with_text(&sql);
+                    t.total = None;
+                    t.anchor = None;
+                    t.page = 0;
                 }
                 self.run_in_tab(id, sql)
             }
@@ -854,6 +857,7 @@ impl App {
                             objects,
                             open: Default::default(),
                             cols: Default::default(),
+                            fks: None,
                             manual: false,
                             pending: false,
                         });
@@ -979,29 +983,7 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::OpenTable(sess, table) => {
-                let quoted = match self.session(&sess) {
-                    Some(_) => browse_table::sql(&table, self.dialect(&sess)),
-                    None => return Task::none(),
-                };
-                let sql = quoted;
-                let id = self.add_tab(table.clone(), &sql, Some(sess.clone()));
-                if let Some(t) = self.tab(id) {
-                    t.table = Some(table.clone());
-                    t.show_sql = false; // browsing a table: the grid gets the space, SQL is one click away
-                }
-                let need_cols = self.session(&sess).is_some_and(|s| !s.cols.contains_key(&table));
-                let cols = if need_cols {
-                    let conn = self.session(&sess).unwrap().conn.clone();
-                    let (s2, t2) = (sess, table.clone());
-                    Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t2))), move |r| {
-                        Msg::ColumnsLoaded(s2.clone(), table.clone(), r)
-                    })
-                } else {
-                    Task::none()
-                };
-                Task::batch([cols, self.run_in_tab(id, sql)])
-            }
+            Msg::OpenTable(sess, table) => self.open_table(&sess, &table, ""),
             Msg::NewConn => {
                 self.plugins.open = false;
                 self.form = Some(Form {
@@ -1351,8 +1333,18 @@ impl App {
                 Task::none()
             }
             Msg::SelectCell(r, c) => {
-                let id = self.active;
+                let (id, shift) = (self.active, self.mods.shift());
                 let Some(t) = self.tab(id) else { return Task::none() };
+                // Shift+click extends the selection to a block.
+                if shift && t.selected.is_some() && t.editing.is_none() {
+                    if t.anchor.is_none() {
+                        t.anchor = t.selected;
+                    }
+                    t.selected = Some((r, c));
+                    t.last_click = None;
+                    return Task::none();
+                }
+                t.anchor = None;
                 // Clicking elsewhere stages the open edit; nothing is written until Save.
                 if t.editing != Some((r, c)) {
                     t.stage();
@@ -1437,6 +1429,31 @@ impl App {
                     Ok(())
                 })
             }
+            Msg::PreviewEdits => {
+                let id = self.active;
+                if let Some(t) = self.tab(id) {
+                    t.stage();
+                }
+                let t = self.active_tab();
+                let (Some(table), Some(Ok(rs)), Some(sess)) = (&t.table, &t.result, &t.session) else { return Task::none() };
+                let Some(s) = self.session(sess) else { return Task::none() };
+                let pks: Vec<String> = s.cols.get(table).into_iter().flatten().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
+                let pk_refs: Vec<&str> = pks.iter().map(String::as_str).collect();
+                let d = self.dialect(sess);
+                let mut edits: Vec<(usize, usize, Option<String>)> = t.pending.iter().map(|(&(r, c), v)| (r, c, v.clone())).collect();
+                edits.sort_by_key(|&(_, c, _)| rs.columns.get(c).is_some_and(|n| pks.contains(n)));
+                let mut lines = vec![];
+                for (r, c, new) in &edits {
+                    match edit_cell::sql(&EditCell { table, rows: rs, pks: &pk_refs, row: *r, col: *c, new: new.as_deref() }, d) {
+                        Ok(q) => lines.push(format!("{q};")),
+                        Err(e) => lines.push(format!("-- row {}, column {}: {e}", r + 1, rs.columns.get(*c).map_or("?", String::as_str))),
+                    }
+                }
+                let (sess, title, text) = (sess.clone(), format!("Changes to {table}"), lines.join("\n"));
+                let tab = self.add_tab(title, &text, Some(sess));
+                self.active = tab;
+                Task::none()
+            }
             Msg::Applied(id, clear, r) => match r {
                 Ok(()) => {
                     let Some(t) = self.tab(id) else { return Task::none() };
@@ -1497,11 +1514,16 @@ impl App {
                 self.exec_one(id, s.conn.clone(), false, move |conn| insert_row::execute(conn, d, &table, &vals))
             }
             Msg::DeleteRow => {
+                if !self.grid_ready() {
+                    return Task::none();
+                }
                 let id = self.active;
                 let t = self.active_tab();
                 let (Some(table), Some((r, _)), Some(Ok(rs)), Some(sess)) = (&t.table, t.selected, &t.result, &t.session) else {
                     return Task::none();
                 };
+                // Every row the selection touches goes (a block of cells deletes its rows).
+                let (first, last) = t.span().map_or((r, r), |(r0, _, r1, _)| (r0, r1));
                 if !t.confirm_delete {
                     if let Some(t) = self.tab(id) {
                         t.confirm_delete = true;
@@ -1514,7 +1536,10 @@ impl App {
                 let (d, table, rs) = (self.dialect(sess), table.clone(), rs.clone());
                 self.exec_one(id, s.conn.clone(), true, move |conn| {
                     let pks: Vec<&str> = pks.iter().map(String::as_str).collect();
-                    delete_row::execute(conn, d, &table, &rs, &pks, r)
+                    for row in first..=last {
+                        delete_row::execute(conn, d, &table, &rs, &pks, row).map_err(|e| format!("{e} (row {}; {} before it were deleted)", row + 1, row - first))?;
+                    }
+                    Ok(())
                 })
             }
             Msg::StartImport => {
@@ -1649,36 +1674,392 @@ impl App {
                 async { rfd::AsyncFileDialog::new().pick_file().await.map(|f| f.path().to_string_lossy().to_string()) },
                 move |p| p.map_or(Msg::FormCancelBrowse, |p| Msg::FormField(key.clone(), p)),
             ),
-            Msg::Export(fmt) => {
-                let Some(Ok(rs)) = self.active_tab().result.clone() else { return Task::none() };
-                let (ext, name) = match fmt {
-                    Fmt::Csv => ("csv", "results.csv"),
-                    Fmt::Json => ("json", "results.json"),
-                };
-                Task::perform(
-                    async move {
-                        let Some(f) = rfd::AsyncFileDialog::new().set_file_name(name).add_filter(ext, &[ext]).save_file().await else {
-                            return Ok(None);
-                        };
-                        let path = f.path().to_path_buf();
-                        blocking(move || {
-                            let data = match fmt {
-                                Fmt::Csv => export_result::csv(&rs),
-                                Fmt::Json => export_result::json(&rs),
-                            };
-                            std::fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
-                            Ok(Some(format!("Exported {} row(s) to {}", rs.rows.len(), path.display())))
-                        })
-                        .await
-                    },
-                    Msg::Exported,
-                )
-            }
+            Msg::Export(fmt) => self.export(fmt, false),
+            Msg::ExportAll(fmt) => self.export(fmt, true),
             Msg::Exported(r) => {
                 match r {
                     Ok(Some(m)) => self.status = m,
-                    Ok(None) => {}
+                    Ok(None) => self.status = "Export cancelled".into(),
                     Err(e) => self.status = format!("Export failed: {e}"),
+                }
+                Task::none()
+            }
+            Msg::Mods(m) => {
+                self.mods = m;
+                Task::none()
+            }
+            Msg::SelectRow(r) => {
+                let (shift, id) = (self.mods.shift(), self.active);
+                let Some(t) = self.tab(id) else { return Task::none() };
+                let ncols = match &t.result {
+                    Some(Ok(rs)) => rs.columns.len(),
+                    _ => 0,
+                };
+                if ncols == 0 {
+                    return Task::none();
+                }
+                t.stage();
+                let from = if shift { t.anchor.or(t.selected).map_or(r, |(ar, _)| ar) } else { r };
+                t.anchor = Some((from, 0));
+                t.selected = Some((r, ncols - 1));
+                t.confirm_delete = false;
+                Task::none()
+            }
+            Msg::SelectAll => {
+                if !self.grid_ready() {
+                    return Task::none();
+                }
+                let id = self.active;
+                let Some(t) = self.tab(id) else { return Task::none() };
+                if let Some(Ok(rs)) = &t.result
+                    && !rs.rows.is_empty()
+                    && !rs.columns.is_empty()
+                {
+                    let (r, c) = (rs.rows.len() - 1, rs.columns.len() - 1);
+                    t.anchor = Some((0, 0));
+                    t.selected = Some((r, c));
+                }
+                Task::none()
+            }
+            Msg::MoveSel(dr, dc, ext) => {
+                if !self.grid_ready() {
+                    return Task::none();
+                }
+                let id = self.active;
+                let Some(t) = self.tab(id) else { return Task::none() };
+                if t.editing.is_some() || t.inserting.is_some() || t.import.is_some() {
+                    return Task::none();
+                }
+                let (nr, nc) = match &t.result {
+                    Some(Ok(rs)) if !rs.rows.is_empty() => (rs.rows.len(), rs.columns.len()),
+                    _ => return Task::none(),
+                };
+                let (r, c) = t.selected.unwrap_or((0, 0));
+                let r2 = (r as i64 + i64::from(dr)).clamp(0, nr as i64 - 1) as usize;
+                let c2 = (c as i64 + i64::from(dc)).clamp(0, nc as i64 - 1) as usize;
+                if !ext {
+                    t.anchor = None;
+                } else if t.anchor.is_none() {
+                    t.anchor = Some((r, c));
+                }
+                t.selected = Some((r2, c2));
+                t.edit = t.current(r2, c2);
+                t.confirm_delete = false;
+                // Keep the cursor row inside the viewport.
+                let (top, sy, vh) = (r2 as f32 * grid::ROW_H, t.scroll_y, t.view_h);
+                let y = if top < sy {
+                    Some(top)
+                } else if vh > 0.0 && top + grid::ROW_H > sy + vh {
+                    Some(top + grid::ROW_H - vh)
+                } else {
+                    None
+                };
+                match y {
+                    Some(y) => iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(y.max(0.0)) }),
+                    None => Task::none(),
+                }
+            }
+            Msg::CopySel(fmt, headers) => {
+                if !self.grid_ready() {
+                    return Task::none();
+                }
+                let t = self.active_tab();
+                let (Some((r0, c0, r1, c1)), Some(Ok(rs))) = (t.span(), &t.result) else { return Task::none() };
+                let (rows, cols): (Vec<usize>, Vec<usize>) = ((r0..=r1).collect(), (c0..=c1).collect());
+                let d = t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
+                let txt = data_tools::copy_text(rs, &rows, &cols, fmt, headers, t.table.as_deref().map(|tb| (tb, d)));
+                self.status = format!("Copied {} cell(s) as {}", rows.len() * cols.len(), fmt.label());
+                iced::clipboard::write(txt)
+            }
+            Msg::CellMenu(r, c) => {
+                let id = self.active;
+                if let Some(t) = self.tab(id) {
+                    let inside = t.span().is_some_and(|(r0, c0, r1, c1)| (r0..=r1).contains(&r) && (c0..=c1).contains(&c));
+                    if !inside {
+                        t.stage();
+                        t.editing = None;
+                        t.anchor = None;
+                        t.selected = Some((r, c));
+                        t.edit = t.current(r, c);
+                    }
+                }
+                self.update(Msg::MenuOpen(Target::Cell(r, c)))
+            }
+            Msg::FilterBy(r, c, op) => {
+                let id = self.active;
+                let t = self.active_tab();
+                let (Some(Ok(rs)), Some(sess), Some(_)) = (&t.result, &t.session, &t.table) else { return Task::none() };
+                let (Some(col), Some(v)) = (rs.columns.get(c), rs.rows.get(r).and_then(|row| row.get(c))) else { return Task::none() };
+                let Some(cond) = data_tools::condition(col, v, op, self.dialect(sess)) else {
+                    self.status = "A binary value cannot be used in a filter".into();
+                    return Task::none();
+                };
+                let f = data_tools::and_filter(&t.filter, &cond);
+                if let Some(t) = self.tab(id) {
+                    t.filter = f;
+                }
+                self.update(Msg::ApplyFilter)
+            }
+            Msg::NullSel => {
+                if !self.grid_ready() {
+                    return Task::none();
+                }
+                let id = self.active;
+                let Some(t) = self.tab(id) else { return Task::none() };
+                let (Some((r0, c0, r1, c1)), Some(_)) = (t.span(), &t.table) else { return Task::none() };
+                if t.editing.is_some() || t.inserting.is_some() || (r1 - r0 + 1) * (c1 - c0 + 1) > 10_000 {
+                    return Task::none();
+                }
+                for r in r0..=r1 {
+                    for c in c0..=c1 {
+                        if t.original_is_null(r, c) {
+                            t.pending.remove(&(r, c));
+                        } else {
+                            t.pending.insert((r, c), None);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Msg::TogglePanel => {
+                if self.grid_ready() {
+                    let id = self.active;
+                    if let Some(t) = self.tab(id) {
+                        t.panel = !t.panel;
+                    }
+                }
+                Task::none()
+            }
+            Msg::ToggleRecord => {
+                let id = self.active;
+                if let Some(t) = self.tab(id) {
+                    t.record = !t.record;
+                    if t.record && t.selected.is_none() {
+                        t.selected = Some((0, 0));
+                    }
+                }
+                Task::none()
+            }
+            Msg::Page(dir) => {
+                let id = self.active;
+                let t = self.active_tab();
+                let (Some(sess), Some(table)) = (t.session.clone(), t.table.clone()) else { return Task::none() };
+                if !t.pending.is_empty() {
+                    self.status = "Save or cancel the unsaved changes before changing page".into();
+                    return Task::none();
+                }
+                let page = (t.page as i64 + i64::from(dir)).max(0) as usize;
+                // Stable pages need a stable order: the user's sort, else the primary key.
+                let pk = self.session(&sess).and_then(|s| s.cols.get(&table)).and_then(|c| c.iter().find(|c| c.primary_key)).map(|c| c.name.clone());
+                let order = t.order.clone().or(pk.map(|p| (p, false)));
+                let n = browse_table::PREVIEW_ROWS;
+                let sql = browse_table::sql_page(&table, self.dialect(&sess), &t.filter, order.as_ref().map(|(c, d)| (c.as_str(), *d)), page * n, n);
+                if let Some(t) = self.tab(id) {
+                    t.editor = text_editor::Content::with_text(&sql);
+                    t.page = page;
+                    t.anchor = None;
+                    t.selected = None;
+                    t.scroll_y = 0.0;
+                }
+                Task::batch([self.run_in_tab(id, sql), iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(0.0) })])
+            }
+            Msg::CountRows => {
+                let id = self.active;
+                let t = self.active_tab();
+                let (Some(sess), Some(table)) = (&t.session, &t.table) else { return Task::none() };
+                let Some(s) = self.session(sess) else { return Task::none() };
+                let sql = browse_table::count_sql(table, self.dialect(sess), &t.filter);
+                let conn = s.conn.clone();
+                self.status = "Counting rows...".into();
+                Task::perform(
+                    blocking(move || {
+                        with_conn(&conn, |c| c.execute(&sql, 1)).and_then(|rs| match rs.rows.first().and_then(|r| r.first()) {
+                            Some(Value::Int(n)) => Ok(*n as u64),
+                            Some(Value::Float(x)) => Ok(*x as u64),
+                            Some(Value::Text(s)) => s.trim().parse().map_err(|_| format!("unexpected count: {s}")),
+                            _ => Err("the database returned no count".to_string()),
+                        })
+                    }),
+                    move |r| Msg::Counted(id, r),
+                )
+            }
+            Msg::Counted(id, r) => {
+                match r {
+                    Ok(n) => {
+                        self.status = format!("{n} rows match");
+                        if let Some(t) = self.tab(id) {
+                            t.total = Some(n);
+                        }
+                    }
+                    Err(e) => self.status = format!("Count failed: {e}"),
+                }
+                Task::none()
+            }
+            Msg::SortCycle(c) => {
+                let t = self.active_tab();
+                let Some(Ok(rs)) = &t.result else { return Task::none() };
+                let (Some(col), true) = (rs.columns.get(c).cloned(), t.table.is_some()) else { return Task::none() };
+                let next = match t.order.as_ref().filter(|(o, _)| *o == col).map(|(_, d)| *d) {
+                    None => Some(false),
+                    Some(false) => Some(true),
+                    Some(true) => None,
+                };
+                self.update(Msg::OrderBy(col, next))
+            }
+            Msg::FindText(s) => {
+                let id = self.active;
+                if let Some(t) = self.tab(id) {
+                    t.find = s;
+                }
+                Task::none()
+            }
+            Msg::FindNext => {
+                let id = self.active;
+                let Some(t) = self.tab(id) else { return Task::none() };
+                let needle = t.find.to_lowercase();
+                let Some(Ok(rs)) = t.result.clone() else { return Task::none() };
+                if needle.is_empty() || rs.rows.is_empty() || rs.columns.is_empty() {
+                    return Task::none();
+                }
+                let nc = rs.columns.len();
+                let total = rs.rows.len() * nc;
+                let start = t.selected.map_or(0, |(r, c)| r * nc + c + 1);
+                let hit = (0..total).map(|i| (start + i) % total).find(|&i| match &rs.rows[i / nc][i % nc] {
+                    Value::Null => "null".contains(&needle),
+                    Value::Blob(_) => false,
+                    v => v.to_string().to_lowercase().contains(&needle),
+                });
+                match hit {
+                    Some(i) => {
+                        let (r, c) = (i / nc, i % nc);
+                        t.anchor = None;
+                        t.selected = Some((r, c));
+                        t.edit = t.current(r, c);
+                        let (top, sy, vh) = (r as f32 * grid::ROW_H, t.scroll_y, t.view_h);
+                        self.status = format!("Found in row {}", r + 1);
+                        if top < sy || (vh > 0.0 && top + grid::ROW_H > sy + vh) {
+                            iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some((top - vh / 3.0).max(0.0)) })
+                        } else {
+                            Task::none()
+                        }
+                    }
+                    None => {
+                        self.status = format!("\"{}\" is not in the loaded rows", t.find);
+                        Task::none()
+                    }
+                }
+            }
+            Msg::FksLoaded(sess, r) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
+                    s.fks = Some(r.unwrap_or_default());
+                }
+                Task::none()
+            }
+            Msg::FollowFk(r, c) => {
+                let t = self.active_tab();
+                let (Some(sess), Some(table), Some(Ok(rs))) = (t.session.clone(), t.table.clone(), &t.result) else { return Task::none() };
+                let Some(col) = rs.columns.get(c).cloned() else { return Task::none() };
+                let Some(fk) = self.session(&sess).and_then(|s| s.fks.as_ref()).and_then(|f| f.iter().find(|k| k.table == table && k.columns.contains(&col))).cloned() else {
+                    return Task::none();
+                };
+                let d = self.dialect(&sess);
+                let mut conds = vec![];
+                for (from, to) in fk.columns.iter().zip(&fk.ref_columns) {
+                    let v = rs.columns.iter().position(|n| n == from).and_then(|i| rs.rows.get(r).and_then(|row| row.get(i)));
+                    match v {
+                        Some(Value::Null) | None => {
+                            self.status = format!("{from} is NULL: nothing to follow");
+                            return Task::none();
+                        }
+                        Some(v) => match data_tools::condition(to, v, Op::Eq, d) {
+                            Some(cnd) => conds.push(cnd),
+                            None => return Task::none(),
+                        },
+                    }
+                }
+                self.open_table(&sess, &fk.ref_table, &conds.join(" AND "))
+            }
+            Msg::FollowRef(r, k) => {
+                let t = self.active_tab();
+                let (Some(sess), Some(Ok(rs))) = (t.session.clone(), &t.result) else { return Task::none() };
+                let Some(fk) = self.session(&sess).and_then(|s| s.fks.as_ref()).and_then(|f| f.get(k)).cloned() else { return Task::none() };
+                let d = self.dialect(&sess);
+                let mut conds = vec![];
+                for (child, parent) in fk.columns.iter().zip(&fk.ref_columns) {
+                    let v = rs.columns.iter().position(|n| n == parent).and_then(|i| rs.rows.get(r).and_then(|row| row.get(i)));
+                    match v.and_then(|v| data_tools::condition(child, v, Op::Eq, d)) {
+                        Some(cnd) => conds.push(cnd),
+                        None => return Task::none(),
+                    }
+                }
+                self.open_table(&sess, &fk.table, &conds.join(" AND "))
+            }
+            Msg::Paste => {
+                if !self.grid_ready() || self.active_tab().table.is_none() {
+                    return Task::none();
+                }
+                iced::clipboard::read().map(Msg::PasteText)
+            }
+            Msg::PasteText(text) => {
+                let Some(text) = text.filter(|t| !t.is_empty()) else { return Task::none() };
+                if !self.grid_ready() {
+                    return Task::none();
+                }
+                let id = self.active;
+                let Some(t) = self.tab(id) else { return Task::none() };
+                let (Some((r0, c0, r1, c1)), Some(_), Some(Ok(rs))) = (t.span(), &t.table, &t.result) else { return Task::none() };
+                if t.editing.is_some() || t.inserting.is_some() {
+                    return Task::none();
+                }
+                let (nrows, ncols) = (rs.rows.len(), rs.columns.len());
+                let grid = data_tools::parse_tsv(&text);
+                let Some(first) = grid.first() else { return Task::none() };
+                // One value into a block fills the block; a block of values lands at the top-left cell.
+                let single = grid.len() == 1 && first.len() == 1;
+                let (h, w) = if single { (r1 - r0 + 1, c1 - c0 + 1) } else { (grid.len(), grid.iter().map(Vec::len).max().unwrap_or(0)) };
+                let mut n = 0;
+                for dr in 0..h {
+                    for dc in 0..w {
+                        let (r, c) = (r0 + dr, c0 + dc);
+                        if r >= nrows || c >= ncols || n >= 10_000 {
+                            continue;
+                        }
+                        let src = if single { Some(&first[0]) } else { grid.get(dr).and_then(|row| row.get(dc)) };
+                        let Some(src) = src else { continue };
+                        let new = if src == "NULL" { None } else { Some(src.clone()) };
+                        let same = match &new {
+                            None => t.original_is_null(r, c),
+                            Some(s) => !t.original_is_null(r, c) && t.original(r, c) == *s,
+                        };
+                        if same {
+                            t.pending.remove(&(r, c));
+                        } else {
+                            t.pending.insert((r, c), new);
+                        }
+                        n += 1;
+                    }
+                }
+                self.status = format!("Pasted {n} cell(s); Save writes them, Cancel drops them");
+                Task::none()
+            }
+            Msg::DuplicateRow => {
+                let id = self.active;
+                let t = self.active_tab();
+                let (Some(tb), Some(se), Some((r, _)), Some(Ok(rs))) = (&t.table, &t.session, t.selected, &t.result) else { return Task::none() };
+                let Some(cols) = self.session(se).and_then(|s| s.cols.get(tb)) else {
+                    self.status = "Column list not loaded yet".into();
+                    return Task::none();
+                };
+                // Key columns stay empty so the database hands out a new key; NULL cells stay empty (column default).
+                let vals: BTreeMap<String, String> = cols
+                    .iter()
+                    .map(|c| {
+                        let v = rs.columns.iter().position(|n| *n == c.name).and_then(|i| rs.rows.get(r).and_then(|row| row.get(i)));
+                        (c.name.clone(), if c.primary_key { String::new() } else { v.filter(|v| !matches!(v, Value::Null | Value::Blob(_))).map(|v| v.to_string()).unwrap_or_default() })
+                    })
+                    .collect();
+                if let Some(t) = self.tab(id) {
+                    t.inserting = Some(vals);
                 }
                 Task::none()
             }
