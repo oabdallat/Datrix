@@ -7,6 +7,8 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+mod objects;
+
 /// Environment variables passed on to the Java sidecar (everything else is dropped).
 const ENV_ALLOW: &[&str] = &[
     "SystemRoot", "windir", "PATH", "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "XDG_DATA_HOME",
@@ -70,7 +72,7 @@ impl Driver for JdbcDriver {
         })?;
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut conn = Jdbc { child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)), stdout };
+        let mut conn = Jdbc { child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)), stdout, flavor: objects::flavor_of(o("url")) };
         // Credentials travel over stdin, never on the command line.
         let stopped = |e: std::io::Error| {
             let hint = if precompiled { "Is `java` version 11 or newer?" } else { "This build runs the sidecar from source, which needs a full JDK 11+ (a JRE is not enough)." };
@@ -127,6 +129,8 @@ struct Jdbc {
     /// Shared so the canceller can write `CANCEL` while a worker thread is blocked reading rows.
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
+    /// `sqlserver`, `postgresql`...: picks the catalog queries behind the sidebar (see `objects`).
+    flavor: String,
 }
 
 fn esc(s: &str) -> String {
@@ -275,14 +279,32 @@ impl Connection for Jdbc {
         Ok(v)
     }
 
-    /// User schemas (the sidebar nests tables under them) and stored routines; routines are best effort.
+    /// User schemas (the sidebar nests tables under them), then what the flavor's catalog queries find
+    /// (databases, sequences, routines, indexes, triggers, users). Every part is best effort.
     fn objects(&mut self) -> Result<Vec<DbObject>> {
         let schema_name = |s: &str| if s.eq_ignore_ascii_case("public") { "public".to_string() } else { s.to_string() };
-        let mut out: Vec<DbObject> =
-            self.rpc(&["SCHEMAS"])?.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new("schema", "", &schema_name(&m[1]), "", "")).collect();
-        if let Ok(rows) = self.rpc(&["ROUTINES"]) {
-            out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| {
-                DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")
+        let mut out: Vec<DbObject> = vec![];
+        // ClickHouse's "schemas" are its databases, which the Databases folder already lists.
+        if self.flavor != "clickhouse" {
+            out.extend(self.rpc(&["SCHEMAS"])?.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new("schema", "", &schema_name(&m[1]), "", "")));
+        }
+        let queries = objects::queries(&self.flavor);
+        let has_routines = queries.iter().any(|(k, _)| matches!(*k, "function" | "procedure"));
+        if !has_routines {
+            if let Ok(rows) = self.rpc(&["ROUTINES"]) {
+                out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| {
+                    DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")
+                }));
+            }
+        }
+        for (kind, sql) in queries {
+            let Ok(rs) = self.execute(&sql, 3000) else { continue };
+            let text = |r: &[Value], i: usize| match r.get(i) {
+                Some(Value::Text(t)) => t.trim().to_string(),
+                _ => String::new(),
+            };
+            out.extend(rs.rows.iter().filter(|r| !text(r, 1).is_empty()).map(|r| {
+                DbObject::new(kind, &if kind == "database" { String::new() } else { schema_name(&text(r, 0)) }, &text(r, 1), &text(r, 2), &text(r, 3))
             }));
         }
         Ok(out)

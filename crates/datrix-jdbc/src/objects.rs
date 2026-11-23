@@ -1,0 +1,102 @@
+//! What each database shows in the sidebar beyond tables: databases, sequences, routines, indexes,
+//! triggers, users. JDBC metadata has no portable calls for these, so each flavor lists one catalog
+//! query per kind. Every query returns four text columns: schema, name, detail, ddl (use '' for none).
+//! Queries are best effort: one that fails (no privilege, old server) only hides its group.
+
+/// `jdbc:sqlserver://...` -> `sqlserver`.
+pub fn flavor_of(url: &str) -> String {
+    url.strip_prefix("jdbc:").and_then(|r| r.split([':', ';']).next()).unwrap_or("").to_ascii_lowercase()
+}
+
+const PG_USER: &str = "n.nspname NOT LIKE 'pg\\_%' AND n.nspname <> 'information_schema'";
+const ORA_USER: &str = "(SELECT username FROM all_users WHERE oracle_maintained = 'N')";
+
+/// (kind, sql) pairs in display order for a flavor; empty for databases we have no catalog knowledge of.
+pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
+    let q = |k: &'static str, s: &str| (k, s.to_string());
+    match flavor {
+        "postgresql" => vec![
+            q("database", "SELECT '', datname::text, CASE WHEN datname = current_database() THEN 'current' ELSE '' END, '' FROM pg_database WHERE NOT datistemplate AND has_database_privilege(datname, 'CONNECT') ORDER BY 2"),
+            ("matview", format!("SELECT n.nspname::text, c.relname::text, '', '' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'm' AND {PG_USER} ORDER BY 1, 2")),
+            q("sequence", "SELECT schemaname::text, sequencename::text, '', '' FROM pg_sequences WHERE schemaname NOT LIKE 'pg\\_%' AND schemaname <> 'information_schema' ORDER BY 1, 2"),
+            ("function", format!("SELECT n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', '', pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {PG_USER} AND p.prokind = 'f' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = p.oid AND d.deptype = 'e') ORDER BY 1, 2")),
+            ("procedure", format!("SELECT n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', '', pg_get_functiondef(p.oid) FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE {PG_USER} AND p.prokind = 'p' ORDER BY 1, 2")),
+            q("index", "SELECT schemaname::text, indexname::text, tablename::text, indexdef FROM pg_indexes WHERE schemaname NOT LIKE 'pg\\_%' AND schemaname <> 'information_schema' ORDER BY 1, 3, 2"),
+            ("trigger", format!("SELECT n.nspname::text, t.tgname::text, c.relname::text, pg_get_triggerdef(t.oid) FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE NOT t.tgisinternal AND {PG_USER} ORDER BY 1, 3, 2")),
+            q("role", "SELECT '', rolname::text, concat_ws(', ', CASE WHEN rolsuper THEN 'superuser' END, CASE WHEN rolcanlogin THEN 'login' END), '' FROM pg_roles WHERE rolname NOT LIKE 'pg\\_%' ORDER BY 2"),
+            q("extension", "SELECT '', extname::text, extversion, '' FROM pg_extension ORDER BY 2"),
+        ],
+        "sqlserver" => vec![
+            q("database", "SELECT '', name, CASE WHEN name = DB_NAME() THEN 'current' ELSE '' END, '' FROM sys.databases WHERE database_id > 4 OR name = DB_NAME() ORDER BY name"),
+            q("sequence", "SELECT SCHEMA_NAME(schema_id), name, '', '' FROM sys.sequences ORDER BY 1, 2"),
+            q("function", "SELECT SCHEMA_NAME(schema_id), name, '', OBJECT_DEFINITION(object_id) FROM sys.objects WHERE type IN ('FN','IF','TF') AND is_ms_shipped = 0 ORDER BY 1, 2"),
+            q("procedure", "SELECT SCHEMA_NAME(schema_id), name, '', OBJECT_DEFINITION(object_id) FROM sys.objects WHERE type = 'P' AND is_ms_shipped = 0 ORDER BY 1, 2"),
+            q("index", "SELECT SCHEMA_NAME(t.schema_id), i.name, t.name + CASE WHEN i.is_unique = 1 THEN ' - unique' ELSE '' END, '' FROM sys.indexes i JOIN sys.tables t ON t.object_id = i.object_id WHERE i.name IS NOT NULL AND t.is_ms_shipped = 0 ORDER BY 1, t.name, i.name"),
+            q("trigger", "SELECT SCHEMA_NAME(o.schema_id), tr.name, o.name, OBJECT_DEFINITION(tr.object_id) FROM sys.triggers tr JOIN sys.objects o ON o.object_id = tr.parent_id WHERE tr.is_ms_shipped = 0 AND tr.parent_class = 1 ORDER BY 1, 3, 2"),
+            q("user", "SELECT '', name, type_desc, '' FROM sys.server_principals WHERE type IN ('S','U','G') AND name NOT LIKE '##%' ORDER BY name"),
+            q("role", "SELECT '', name, '', '' FROM sys.server_principals WHERE type = 'R' AND name NOT LIKE '##%' ORDER BY name"),
+        ],
+        "mariadb" | "mysql" => vec![
+            q("database", "SELECT '', schema_name, CASE WHEN schema_name = DATABASE() THEN 'current' ELSE '' END, '' FROM information_schema.schemata WHERE schema_name NOT IN ('information_schema','mysql','performance_schema','sys') OR schema_name = DATABASE() ORDER BY 2"),
+            q("sequence", "SELECT '', table_name, '', '' FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'SEQUENCE' ORDER BY 2"),
+            q("function", "SELECT '', routine_name, '', routine_definition FROM information_schema.routines WHERE routine_schema = DATABASE() AND routine_type = 'FUNCTION' ORDER BY 2"),
+            q("procedure", "SELECT '', routine_name, '', routine_definition FROM information_schema.routines WHERE routine_schema = DATABASE() AND routine_type = 'PROCEDURE' ORDER BY 2"),
+            q("index", "SELECT '', index_name, CONCAT(table_name, ' (', GROUP_CONCAT(column_name ORDER BY seq_in_index), ')'), '' FROM information_schema.statistics WHERE table_schema = DATABASE() AND index_name <> 'PRIMARY' GROUP BY table_name, index_name ORDER BY table_name, index_name"),
+            q("trigger", "SELECT '', trigger_name, event_object_table, action_statement FROM information_schema.triggers WHERE trigger_schema = DATABASE() ORDER BY 2"),
+            q("event", "SELECT '', event_name, status, event_definition FROM information_schema.events WHERE event_schema = DATABASE() ORDER BY 2"),
+            q("user", "SELECT '', CONCAT(user, '@', host), '', '' FROM mysql.user ORDER BY 2"),
+        ],
+        "oracle" => vec![
+            ("matview", format!("SELECT owner, mview_name, '', '' FROM all_mviews WHERE owner IN {ORA_USER} ORDER BY 1, 2")),
+            ("sequence", format!("SELECT sequence_owner, sequence_name, '', '' FROM all_sequences WHERE sequence_owner IN {ORA_USER} ORDER BY 1, 2")),
+            ("function", format!("SELECT owner, object_name, '', '' FROM all_objects WHERE object_type = 'FUNCTION' AND owner IN {ORA_USER} ORDER BY 1, 2")),
+            ("procedure", format!("SELECT owner, object_name, '', '' FROM all_objects WHERE object_type = 'PROCEDURE' AND owner IN {ORA_USER} ORDER BY 1, 2")),
+            ("index", format!("SELECT owner, index_name, table_name || CASE WHEN uniqueness = 'UNIQUE' THEN ' - unique' ELSE '' END, '' FROM all_indexes WHERE owner IN {ORA_USER} ORDER BY 1, 3, 2")),
+            ("trigger", format!("SELECT owner, trigger_name, table_name, '' FROM all_triggers WHERE owner IN {ORA_USER} ORDER BY 1, 3, 2")),
+            ("user", "SELECT '', username, '', '' FROM all_users WHERE oracle_maintained = 'N' ORDER BY 2".to_string()),
+            q("tablespace", "SELECT '', tablespace_name, status, '' FROM user_tablespaces ORDER BY 2"),
+        ],
+        "clickhouse" => vec![
+            q("database", "SELECT '', name, CASE WHEN name = currentDatabase() THEN 'current' ELSE '' END, '' FROM system.databases WHERE name NOT IN ('system','INFORMATION_SCHEMA','information_schema') ORDER BY name"),
+            q("user", "SELECT '', name, storage, '' FROM system.users ORDER BY name"),
+            q("role", "SELECT '', name, '', '' FROM system.roles ORDER BY name"),
+        ],
+        "db2" => vec![
+            q("sequence", "SELECT TRIM(seqschema), seqname, '', '' FROM syscat.sequences WHERE seqtype = 'S' AND seqschema NOT LIKE 'SYS%' ORDER BY 1, 2"),
+            q("index", "SELECT TRIM(indschema), indname, tabname, '' FROM syscat.indexes WHERE indschema NOT LIKE 'SYS%' ORDER BY 1, 3, 2"),
+            q("trigger", "SELECT TRIM(trigschema), trigname, tabname, text FROM syscat.triggers WHERE trigschema NOT LIKE 'SYS%' ORDER BY 1, 3, 2"),
+        ],
+        "h2" => vec![
+            q("sequence", "SELECT sequence_schema, sequence_name, '', '' FROM information_schema.sequences WHERE sequence_schema <> 'INFORMATION_SCHEMA' ORDER BY 1, 2"),
+            q("index", "SELECT index_schema, index_name, table_name, '' FROM information_schema.indexes WHERE index_schema <> 'INFORMATION_SCHEMA' ORDER BY 1, 3, 2"),
+            q("trigger", "SELECT trigger_schema, trigger_name, event_object_table, '' FROM information_schema.triggers WHERE trigger_schema <> 'INFORMATION_SCHEMA' ORDER BY 1, 3, 2"),
+        ],
+        _ => vec![],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flavor_comes_from_the_url() {
+        assert_eq!(flavor_of("jdbc:sqlserver://;serverName=localhost;databaseName=master"), "sqlserver");
+        assert_eq!(flavor_of("jdbc:postgresql://h:5432/d"), "postgresql");
+        assert_eq!(flavor_of("jdbc:h2:mem:x"), "h2");
+        assert_eq!(flavor_of("garbage"), "");
+    }
+
+    #[test]
+    fn every_flavor_lists_known_kinds_once() {
+        for f in ["postgresql", "sqlserver", "mariadb", "oracle", "clickhouse", "db2", "h2"] {
+            let q = queries(f);
+            assert!(!q.is_empty(), "{f}");
+            let mut kinds: Vec<_> = q.iter().map(|(k, _)| *k).collect();
+            kinds.sort();
+            kinds.dedup();
+            assert_eq!(kinds.len(), q.len(), "{f} repeats a kind");
+        }
+        assert!(queries("unknown").is_empty());
+    }
+}
