@@ -393,7 +393,14 @@ impl App {
         let body = trow(
             8.0 + f32::from(depth) * 14.0,
             connected.is_some().then_some(!shut),
-            monogram(&c.driver, connected.is_some()),
+            // A JDBC connection to a catalog driver shows that database's logo (the driver id is just "jdbc").
+            // The logo follows what the connection is: the catalog driver, else the `jdbc:<product>:` of a custom URL.
+            monogram(
+                crate::jdbc_preset(&c.driver, &c.options)
+                    .or_else(|| c.options.get("url").filter(|_| c.driver == "jdbc").and_then(|u| u.strip_prefix("jdbc:")?.split(':').next()))
+                    .unwrap_or(&c.driver),
+                connected.is_some(),
+            ),
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
             if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(s.tables.len().to_string())) },
         );
