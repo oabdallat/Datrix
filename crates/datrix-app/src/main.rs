@@ -919,7 +919,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Msg> {
         use iced::{event, mouse, window, Event};
-        let tick = if self.plugins.progress.is_some() || !self.connecting.is_empty() { iced::time::every(std::time::Duration::from_millis(150)).map(|_| Msg::Tick) } else { Subscription::none() };
+        let tick = if self.plugins.progress.is_some() || self.plugins.catalog_loading || !self.connecting.is_empty() { iced::time::every(std::time::Duration::from_millis(150)).map(|_| Msg::Tick) } else { Subscription::none() };
         let events = event::listen_with(|e, _, _| match e {
             // Every move is recorded, but only a drag turns it into a message: each message rebuilds the whole
             // view (grid, tree, toolbar), which must not happen whenever the mouse merely passes over the window.
