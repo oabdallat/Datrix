@@ -248,7 +248,7 @@ impl App {
                 .push(text(s.clone()).size(12).style(th::t_dim))
                 .push(small(Ico::Refresh, "Refresh the schema", Msg::RefreshConn(s.clone()), false))
                 .push(small(Ico::Er, "ER diagram", Msg::ShowEr(s.clone()), false))
-                .push(small(Ico::Unplug, "Disconnect", Msg::Disconnect(s.clone()), false));
+                .push(small(Ico::Unplug, "Disconnect", Msg::Disconnect(s.clone()), true));
         } else {
             t = t.push(text("Not connected").size(12).style(th::t_faint));
         }
