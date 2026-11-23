@@ -203,6 +203,11 @@ impl Jdbc {
     }
 }
 
+/// `schema.table`, or the bare name for `public` (like the native PostgreSQL driver) and for schema-less databases.
+fn qualify(schema: &str, table: &str) -> String {
+    if schema.is_empty() || schema.eq_ignore_ascii_case("public") { table.to_string() } else { format!("{schema}.{table}") }
+}
+
 fn cell(s: &String) -> Value {
     if s == "\0" { Value::Null } else { Value::Text(s.clone()) }
 }
@@ -264,10 +269,15 @@ impl Connection for Jdbc {
             .rpc(&["TABLES"])?
             .into_iter()
             .filter(|m| m[0] == "R")
-            .map(|m| TableInfo { name: m[1].clone(), is_view: m[2] == "1" })
+            .map(|m| TableInfo { name: qualify(&m[1], &m[2]), is_view: m[3] == "1" })
             .collect();
         v.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(v)
+    }
+
+    /// The user schemas, so the sidebar nests tables under them (empty for schema-less databases).
+    fn objects(&mut self) -> Result<Vec<DbObject>> {
+        Ok(self.rpc(&["SCHEMAS"])?.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new("schema", "", if m[1].eq_ignore_ascii_case("public") { "public" } else { &m[1] }, "", "")).collect())
     }
 
     fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
@@ -292,6 +302,14 @@ impl Drop for Jdbc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tables_are_qualified_like_the_native_drivers() {
+        assert_eq!(qualify("public", "t"), "t");
+        assert_eq!(qualify("PUBLIC", "T"), "T");
+        assert_eq!(qualify("", "t"), "t");
+        assert_eq!(qualify("dbo", "t"), "dbo.t");
+    }
 
     #[test]
     fn escaping_roundtrip() {
