@@ -166,7 +166,7 @@ jobs:
           v="${{ needs.version.outputs.version }}"; mkdir -p dist
           case "$RUNNER_OS" in
             Windows) "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" "//DAppVersion=$v" "//DExe=$(cygpath -w "$PWD/target/release/datrix-app.exe")" packaging/windows/datrix.iss ;;
-            macOS) packaging/macos/make-dmg.sh "$v" target/release/datrix-app dist ;;
-            Linux) packaging/linux/make-appimage.sh "$v" target/release/datrix-app dist ;;
+            macOS) bash packaging/macos/make-dmg.sh "$v" target/release/datrix-app dist ;;
+            Linux) bash packaging/linux/make-appimage.sh "$v" target/release/datrix-app dist ;;
           esac
           gh release upload "$TAG" "$f" dist/* --clobber
