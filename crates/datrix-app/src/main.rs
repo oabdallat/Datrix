@@ -902,8 +902,12 @@ impl App {
         for f in self.fields_for(&driver, &defaults) {
             defaults.insert(f.key.to_string(), f.default.to_string());
         }
-        if let Some(d) = preset.as_deref().and_then(|p| self.jdbc_def(p)) {
-            defaults.insert("port".into(), d.default_port.clone());
+        // The catalog's port when it is loaded, else the built-in table, so the field is never blank.
+        if let Some(p) = preset.as_deref() {
+            let port = self.jdbc_def(p).map(|d| d.default_port.clone()).filter(|s| !s.is_empty()).or_else(|| providers::jdbc_default_port(p).map(String::from));
+            if let Some(port) = port {
+                defaults.insert("port".into(), port);
+            }
         }
         (driver, defaults)
     }

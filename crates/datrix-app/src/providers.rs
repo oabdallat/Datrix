@@ -46,6 +46,20 @@ pub const PROVIDERS: &[Provider] = &[
     },
 ];
 
+/// Standard port of a catalog JDBC driver, known without the downloaded catalog (offline, 404, driver not
+/// installed yet). A test keeps this in step with `catalog/jdbc-drivers.json`.
+pub fn jdbc_default_port(id: &str) -> Option<&'static str> {
+    Some(match id {
+        "postgresql" => "5432",
+        "mariadb" => "3306",
+        "sqlserver" => "1433",
+        "oracle" => "1521",
+        "clickhouse" => "8123",
+        "db2" => "50000",
+        _ => return None,
+    })
+}
+
 /// The provider a pick id belongs to.
 pub fn provider_of(pick: &str) -> Option<&'static Provider> {
     PROVIDERS.iter().find(|p| p.variants.iter().any(|v| v.pick == pick))
@@ -89,6 +103,31 @@ mod tests {
             n += 1;
         }
         assert!(n >= 6, "catalog ids not found");
+    }
+
+    /// Every catalog JDBC driver has a built-in default port, and it equals the catalog's.
+    #[test]
+    fn jdbc_default_ports_match_the_catalog() {
+        let cat = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../catalog/jdbc-drivers.json")).unwrap();
+        let (mut id, mut n) = (String::new(), 0);
+        for l in cat.lines().map(str::trim) {
+            if let Some(i) = l.strip_prefix("\"id\": \"").and_then(|l| l.split('"').next()) {
+                id = i.to_string();
+            } else if let Some(p) = l.strip_prefix("\"default_port\": \"").and_then(|l| l.split('"').next()) {
+                assert_eq!(jdbc_default_port(&id), Some(p), "default port of jdbc:{id} differs from the catalog");
+                n += 1;
+            }
+        }
+        assert!(n >= 6, "catalog ports not found");
+    }
+
+    /// Server databases offered natively start with their standard port too.
+    #[test]
+    fn native_server_drivers_have_a_default_port() {
+        for (id, port) in [("postgres", "5432"), ("mysql", "3306")] {
+            let f = datrix_core::known_fields(id);
+            assert_eq!(f.iter().find(|f| f.key == "port").map(|f| f.default), Some(port), "{id}");
+        }
     }
 
     #[test]
