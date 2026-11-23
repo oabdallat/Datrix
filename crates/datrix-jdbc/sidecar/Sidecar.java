@@ -152,10 +152,10 @@ public class Sidecar {
     /** TABLES: schema, name, view flag. System schemas are left out. */
     static void tables() throws Exception {
         DatabaseMetaData m = conn.getMetaData();
-        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW"})) {
+        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW", "SYSTEM TABLE", "SYSTEM VIEW"})) {
             while (rs.next()) {
                 String s = rs.getString("TABLE_SCHEM");
-                send("R", s == null ? "" : s, rs.getString("TABLE_NAME"), "VIEW".equals(rs.getString("TABLE_TYPE")) ? "1" : "0");
+                send("R", s == null ? "" : s, rs.getString("TABLE_NAME"), String.valueOf(rs.getString("TABLE_TYPE")).endsWith("VIEW") ? "1" : "0");
             }
         }
         send("END", "0");

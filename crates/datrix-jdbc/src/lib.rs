@@ -437,6 +437,14 @@ mod tests {
                 *kinds.entry(o.kind.as_str()).or_default() += 1;
             }
             eprintln!("{:<12} objects(): {kinds:?}", f[0]);
+            // A size bar only shows when the size row is named exactly like the table in the list.
+            let t0 = Instant::now();
+            let tables: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
+            eprintln!("{:<12} tables(): {} in {} ms", f[0], tables.len(), t0.elapsed().as_millis());
+            let sizes: Vec<&DbObject> = objs.iter().filter(|o| o.kind == "tablesize").collect();
+            if !sizes.is_empty() && !sizes.iter().any(|o| tables.contains(&o.name)) {
+                failures.push(format!("{} tablesize names {:?} match no listed table (e.g. {:?})", f[0], sizes.iter().take(3).map(|o| &o.name).collect::<Vec<_>>(), tables.iter().take(3).collect::<Vec<_>>()));
+            }
         }
         assert!(failures.is_empty(), "{}", failures.join("
 "));
