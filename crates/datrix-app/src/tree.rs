@@ -14,6 +14,8 @@ pub enum Kind {
     View,
     Matview,
     Sequence,
+    Synonym,
+    DataType,
     Function,
     Procedure,
     Index,
@@ -43,6 +45,8 @@ impl Kind {
             Kind::View => "Views",
             Kind::Matview => "Materialized views",
             Kind::Sequence => "Sequences",
+            Kind::Synonym => "Synonyms",
+            Kind::DataType => "Data types",
             Kind::Function => "Functions",
             Kind::Procedure => "Procedures",
             Kind::Index => "Indexes",
@@ -68,6 +72,8 @@ impl Kind {
             "schema" => Kind::Schema,
             "matview" => Kind::Matview,
             "sequence" => Kind::Sequence,
+            "synonym" => Kind::Synonym,
+            "datatype" => Kind::DataType,
             "function" => Kind::Function,
             "procedure" => Kind::Procedure,
             "index" => Kind::Index,
@@ -103,9 +109,9 @@ fn schema_of(name: &str) -> &str {
 }
 
 /// Kinds listed inside a schema, in display order.
-const IN_SCHEMA: [Kind; 6] = [Kind::Matview, Kind::Sequence, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const IN_SCHEMA: [Kind; 8] = [Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Kinds listed at the top of a schema-less database, after tables and views.
-const PLAIN: [Kind; 6] = [Kind::Matview, Kind::Sequence, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const PLAIN: [Kind; 8] = [Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Groups of a database that sit beside its schemas, in display order.
 const DB_LEVEL: [Kind; 8] = [Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 

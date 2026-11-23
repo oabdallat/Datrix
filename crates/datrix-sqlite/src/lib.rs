@@ -88,6 +88,16 @@ impl Connection for SqliteConn {
             .map_err(q)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(q)?;
+        let mut v = v;
+        // AUTOINCREMENT counters, which DBeaver lists as sequences. The table only exists once one is used.
+        if let Ok(mut st) = self.0.prepare("SELECT name, seq FROM sqlite_sequence ORDER BY name")
+            && let Ok(rows) = st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+        {
+            for (name, seq) in rows.flatten() {
+                let ddl = format!("SELECT * FROM sqlite_sequence WHERE name = '{}'", name.replace('\'', "''"));
+                v.push(DbObject::new("sequence", "", &name, &format!("last {seq}"), &ddl));
+            }
+        }
         Ok(v)
     }
 

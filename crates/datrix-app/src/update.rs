@@ -930,7 +930,7 @@ impl App {
                 let id = self.add_tab(o.name.clone(), &o.ddl, Some(sess));
                 self.active = id;
                 // Tools and catalog entries are queries: show their result straight away.
-                if matches!(o.kind.as_str(), "tool" | "job" | "sys" | "eventtrigger" | "publication" | "subscription" | "tablespace") {
+                if matches!(o.kind.as_str(), "tool" | "job" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace") {
                     return self.run_in_tab(id, o.ddl.clone());
                 }
                 Task::none()

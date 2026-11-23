@@ -453,7 +453,8 @@ impl App {
                         tree::Kind::Database => Ico::Database,
                         tree::Kind::Table => Ico::Table,
                         tree::Kind::View | tree::Kind::Matview => Ico::Eye,
-                        tree::Kind::Sequence => Ico::Hash,
+                        tree::Kind::Sequence | tree::Kind::DataType => Ico::Hash,
+                        tree::Kind::Synonym => Ico::Layers,
                         tree::Kind::Function => Ico::Func,
                         tree::Kind::Procedure | tree::Kind::Event => Ico::Script,
                         tree::Kind::Index => Ico::Index,
@@ -507,7 +508,7 @@ impl App {
                     let ico = match o.kind.as_str() {
                         "database" => Ico::Database,
                         "matview" => Ico::Eye,
-                        "sequence" => Ico::Hash,
+                        "sequence" | "datatype" => Ico::Hash,
                         "function" => Ico::Func,
                         "procedure" | "event" => Ico::Script,
                         "index" => Ico::Index,

@@ -259,6 +259,10 @@ impl Connection for PgConn {
             &|r| DbObject::new("sequence", &s(r, 0), &s(r, 1), &s(r, 2), &format!("SELECT * FROM {}", qualified(&s(r, 0), &s(r, 1)))),
         );
         run(
+            format!("SELECT n.nspname::text, t.typname::text, CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' ELSE 'composite' END, 'SELECT * FROM pg_type WHERE oid = ' || t.oid FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typtype IN ('e','d') OR (t.typtype = 'c' AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c')) AND {USER_SCHEMA} ORDER BY 1, 2"),
+            &|r| DbObject::new("datatype", &s(r, 0), &s(r, 1), &s(r, 2), &s(r, 3)),
+        );
+        run(
             format!(
                 "SELECT n.nspname::text, p.proname::text, pg_get_function_identity_arguments(p.oid), p.prokind::text, pg_get_functiondef(p.oid) \
                  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
