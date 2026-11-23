@@ -146,6 +146,7 @@ impl Connection for Odbc {
         // What the server calls itself picks the catalog queries (databases, indexes, triggers, sizes, tools...).
         let flavor = self.conn.database_management_system_name().map(|n| datrix_core::catalog::flavor_of_dbms(&n)).unwrap_or_default();
         out.extend(datrix_core::catalog::list(self, &flavor));
+        datrix_core::catalog::mark_system(&mut out);
         Ok(out)
     }
 

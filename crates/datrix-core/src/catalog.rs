@@ -31,7 +31,9 @@ pub fn flavor_of_dbms(name: &str) -> String {
 /// Runs a flavor's catalog queries (best effort) and returns the objects they find, plus its tools.
 /// `tablesize` rows are named like the table list names tables (`schema.table`, bare for `public`/none).
 pub fn list(conn: &mut dyn Connection, flavor: &str) -> Vec<DbObject> {
-    let mut out: Vec<DbObject> = tools(flavor).iter().map(|(n, d, sql)| DbObject::new("tool", "", n, d, sql)).collect();
+    // A tool the user may not run (Oracle's v$ views need a grant) is left out instead of failing on click.
+    let mut out: Vec<DbObject> =
+        tools(flavor).iter().filter(|(_, _, sql)| conn.execute(sql, 1).is_ok()).map(|(n, d, sql)| DbObject::new("tool", "", n, d, sql)).collect();
     let text = |r: &[Value], i: usize| match r.get(i) {
         Some(Value::Text(t)) => t.trim().to_string(),
         Some(Value::Int(n)) => n.to_string(),
@@ -50,6 +52,16 @@ pub fn list(conn: &mut dyn Connection, flavor: &str) -> Vec<DbObject> {
         }));
     }
     out
+}
+
+/// Turns the `syschema` rows a flavor reports (Oracle lists the schemas it maintains) into a `system` flag on the
+/// matching `schema` objects, so the sidebar can hide them. Call after the schema and catalog objects are joined.
+pub fn mark_system(objects: &mut Vec<DbObject>) {
+    let names: std::collections::HashSet<String> = objects.iter().filter(|o| o.kind == "syschema").map(|o| o.name.to_ascii_lowercase()).collect();
+    objects.retain(|o| o.kind != "syschema");
+    for o in objects.iter_mut().filter(|o| o.kind == "schema" && names.contains(&o.name.to_ascii_lowercase())) {
+        o.detail = "system".into();
+    }
 }
 
 /// `jdbc:sqlserver://...` -> `sqlserver`.
@@ -113,6 +125,7 @@ pub fn queries(flavor: &str) -> Vec<(&'static str, String)> {
         ],
         "oracle" => vec![
             q("tablesize", "SELECT USER, segment_name, TO_CHAR(SUM(bytes)), '' FROM user_segments WHERE segment_type = 'TABLE' GROUP BY segment_name"),
+            q("syschema", "SELECT '', username, '', '' FROM all_users WHERE oracle_maintained = 'Y'"),
             ("matview", format!("SELECT owner, mview_name, '', '' FROM all_mviews WHERE owner IN {ORA_USER} ORDER BY 1, 2")),
             ("sequence", format!("SELECT sequence_owner, sequence_name, '', '' FROM all_sequences WHERE sequence_owner IN {ORA_USER} ORDER BY 1, 2")),
             ("function", format!("SELECT owner, object_name, '', '' FROM all_objects WHERE object_type = 'FUNCTION' AND owner IN {ORA_USER} ORDER BY 1, 2")),
@@ -182,6 +195,13 @@ pub fn tools(flavor: &str) -> &'static [(&'static str, &'static str, &'static st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn odbc_dbms_names_map_to_flavors() {
+        for (name, want) in [("Microsoft SQL Server", "sqlserver"), ("PostgreSQL", "postgresql"), ("MySQL", "mysql"), ("MariaDB", "mariadb"), ("Oracle", "oracle"), ("DB2/NT64", "db2"), ("ClickHouse", "clickhouse"), ("SQLite", "")] {
+            assert_eq!(flavor_of_dbms(name), want, "{name}");
+        }
+    }
 
     #[test]
     fn flavor_comes_from_the_url() {

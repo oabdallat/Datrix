@@ -506,6 +506,47 @@ mod tests {
         c.execute("DROP SEQUENCE s_dx", 10).unwrap();
     }
 
+    /// Every sidebar kind a PostgreSQL server can show appears, and table sizes use the table list's spelling.
+    #[test]
+    fn live_navigator_objects() {
+        let Ok(hp) = std::env::var("DATRIX_TEST_PG") else { return };
+        let (h, p) = hp.split_once(':').unwrap();
+        let cfg = ConnectionConfig {
+            name: "t".into(),
+            driver: "postgres".into(),
+            options: [("host", h), ("port", p), ("database", "datrix"), ("user", "postgres"), ("password", "datrix"), ("tls", "off")]
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let mut c = PostgresDriver.connect(&cfg).unwrap();
+        for sql in [
+            "DROP SCHEMA IF EXISTS nav CASCADE",
+            "CREATE SCHEMA nav",
+            "CREATE TABLE nav.t(id serial primary key, n text)",
+            "CREATE INDEX nav_ix ON nav.t(n)",
+            "CREATE VIEW nav.v AS SELECT * FROM nav.t",
+            "CREATE MATERIALIZED VIEW nav.mv AS SELECT * FROM nav.t",
+            "CREATE SEQUENCE nav.s",
+            "CREATE TYPE nav.mood AS ENUM ('a','b')",
+            "CREATE FUNCTION nav.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE TRIGGER nav_trg BEFORE INSERT ON nav.t FOR EACH ROW EXECUTE FUNCTION nav.f()",
+            "CREATE AGGREGATE nav.agg(int) (sfunc = int4pl, stype = int4)",
+            "CREATE EXTENSION IF NOT EXISTS file_fdw",
+            "CREATE SERVER IF NOT EXISTS nav_srv FOREIGN DATA WRAPPER file_fdw",
+            "CREATE FOREIGN TABLE nav.ft(x text) SERVER nav_srv OPTIONS (filename '/etc/hostname')",
+        ] {
+            c.execute(sql, 1).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let objs = c.objects().unwrap();
+        for kind in ["database", "schema", "matview", "sequence", "datatype", "function", "index", "trigger", "foreigntable", "aggregate", "role", "extension", "tablesize", "tool", "sys"] {
+            assert!(objs.iter().any(|o| o.kind == kind), "no {kind}");
+        }
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == "nav.t" && o.detail.parse::<u64>().unwrap() > 0), "size of nav.t");
+        assert!(c.tables().unwrap().iter().any(|t| t.name == "nav.t") && c.tables().unwrap().iter().any(|t| t.name.starts_with("pg_catalog.")), "system tables are listed for the toggle");
+        c.execute("DROP SCHEMA nav CASCADE", 1).unwrap();
+    }
+
     #[test]
     fn live_foreign_keys() {
         let Ok(hp) = std::env::var("DATRIX_TEST_PG") else { return };

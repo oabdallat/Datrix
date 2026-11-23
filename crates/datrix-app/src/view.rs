@@ -418,7 +418,7 @@ impl App {
             connected.is_some().then_some(!shut),
             monogram(&c.driver, connected.is_some()),
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
-            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::visible_tables(&s.tables, self.show_system).to_string())) },
+            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::visible_tables(&s.tables, &s.objects, self.show_system).to_string())) },
         );
         col = col.push(self.rowbox(format!("c:{}", c.name), Target::Conn(c.name.clone()), body, is_active, false));
         if let Some(s) = connected.filter(|_| !shut) {

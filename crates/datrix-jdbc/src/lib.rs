@@ -297,6 +297,7 @@ impl Connection for Jdbc {
             }
         }
         out.extend(found);
+        catalog::mark_system(&mut out);
         Ok(out)
     }
 
@@ -393,6 +394,52 @@ mod tests {
         assert_eq!((got, end.truncated), (700, true));
         assert!(c.execute("SELEKT 1", 1).is_err());
         assert_eq!(c.execute("SELECT 7 AS v", 1).unwrap().rows.len(), 1); // still usable after an error
+    }
+
+    /// Every catalog query of a flavor against a real server. DATRIX_TEST_CAT = lines of
+    /// `flavor|jdbc url|user|password|jar;jar|driver class`; DATRIX_TEST_JDBC_JAVA = java. Fails on any query error.
+    #[test]
+    fn live_catalog_queries() {
+        let Ok(spec) = std::env::var("DATRIX_TEST_CAT") else { return };
+        let java = std::env::var("DATRIX_TEST_JDBC_JAVA").unwrap_or_else(|_| "java".into());
+        let mut failures = vec![];
+        for line in spec.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('|').collect();
+            let options = [("url", f[1]), ("user", f[2]), ("password", f[3]), ("jars", f[4]), ("driver_class", f[5]), ("java", java.as_str())]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let mut c = match JdbcDriver.connect(&ConnectionConfig { name: "t".into(), driver: "jdbc".into(), options }) {
+                Ok(c) => c,
+                Err(e) => {
+                    failures.push(format!("{}: connect failed: {e}", f[0]));
+                    continue;
+                }
+            };
+            for (kind, sql) in catalog::queries(f[0]) {
+                match c.execute(&sql, 3000) {
+                    Ok(rs) if rs.columns.len() == 4 => eprintln!("{:<12} {kind:<12} ok, {} rows", f[0], rs.rows.len()),
+                    Ok(rs) => failures.push(format!("{} {kind}: {} columns, want 4", f[0], rs.columns.len())),
+                    Err(e) => failures.push(format!("{} {kind}: {e}", f[0])),
+                }
+            }
+            for (name, _, sql) in catalog::tools(f[0]) {
+                // A tool the account may not run is hidden by `catalog::list`; only syntax errors are failures.
+                match c.execute(sql, 5) {
+                    Ok(_) => eprintln!("{:<12} tool {name} ok", f[0]),
+                    Err(e) if e.to_string().contains("ORA-00942") || e.to_string().to_lowercase().contains("permission") => eprintln!("{:<12} tool {name} needs a grant", f[0]),
+                    Err(e) => failures.push(format!("{} tool {name}: {e}", f[0])),
+                }
+            }
+            let objs = c.objects().unwrap();
+            let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+            for o in &objs {
+                *kinds.entry(o.kind.as_str()).or_default() += 1;
+            }
+            eprintln!("{:<12} objects(): {kinds:?}", f[0]);
+        }
+        assert!(failures.is_empty(), "{}", failures.join("
+"));
     }
 
     /// Needs a JDK and a JDBC driver. DATRIX_TEST_JDBC_URL (+ _JARS, _JAVA, _CLASS, _USER, _PASSWORD) against PostgreSQL.

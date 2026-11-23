@@ -272,6 +272,49 @@ impl Connection for MyConn {
 mod tests {
     use super::*;
 
+    /// Sidebar kinds on MySQL, with definitions so a click opens something.
+    #[test]
+    fn live_navigator_objects() {
+        let Ok(hp) = std::env::var("DATRIX_TEST_MYSQL") else { return };
+        let (h, p) = hp.split_once(':').unwrap();
+        let cfg = ConnectionConfig {
+            name: "t".into(),
+            driver: "mysql".into(),
+            options: [("host", h), ("port", p), ("database", "datrix"), ("user", "root"), ("password", "datrix"), ("tls", "off")]
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let mut c = MysqlDriver.connect(&cfg).unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS nav_t",
+            "DROP FUNCTION IF EXISTS nav_f",
+            "DROP PROCEDURE IF EXISTS nav_p",
+            "DROP EVENT IF EXISTS nav_e",
+            "CREATE TABLE nav_t(id int primary key auto_increment, n varchar(20))",
+            "CREATE INDEX nav_ix ON nav_t(n)",
+            "CREATE FUNCTION nav_f(a int) RETURNS int DETERMINISTIC RETURN a + 1",
+            "CREATE PROCEDURE nav_p() SELECT 1",
+            "CREATE TRIGGER nav_trg BEFORE INSERT ON nav_t FOR EACH ROW SET NEW.n = 'x'",
+            "CREATE EVENT nav_e ON SCHEDULE EVERY 1 DAY DO SELECT 1",
+        ] {
+            c.execute(sql, 1).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let objs = c.objects().unwrap();
+        for kind in ["database", "function", "procedure", "index", "trigger", "event", "user", "sys", "tool", "tablesize"] {
+            assert!(objs.iter().any(|o| o.kind == kind), "no {kind}");
+        }
+        for (kind, name) in [("function", "nav_f"), ("trigger", "nav_trg"), ("event", "nav_e")] {
+            let o = objs.iter().find(|o| o.kind == kind && o.name == name).unwrap_or_else(|| panic!("no {kind} {name}"));
+            assert!(!o.ddl.is_empty(), "{kind} {name} has no definition");
+        }
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == "nav_t"));
+        assert!(objs.iter().any(|o| o.kind == "database" && o.name == "mysql"), "system databases are listed for the toggle");
+        for sql in ["DROP TABLE nav_t", "DROP FUNCTION nav_f", "DROP PROCEDURE nav_p", "DROP EVENT nav_e"] {
+            c.execute(sql, 1).unwrap();
+        }
+    }
+
     /// Needs a server: DATRIX_TEST_MYSQL="host:port" (root/datrix, db `datrix`, TLS off).
     #[test]
     fn live_roundtrip() {

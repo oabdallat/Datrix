@@ -157,24 +157,36 @@ fn is_system_db(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(), "master" | "model" | "msdb" | "tempdb" | "resource" | "system") || is_system_schema(name)
 }
 
+/// Schemas a driver flagged as the server's own (`detail == "system"`, e.g. Oracle's maintained users).
+pub type Flagged = std::collections::HashSet<String>;
+
+pub fn flagged(objects: &[DbObject]) -> Flagged {
+    objects.iter().filter(|o| o.kind == "schema" && o.detail == "system").map(|o| o.name.to_ascii_lowercase()).collect()
+}
+
+fn sys_schema(s: &str, f: &Flagged) -> bool {
+    is_system_schema(s) || f.contains(&s.to_ascii_lowercase())
+}
+
 /// A table or view that belongs to the server: in a system schema, or SQLite's `sqlite_*` bookkeeping tables.
-pub fn is_system_table(name: &str) -> bool {
+fn is_system_table(name: &str, f: &Flagged) -> bool {
     match name.split_once('.') {
-        Some((s, _)) => is_system_schema(s),
+        Some((s, _)) => sys_schema(s, f),
         None => name.starts_with("sqlite_"),
     }
 }
 
 /// How many tables the sidebar shows with the "system objects" switch in this position.
-pub fn visible_tables(tables: &[TableInfo], system: bool) -> usize {
-    tables.iter().filter(|t| system || !is_system_table(&t.name)).count()
+pub fn visible_tables(tables: &[TableInfo], objects: &[DbObject], system: bool) -> usize {
+    let f = flagged(objects);
+    tables.iter().filter(|t| system || !is_system_table(&t.name, &f)).count()
 }
 
-fn hidden(o: &DbObject) -> bool {
+fn hidden(o: &DbObject, f: &Flagged) -> bool {
     match o.kind.as_str() {
         "database" => is_system_db(&o.name) && !o.detail.contains("current"),
-        "schema" => is_system_schema(&o.name),
-        _ => !o.schema.is_empty() && is_system_schema(&o.schema),
+        "schema" => sys_schema(&o.name, f),
+        _ => !o.schema.is_empty() && sys_schema(&o.schema, f),
     }
 }
 
@@ -191,11 +203,12 @@ pub fn default_open(tables: &[TableInfo], objects: &[DbObject]) -> BTreeSet<Stri
 }
 
 fn schemas(tables: &[TableInfo], objects: &[DbObject], system: bool) -> Vec<String> {
-    let mut v: Vec<String> = objects.iter().filter(|o| o.kind == "schema" && (system || !hidden(o))).map(|o| o.name.clone()).collect();
+    let f = flagged(objects);
+    let mut v: Vec<String> = objects.iter().filter(|o| o.kind == "schema" && (system || !hidden(o, &f))).map(|o| o.name.clone()).collect();
     if !v.is_empty() {
         for t in tables {
             let s = schema_of(&t.name);
-            if (system || !is_system_schema(s)) && !v.iter().any(|x| x == s) {
+            if (system || !sys_schema(s, &f)) && !v.iter().any(|x| x == s) {
                 v.push(s.to_string());
             }
         }
@@ -252,7 +265,8 @@ fn conn_level(out: &mut Vec<Row>, objects: &[DbObject], group: GroupFn) {
 /// under its own row, so that tree is built without the list.
 pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>, with_dbs: bool, system: bool) -> Vec<Row> {
     let mut out = vec![];
-    let vis = |i: usize| system || !is_system_table(&tables[i].name);
+    let f = flagged(objects);
+    let vis = |i: usize| system || !is_system_table(&tables[i].name, &f);
     if !has_tree(objects) {
         out.extend((0..tables.len()).filter(|&i| vis(i)).map(|idx| Row::Table { idx, depth: 0 }));
         return out;
@@ -263,7 +277,7 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
         is_open
     };
     let of_kind = |k: Kind, schema: Option<&str>| -> Vec<usize> {
-        objects.iter().enumerate().filter(|(_, o)| Kind::of_object(o) == Some(k) && schema.is_none_or(|s| o.schema == s) && (system || !hidden(o))).map(|(i, _)| i).collect()
+        objects.iter().enumerate().filter(|(_, o)| Kind::of_object(o) == Some(k) && schema.is_none_or(|s| o.schema == s) && (system || !hidden(o, &f))).map(|(i, _)| i).collect()
     };
     let items = |out: &mut Vec<Row>, v: Vec<usize>, depth: u8| out.extend(v.into_iter().map(|idx| Row::Item { idx, depth }));
 
@@ -427,8 +441,8 @@ mod tests {
     #[test]
     fn system_objects_are_hidden_until_asked_for() {
         let tables = [t("users", false), t("sqlite_sequence", false), t("sys.objects", true), t("dbo.a", false)];
-        assert_eq!(visible_tables(&tables, false), 2);
-        assert_eq!(visible_tables(&tables, true), 4);
+        assert_eq!(visible_tables(&tables, &[], false), 2);
+        assert_eq!(visible_tables(&tables, &[], true), 4);
         let objs = [o("database", "", "master"), o("database", "", "app"), o("schema", "", "sys"), o("schema", "", "dbo"), o("tablesize", "", "dbo.a")];
         assert!(has_tree(&objs) && !has_tree(&[o("tablesize", "", "x")]));
         let open: BTreeSet<String> = ["database", "schema"].map(String::from).into();
