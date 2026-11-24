@@ -1079,7 +1079,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Msg> {
         use iced::{event, mouse, window, Event};
-        let tick = if self.plugins.progress.is_some() || !self.connecting.is_empty() { iced::time::every(std::time::Duration::from_millis(150)).map(|_| Msg::Tick) } else { Subscription::none() };
+        let tick = if self.plugins.progress.is_some() || self.plugins.catalog_loading || !self.connecting.is_empty() { iced::time::every(std::time::Duration::from_millis(150)).map(|_| Msg::Tick) } else { Subscription::none() };
         let events = event::listen_with(|e, status, _| match e {
             // Every move is recorded, but only a drag turns it into a message: each message rebuilds the whole
             // view (grid, tree, toolbar), which must not happen whenever the mouse merely passes over the window.
@@ -1351,7 +1351,12 @@ impl App {
                 return format!("jdbc:{p}"); // the same ids as the catalog JDBC drivers, so logos and providers line up
             }
         }
-        providers::pick_of(&c.driver, &c.options)
+        // A custom JDBC URL shows the logo of its `jdbc:<product>:` prefix.
+        let url_product = c.options.get("url").filter(|_| c.driver == "jdbc" && jdbc_preset("jdbc", &c.options).is_none()).and_then(|u| u.strip_prefix("jdbc:")?.split(':').next());
+        match url_product {
+            Some(p) => format!("jdbc:{p}"),
+            None => providers::pick_of(&c.driver, &c.options),
+        }
     }
 
     /// Database family of a session (`postgres`, `sqlserver`...), whichever way it is reached.

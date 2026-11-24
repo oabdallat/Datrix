@@ -297,7 +297,7 @@ impl App {
                 .push(text(s.clone()).size(12).style(th::t_dim))
                 .push(small(Ico::Refresh, "Refresh the schema", Msg::RefreshConn(s.clone()), false))
                 .push(small(Ico::Er, "ER diagram", Msg::ShowEr(s.clone()), false))
-                .push(small(Ico::Unplug, "Disconnect", Msg::Disconnect(s.clone()), false));
+                .push(small(Ico::Unplug, "Disconnect", Msg::Disconnect(s.clone()), true));
         } else {
             t = t.push(text("Not connected").size(12).style(th::t_faint));
         }
@@ -1253,7 +1253,9 @@ impl App {
             });
         }
         match &p.catalog {
-            None => page = page.push(text("Loading catalog...").size(12.5).style(th::t_dim)),
+            None => {
+                page = page.push(container(row![spinner(14.0, self.spin), text("Loading the driver catalog...").size(12.5).style(th::t_dim)].spacing(8).align_y(Center)).padding([6, 0]))
+            }
             Some(Err(e)) => page = page.push(notice(e.clone(), false)),
             Some(Ok(_)) => {}
         }
