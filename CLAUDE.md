@@ -14,7 +14,7 @@ Rust desktop database client. GUI is iced 0.14 (it draws its own UI, no DOM, so 
 - **Windows toolchain.** If Visual Studio has no C++ tools, use `stable-x86_64-pc-windows-gnu` with MSYS2 and put its `ucrt64\bin` (default `C:\msys64\ucrt64\bin`) on `PATH`; otherwise GNU `link.exe` shadows MSVC's. Release builds use MSVC in CI.
 - **Drivers are plugins.** An installed plugin is pinned by `sha256` in its `plugin.json`. After changing a driver crate, rebuild its `datrix-plugin-<id>` binary and reinstall it with the new hash; the copy fails while Datrix is running.
 - **"docker test" connections.** `cargo run -p datrix-store --example docker_connections` saves one connection per provider (native, JDBC, ODBC) into a "docker test" folder, pointing at the test containers (ports in the example's header). `cargo run -p datrix-plugins --example dev_install -- target/debug jdbc postgres mysql odbc` installs freshly built plugin exes (close Datrix first). The host strips the environment of plugins (`ENV_ALLOW` in `datrix-plugins/src/host.rs`); a missing variable such as `USERPROFILE` breaks Java drivers.
-- **No automated GUI clicks yet.** Synthetic mouse input has not been verified to reach the iced window; do not assume GUI paths are covered by automation.
+- **GUI automation.** Computer-use clicks and keys do reach the iced window (verified 2026-11-24). If clicks in one screen region "do nothing", another window (often the Claude app, hidden in screenshots) sits on top and swallows mouse moves, so iced acts on a stale cursor: move Datrix clear of it. There are still no automated GUI tests.
 
 ## Project skills
 
