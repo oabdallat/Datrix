@@ -378,7 +378,8 @@ mod tests {
         c.execute("CREATE TABLE audit.log(id INT PRIMARY KEY, person INT, FOREIGN KEY (person) REFERENCES public.people(id))", 1).unwrap();
         let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_lowercase()).collect();
         assert!(names.contains(&"people".into()) && names.contains(&"audit.log".into()), "{names:?}");
-        assert!(names.iter().all(|n| !n.contains("information_schema") && !n.starts_with("sys.")), "{names:?}");
+        // System tables are listed too (the sidebar's switch hides them), always behind their schema.
+        assert!(names.iter().any(|n| n.starts_with("information_schema.")), "{names:?}");
         let objs = c.objects().unwrap();
         let schemas: Vec<String> = objs.iter().filter(|o| o.kind == "schema").map(|o| o.name.to_lowercase()).collect();
         assert!(schemas.contains(&"public".into()) && schemas.contains(&"audit".into()) && !schemas.contains(&"information_schema".into()), "{schemas:?}");

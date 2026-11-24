@@ -76,6 +76,7 @@ fn sql_literal(v: &Value, d: Dialect) -> String {
         Value::Float(_) => "NULL".into(),
         Value::Text(s) => d.quote_str(s),
         Value::Blob(b) if d == Dialect::SqlServer => format!("0x{}", hex(b)),
+        Value::Blob(b) if d == Dialect::Postgres => format!("'\\x{}'", hex(b)),
         Value::Blob(b) => format!("X'{}'", hex(b)),
     }
 }
@@ -254,7 +255,10 @@ pub fn condition(col: &str, v: &Value, op: Op, d: Dialect) -> Option<String> {
         Op::Le => "<=",
         Op::Contains | Op::StartsWith => {
             // `!` as the escape character works the same in every database.
-            let raw = v.to_string().replace('!', "!!").replace('%', "!%").replace('_', "!_");
+            let mut raw = v.to_string().replace('!', "!!").replace('%', "!%").replace('_', "!_");
+            if d == Dialect::SqlServer {
+                raw = raw.replace('[', "![").replace(']', "!]"); // character classes: LIKE '[a]' matches "a", not "[a]"
+            }
             let pat = if op == Op::Contains { format!("%{raw}%") } else { format!("{raw}%") };
             return Some(format!("{c} LIKE {} ESCAPE '!'", d.quote_str(&pat)));
         }
@@ -472,6 +476,17 @@ mod tests {
         assert!(condition("n", &Value::Blob(vec![1]), Op::Eq, d).is_none());
         assert_eq!(condition("n", &Value::Blob(vec![1]), Op::NotNull, d).unwrap(), "\"n\" IS NOT NULL");
         assert!(Op::for_value(&Value::Null).len() == 2);
+        // SQL Server treats [ ] as a character class even with ESCAPE.
+        assert_eq!(condition("n", &Value::Text("a[1]".into()), Op::Contains, Dialect::SqlServer).unwrap(), "\"n\" LIKE '%a![1!]%' ESCAPE '!'");
+        assert_eq!(condition("n", &Value::Text("a[1]".into()), Op::Contains, d).unwrap(), "\"n\" LIKE '%a[1]%' ESCAPE '!'");
+    }
+
+    #[test]
+    fn binary_literals_follow_the_dialect() {
+        let b = Value::Blob(vec![0xde, 0xad]);
+        assert_eq!(sql_literal(&b, Dialect::Postgres), "'\\xdead'");
+        assert_eq!(sql_literal(&b, Dialect::SqlServer), "0xdead");
+        assert_eq!(sql_literal(&b, Dialect::Ansi), "X'dead'");
     }
 
     #[test]

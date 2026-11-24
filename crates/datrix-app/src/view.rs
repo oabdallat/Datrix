@@ -389,7 +389,7 @@ impl App {
         } else {
             // A filter flattens the tree: every matching connection and the matching tables of live ones.
             let needle = self.filter.trim().to_lowercase();
-            for c in self.saved.iter().filter(|c| c.name.to_lowercase().contains(&needle) || self.session(&c.name).is_some_and(|s| s.tables.iter().any(|t| t.name.to_lowercase().contains(&needle)))) {
+            for c in self.saved.iter().filter(|c| c.name.to_lowercase().contains(&needle) || self.session(&c.name).is_some_and(|s| tree::user_tables(&s.tables, &s.objects).any(|t| t.name.to_lowercase().contains(&needle)))) {
                 col = self.conn_row(col, c, 0, active_sess);
             }
         }

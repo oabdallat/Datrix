@@ -187,6 +187,13 @@ pub fn visible_tables(tables: &[TableInfo], objects: &[DbObject], system: bool) 
     tables.iter().filter(|t| system || !is_system_table(&t.name, &f)).count()
 }
 
+/// The user's own tables and views: what autocomplete, the ER diagram and sidebar search work on.
+/// The drivers list system tables too (for the sidebar's switch); those are left out here.
+pub fn user_tables<'a>(tables: &'a [TableInfo], objects: &[DbObject]) -> impl Iterator<Item = &'a TableInfo> {
+    let f = flagged(objects);
+    tables.iter().filter(move |t| !is_system_table(&t.name, &f))
+}
+
 fn hidden(o: &DbObject, f: &Flagged) -> bool {
     match o.kind.as_str() {
         "database" => is_system_db(&o.name) && !o.detail.contains("current"),

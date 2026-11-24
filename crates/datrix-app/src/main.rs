@@ -240,7 +240,14 @@ fn objects_or_note(c: &mut dyn Connection) -> (Vec<DbObject>, Option<String>) {
 /// a MySQL behind ODBC needs backslash escaping, SQL Server needs `N''`. None = unknown (ANSI).
 /// Best guess of the database behind an ODBC connection string from the driver or DSN it names.
 fn odbc_guess(cs: &str) -> Option<&'static str> {
-    let l = cs.to_ascii_lowercase();
+    // Only what names the driver or the data source: `Database=postgres_copy` must not make a MySQL look like PostgreSQL.
+    let l = cs
+        .split(';')
+        .filter_map(|p| p.split_once('='))
+        .filter(|(k, _)| matches!(k.trim().to_ascii_lowercase().as_str(), "driver" | "dsn"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
     [("sql server", "sqlserver"), ("sqlserver", "sqlserver"), ("mssql", "sqlserver"), ("postgres", "postgresql"), ("mariadb", "mariadb"), ("maria", "mariadb"), ("mysql", "mysql"), ("oracle", "oracle"), ("db2", "db2"), ("clickhouse", "clickhouse"), ("sqlite", "sqlite")]
         .into_iter()
         .find(|(k, _)| l.contains(k))
@@ -352,6 +359,8 @@ struct Tab {
     page: usize,
     /// Bumped whenever the rows a count would describe change, so a count still in flight is dropped.
     count_gen: u32,
+    /// What the last write did, for the status line ("3 rows deleted"); the generic message is used when empty.
+    changed: Option<String>,
     /// Find-in-results text; Enter jumps to the next cell containing it.
     find: String,
     /// Statements of a running script still to go, and (done, total).
@@ -971,6 +980,7 @@ impl App {
             find: String::new(),
             page: 0,
             count_gen: 0,
+            changed: None,
             queue: Default::default(),
             script: None,
         });
@@ -1100,7 +1110,7 @@ impl App {
                         Named::End if modifiers.command() => Some(Msg::MoveSel(1_000_000, 1_000_000, ext)),
                         Named::Home => Some(Msg::MoveSel(0, -1_000_000, ext)),
                         Named::End => Some(Msg::MoveSel(0, 1_000_000, ext)),
-                        Named::Delete => Some(Msg::DeleteRow), // two steps: the first press asks, the second deletes
+                        Named::Delete => Some(Msg::NullSel), // stages NULL (Save writes it, Cancel drops it); deleting rows is the toolbar button or the cell menu
                         Named::Enter | Named::F2 => Some(Msg::EditKey),
                         _ => None,
                     }
@@ -1209,6 +1219,11 @@ impl App {
     /// never replayed (it would repeat its effect).
     fn rerun(&mut self, tab_id: u64) -> Task<Msg> {
         let sql = self.tab(tab_id).map(|t| t.sql.clone()).unwrap_or_default();
+        if let Some(t) = self.tab(tab_id) {
+            // The rows may have changed: an exact count taken before is stale (it also drives the pager).
+            t.total = None;
+            t.count_gen += 1;
+        }
         if sqlsplit::replayable(&sql) {
             self.run_in_tab(tab_id, sql)
         } else {
@@ -1302,7 +1317,7 @@ impl App {
             .and_then(|n| self.session(n))
             .map(|s| {
                 // Columns of tables already expanded, then every table name.
-                s.cols.values().flatten().map(|c| c.name.clone()).chain(s.tables.iter().map(|t| t.name.clone())).collect()
+                s.cols.values().flatten().map(|c| c.name.clone()).chain(tree::user_tables(&s.tables, &s.objects).map(|t| t.name.clone())).collect()
             })
             .unwrap_or_default();
         (pre.chars().count(), autocomplete::suggest(pre, dot, &idents))

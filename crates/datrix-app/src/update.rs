@@ -1474,10 +1474,18 @@ impl App {
                     if clear {
                         t.selected = None;
                     }
-                    self.status = if n > 1 { format!("{n} cells changed") } else { "1 row changed".into() };
+                    let done = t.changed.take();
+                    self.status = match done {
+                        Some(m) => m,
+                        None if n > 1 => format!("{n} cells changed"),
+                        None => "1 row changed".into(),
+                    };
                     self.rerun(id)
                 }
                 Err(e) => {
+                    if let Some(t) = self.tab(id) {
+                        t.changed = None;
+                    }
                     self.status = format!("Change failed: {e}");
                     Task::none()
                 }
@@ -1546,14 +1554,18 @@ impl App {
                 // A block of rows is all-or-nothing, unless the session already holds a manual transaction
                 // (the user's Commit/Rollback decides) or the database has no explicit BEGIN (Oracle, Db2).
                 let own_tx = if last > first && !s.manual { begin_sql(d) } else { None };
-                self.exec_one(id, s.conn.clone(), true, move |conn| {
+                let conn = s.conn.clone();
+                let count = last - first + 1;
+                if let Some(t) = self.tab(id) {
+                    t.changed = Some(if count == 1 { "1 row deleted".into() } else { format!("{count} rows deleted") });
+                }
+                self.exec_one(id, conn, true, move |conn| {
                     let pks: Vec<&str> = pks.iter().map(String::as_str).collect();
-                    if let Some(b) = own_tx {
-                        conn.execute(b, 1)?;
-                    }
+                    // A database without transactions (ClickHouse...) refuses BEGIN: then the rows go one by one.
+                    let tx = own_tx.is_some_and(|b| conn.execute(b, 1).is_ok());
                     for row in first..=last {
                         if let Err(e) = delete_row::execute(conn, d, &table, &rs, &pks, row) {
-                            let kept = if own_tx.is_some() {
+                            let kept = if tx {
                                 let _ = conn.execute("ROLLBACK", 1);
                                 "none were deleted".to_string()
                             } else {
@@ -1562,8 +1574,9 @@ impl App {
                             return Err(format!("{e} (row {}; {kept})", row + 1).into());
                         }
                     }
-                    if own_tx.is_some() {
-                        conn.execute("COMMIT", 1)?;
+                    if tx && let Err(e) = conn.execute("COMMIT", 1) {
+                        let _ = conn.execute("ROLLBACK", 1); // never leave the transaction open
+                        return Err(format!("{e} (commit failed; none were deleted)").into());
                     }
                     Ok(())
                 })
@@ -1657,7 +1670,7 @@ impl App {
             Msg::ShowEr(name) => {
                 let Some(s) = self.session(&name) else { return Task::none() };
                 let conn = s.conn.clone();
-                let tables: Vec<String> = s.tables.iter().filter(|t| !t.is_view).map(|t| t.name.clone()).collect();
+                let tables: Vec<String> = tree::user_tables(&s.tables, &s.objects).filter(|t| !t.is_view).map(|t| t.name.clone()).collect();
                 self.plugins.open = false;
                 self.form = None;
                 self.er = Some(ErState { session: name.clone(), data: None, cache: Default::default() });
@@ -1879,11 +1892,14 @@ impl App {
                 // No key either: the first column, so SQL Server (which has no implicit order) still pages consistently.
                 let cols = self.session(&sess).and_then(|s| s.cols.get(&table));
                 let pk = cols.and_then(|c| c.iter().find(|c| c.primary_key).or(c.first())).map(|c| c.name.clone());
+                // The first page was read without an ORDER BY, so the fallback becomes the tab's sort (the header
+                // arrow shows it): every page, page 0 included, then comes from the same order.
                 let order = t.order.clone().or(pk.map(|p| (p, false)));
                 let n = browse_table::PREVIEW_ROWS;
                 let sql = browse_table::sql_page(&table, self.dialect(&sess), &t.filter, order.as_ref().map(|(c, d)| (c.as_str(), *d)), page * n, n);
                 if let Some(t) = self.tab(id) {
                     t.editor = text_editor::Content::with_text(&sql);
+                    t.order = order;
                     t.page = page;
                     t.anchor = None;
                     t.selected = None;
@@ -2058,7 +2074,8 @@ impl App {
                         }
                         let src = if single { Some(&first[0]) } else { grid.get(dr).and_then(|row| row.get(dc)) };
                         let Some(src) = src else { continue };
-                        let new = if src == "NULL" { None } else { Some(src.clone()) };
+                        // Text is text: a pasted "NULL" is the four letters (Delete / Set NULL stage a real NULL).
+                        let new = Some(src.clone());
                         let same = match &new {
                             None => t.original_is_null(r, c),
                             Some(s) => !t.original_is_null(r, c) && t.original(r, c) == *s,
