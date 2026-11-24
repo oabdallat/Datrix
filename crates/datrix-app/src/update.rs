@@ -4,7 +4,7 @@ use crate::*;
 
 impl App {
     fn save_ui(&mut self) {
-        let s = datrix_store::UiSettings { dark: self.dark, mode: self.mode.key().into(), look: self.accent.key().into(), scale: self.scale };
+        let s = datrix_store::UiSettings { dark: self.dark, mode: self.mode.key().into(), look: self.accent.key().into(), scale: self.scale, window: self.placement };
         if let Some(Err(e)) = self.store.as_ref().map(|st| st.save_ui_settings(&s)) {
             self.status = format!("Could not save the appearance: {e}");
         }
@@ -83,7 +83,34 @@ impl App {
                     Box::new(Msg::WinCloseNow),
                 ))
             }
-            Msg::WinCloseNow => iced::window::oldest().and_then(iced::window::close),
+            Msg::WinCloseNow => iced::window::oldest().and_then(iced::window::is_maximized).map(Msg::Closing),
+            Msg::Maxed(true) => {
+                // Keep the normal rectangle from before maximizing; only the flag changes.
+                if let Some(p) = &mut self.placement {
+                    p.maximized = true;
+                }
+                Task::none()
+            }
+            Msg::Closing(true) => {
+                let _ = self.update(Msg::Maxed(true));
+                self.save_ui();
+                iced::window::oldest().and_then(iced::window::close)
+            }
+            Msg::Maxed(false) => iced::window::oldest().and_then(iced::window::position).map(Msg::Placed),
+            Msg::Placed(p) => {
+                // A minimized window reports 0x0 at (-32000, -32000): not a place to come back to.
+                if let Some(p) = p.filter(|p| p.x > -10_000.0 && self.win.width >= 1.0) {
+                    let (w, h) = (self.win.width * self.scale, self.win.height * self.scale);
+                    self.placement = Some(datrix_store::WindowState { x: p.x, y: p.y, width: w, height: h, maximized: false });
+                }
+                Task::none()
+            }
+            Msg::Closing(false) => iced::window::oldest().and_then(iced::window::position).map(Msg::ClosingAt),
+            Msg::ClosingAt(p) => {
+                let _ = self.update(Msg::Placed(p));
+                self.save_ui();
+                iced::window::oldest().and_then(iced::window::close)
+            }
             Msg::SplitStart => {
                 self.cursor = crate::cursor_now();
                 self.split = Some((self.cursor.y, self.editor_h));
@@ -221,14 +248,19 @@ impl App {
             }
             Msg::Resized(s) => {
                 self.win = s;
+                // Every resize while not maximized updates the rectangle to reopen at.
+                let track = iced::window::oldest().and_then(iced::window::is_maximized).map(Msg::Maxed);
                 if std::mem::replace(&mut self.fitted, true) {
-                    return Task::none();
+                    return track;
                 }
-                // At Medium / Large the default window can outgrow a laptop screen: check once at startup.
-                Task::batch([
-                    iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor),
-                    iced::window::oldest().and_then(|id| iced::window::run(id, crate::set_big_icon)).discard(),
-                ])
+                let icon = iced::window::oldest().and_then(|id| iced::window::run(id, crate::set_big_icon)).discard();
+                if self.placement.is_some() {
+                    // A saved spot on a monitor that is gone would open the window out of sight.
+                    let rescue = iced::window::oldest().and_then(|id| iced::window::run(id, crate::on_screen).then(move |on| if on { Task::none() } else { iced::window::move_to(id, Point::new(40.0, 40.0)) }));
+                    return Task::batch([track, icon, rescue]);
+                }
+                // First run at Medium / Large: the default window can outgrow a laptop screen.
+                Task::batch([track, icon, iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor)])
             }
             Msg::Monitor(m) => match m {
                 // Both sizes are in UI units; 48 leaves room for a taskbar.

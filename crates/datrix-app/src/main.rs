@@ -85,6 +85,14 @@ fn main() -> iced::Result {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("DATRIX_LOG").unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
+    // Reopen where the window was last closed, like any desktop app (Windows leaves this to the app).
+    let ui = Store::open_default().map(|s| s.ui_settings()).unwrap_or_default();
+    let scale = ui_scale(ui.scale);
+    let (size, position, maximized) = match ui.window {
+        Some(w) => (Size::new(w.width / scale, w.height / scale), iced::window::Position::Specific(Point::new(w.x, w.y)), w.maximized),
+        // The OS default spot can push the status bar under the taskbar.
+        None => (Size::new(1180.0, 720.0), iced::window::Position::Centered, false),
+    };
     let mut app = iced::application(|| (App::new(), iced::system::theme().map(Msg::SystemTheme)), App::update, App::view)
         .title(App::title)
         .theme(|a: &App| theme::theme(a.accent, a.dark))
@@ -94,11 +102,11 @@ fn main() -> iced::Result {
         .default_font(theme::ui())
         .window(iced::window::Settings {
             // iced multiplies these by the scale factor (the Size setting), so they stay in UI units.
-            size: Size::new(1180.0, 720.0),
+            size,
+            maximized,
             // Small enough that Windows can snap the window to half of a 1366/1536-wide laptop screen, even at Large.
             min_size: Some(Size::new(560.0, 400.0)),
-            // The OS default spot can push the status bar under the taskbar.
-            position: iced::window::Position::Centered,
+            position,
             // The OS title bar: resize borders, Snap Layouts, Win+arrows. Close goes through `Msg::WinClose`.
             exit_on_close_request: false,
             icon: iced::window::icon::from_rgba(include_bytes!("../assets/brand/icon-64.rgba").to_vec(), 64, 64).ok(),
@@ -148,6 +156,32 @@ fn set_big_icon(_w: &dyn iced::window::Window) {
             }
         }
     }
+}
+
+/// Is any part of the window on a monitor? (A saved position can point at one that was unplugged.)
+fn on_screen(_w: &dyn iced::window::Window) -> bool {
+    #[cfg(windows)]
+    {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        }
+        const MONITOR_DEFAULTTONULL: u32 = 0;
+        if let Ok(h) = _w.window_handle()
+            && let RawWindowHandle::Win32(h) = h.as_raw()
+        {
+            // SAFETY: a read-only query on our own window.
+            return unsafe { MonitorFromWindow(h.hwnd.get(), MONITOR_DEFAULTTONULL) } != 0;
+        }
+    }
+    // ponytail: other platforms trust the saved spot; their window managers mostly pull windows on-screen.
+    true
+}
+
+/// The Size setting as a usable iced scale factor.
+fn ui_scale(s: f32) -> f32 {
+    if s.is_finite() { s.clamp(0.75, 2.0) } else { 1.15 }
 }
 
 /// A drag (splitter, sidebar edge, column, sidebar row) is in progress and needs every mouse move.
@@ -668,6 +702,8 @@ struct App {
     scale: f32,
     /// The first window size arrived and was checked against the screen.
     fitted: bool,
+    /// The window's normal rectangle (screen points) and maximized flag, saved on close.
+    placement: Option<datrix_store::WindowState>,
     /// A connection picked while the active tab showed another one's table: the next new tab uses it.
     wanted: Option<String>,
     settings: bool,
@@ -797,6 +833,12 @@ enum Msg {
     DisconnectNow(String),
     /// Quit without asking.
     WinCloseNow,
+    /// Window state arrived: maximized or not, then (when not) its outer position.
+    Maxed(bool),
+    Placed(Option<Point>),
+    /// Closing: the same two answers, then save and close.
+    Closing(bool),
+    ClosingAt(Option<Point>),
     Rollback(String),
     TxDone(String, &'static str, Result<(), String>),
     CloseTab(u64),
@@ -960,9 +1002,10 @@ impl App {
             dark: ui.dark,
             mode: ThemeMode::from_key(&ui.mode),
             accent: theme::Accent::from_key(&ui.look),
-            scale: if ui.scale.is_finite() { ui.scale.clamp(0.75, 2.0) } else { 1.15 },
+            scale: ui_scale(ui.scale),
             fitted: false,
             wanted: None,
+            placement: ui.window,
             settings: false,
             hover: None,
             cursor: Point::ORIGIN,
