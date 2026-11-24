@@ -166,42 +166,57 @@ impl Connection for MyConn {
     fn objects(&mut self) -> Result<Vec<DbObject>> {
         let mut out = vec![];
         let c = &mut self.0;
-        let mut pairs = |sql: &str| -> Vec<(String, String)> {
+        let pairs = |c: &mut Conn, sql: &str| -> Vec<(String, String)> {
             c.query::<(Option<String>, Option<String>), _>(sql).unwrap_or_default().into_iter().map(|(a, b)| (a.unwrap_or_default(), b.unwrap_or_default())).collect()
         };
         for (n, d) in pairs(
+            c,
             "SELECT schema_name, CONCAT(default_character_set_name, IF(schema_name = DATABASE(), ' · current', '')) FROM information_schema.schemata \
-             WHERE schema_name NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY 1",
+             ORDER BY 1",
         ) {
             out.push(DbObject::new("database", "", &n, &d, ""));
         }
-        for (n, t) in pairs("SELECT routine_name, routine_type FROM information_schema.routines WHERE routine_schema = DATABASE() ORDER BY 1") {
-            out.push(DbObject::new(if t == "PROCEDURE" { "procedure" } else { "function" }, "", &n, "", ""));
+        // Definitions come with each object so a click opens something.
+        let triples = |c: &mut mysql::Conn, sql: &str| -> Vec<(String, String, String)> {
+            c.query::<(Option<String>, Option<String>, Option<String>), _>(sql)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(a, b, d)| (a.unwrap_or_default(), b.unwrap_or_default(), d.unwrap_or_default()))
+                .collect()
+        };
+        for (n, sz) in pairs(c, "SELECT table_name, CAST(data_length + index_length AS CHAR) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_type = 'BASE TABLE'") {
+            out.push(DbObject::new("tablesize", "", &n, &sz, ""));
         }
-        for (n, t) in pairs("SELECT trigger_name, event_object_table FROM information_schema.triggers WHERE trigger_schema = DATABASE() ORDER BY 1") {
-            out.push(DbObject::new("trigger", "", &n, &t, ""));
+        for (n, t, body) in triples(c, "SELECT routine_name, routine_type, routine_definition FROM information_schema.routines WHERE routine_schema = DATABASE() ORDER BY 1") {
+            out.push(DbObject::new(if t == "PROCEDURE" { "procedure" } else { "function" }, "", &n, "", &body));
         }
-        for (n, t) in pairs("SELECT DISTINCT index_name, table_name FROM information_schema.statistics WHERE table_schema = DATABASE() ORDER BY 2, 1") {
-            out.push(DbObject::new("index", "", &n, &t, ""));
+        for (n, t, body) in triples(c, "SELECT trigger_name, event_object_table, action_statement FROM information_schema.triggers WHERE trigger_schema = DATABASE() ORDER BY 1") {
+            out.push(DbObject::new("trigger", "", &n, &t, &body));
         }
-        for (n, t) in pairs("SELECT event_name, status FROM information_schema.events WHERE event_schema = DATABASE() ORDER BY 1") {
-            out.push(DbObject::new("event", "", &n, &t, ""));
+        for (n, t, cols) in triples(
+            c,
+            "SELECT index_name, table_name, GROUP_CONCAT(column_name ORDER BY seq_in_index) FROM information_schema.statistics              WHERE table_schema = DATABASE() GROUP BY table_name, index_name ORDER BY 2, 1",
+        ) {
+            out.push(DbObject::new("index", "", &n, &t, &format!("-- index on {t} ({cols})")));
         }
-        for (n, h) in pairs("SELECT user, host FROM mysql.user ORDER BY 1, 2") {
+        for (n, t, body) in triples(c, "SELECT event_name, status, event_definition FROM information_schema.events WHERE event_schema = DATABASE() ORDER BY 1") {
+            out.push(DbObject::new("event", "", &n, &t, &body));
+        }
+        for (n, h) in pairs(c, "SELECT user, host FROM mysql.user ORDER BY 1, 2") {
             out.push(DbObject::new("user", "", &n, &h, ""));
         }
         // Server-wide System Info catalogs; clicking one shows its row.
         let lit = |s: &str| format!("'{}'", s.replace('\'', "''"));
-        for (n, d) in pairs("SELECT engine, support FROM information_schema.engines ORDER BY 1") {
+        for (n, d) in pairs(c, "SELECT engine, support FROM information_schema.engines ORDER BY 1") {
             out.push(DbObject::new("sys", "Storage Engines", &n, &d, &format!("SELECT * FROM information_schema.engines WHERE engine = {}", lit(&n))));
         }
-        for (n, d) in pairs("SELECT character_set_name, default_collate_name FROM information_schema.character_sets ORDER BY 1") {
+        for (n, d) in pairs(c, "SELECT character_set_name, default_collate_name FROM information_schema.character_sets ORDER BY 1") {
             out.push(DbObject::new("sys", "Charsets", &n, &d, &format!("SELECT * FROM information_schema.character_sets WHERE character_set_name = {}", lit(&n))));
         }
-        for (n, d) in pairs("SELECT collation_name, character_set_name FROM information_schema.collations ORDER BY 1") {
+        for (n, d) in pairs(c, "SELECT collation_name, character_set_name FROM information_schema.collations ORDER BY 1") {
             out.push(DbObject::new("sys", "Collations", &n, &d, &format!("SELECT * FROM information_schema.collations WHERE collation_name = {}", lit(&n))));
         }
-        for (n, d) in pairs("SELECT plugin_name, plugin_status FROM information_schema.plugins ORDER BY 1") {
+        for (n, d) in pairs(c, "SELECT plugin_name, plugin_status FROM information_schema.plugins ORDER BY 1") {
             out.push(DbObject::new("sys", "Plugins", &n, &d, &format!("SELECT * FROM information_schema.plugins WHERE plugin_name = {}", lit(&n))));
         }
         // Tools: each one is a query whose result opens in a tab.
@@ -256,6 +271,49 @@ impl Connection for MyConn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sidebar kinds on MySQL, with definitions so a click opens something.
+    #[test]
+    fn live_navigator_objects() {
+        let Ok(hp) = std::env::var("DATRIX_TEST_MYSQL") else { return };
+        let (h, p) = hp.split_once(':').unwrap();
+        let cfg = ConnectionConfig {
+            name: "t".into(),
+            driver: "mysql".into(),
+            options: [("host", h), ("port", p), ("database", "datrix"), ("user", "root"), ("password", "datrix"), ("tls", "off")]
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let mut c = MysqlDriver.connect(&cfg).unwrap();
+        for sql in [
+            "DROP TABLE IF EXISTS nav_t",
+            "DROP FUNCTION IF EXISTS nav_f",
+            "DROP PROCEDURE IF EXISTS nav_p",
+            "DROP EVENT IF EXISTS nav_e",
+            "CREATE TABLE nav_t(id int primary key auto_increment, n varchar(20))",
+            "CREATE INDEX nav_ix ON nav_t(n)",
+            "CREATE FUNCTION nav_f(a int) RETURNS int DETERMINISTIC RETURN a + 1",
+            "CREATE PROCEDURE nav_p() SELECT 1",
+            "CREATE TRIGGER nav_trg BEFORE INSERT ON nav_t FOR EACH ROW SET NEW.n = 'x'",
+            "CREATE EVENT nav_e ON SCHEDULE EVERY 1 DAY DO SELECT 1",
+        ] {
+            c.execute(sql, 1).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let objs = c.objects().unwrap();
+        for kind in ["database", "function", "procedure", "index", "trigger", "event", "user", "sys", "tool", "tablesize"] {
+            assert!(objs.iter().any(|o| o.kind == kind), "no {kind}");
+        }
+        for (kind, name) in [("function", "nav_f"), ("trigger", "nav_trg"), ("event", "nav_e")] {
+            let o = objs.iter().find(|o| o.kind == kind && o.name == name).unwrap_or_else(|| panic!("no {kind} {name}"));
+            assert!(!o.ddl.is_empty(), "{kind} {name} has no definition");
+        }
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == "nav_t"));
+        assert!(objs.iter().any(|o| o.kind == "database" && o.name == "mysql"), "system databases are listed for the toggle");
+        for sql in ["DROP TABLE nav_t", "DROP FUNCTION nav_f", "DROP PROCEDURE nav_p", "DROP EVENT nav_e"] {
+            c.execute(sql, 1).unwrap();
+        }
+    }
 
     /// Needs a server: DATRIX_TEST_MYSQL="host:port" (root/datrix, db `datrix`, TLS off).
     #[test]

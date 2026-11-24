@@ -209,7 +209,7 @@ impl Connection for PgConn {
             .0
             .query(
                 "SELECT table_schema, table_name, table_type FROM information_schema.tables \
-                 WHERE table_schema NOT IN ('pg_catalog','information_schema') \
+                 WHERE table_schema NOT LIKE 'pg\\_toast%' AND table_schema NOT LIKE 'pg\\_temp\\_%' \
                  ORDER BY table_schema, table_name",
                 &[],
             )
@@ -244,8 +244,12 @@ impl Connection for PgConn {
             },
         );
         run(
-            format!("SELECT n.nspname::text, pg_get_userbyid(n.nspowner)::text FROM pg_namespace n WHERE {USER_SCHEMA} ORDER BY 1"),
+            "SELECT n.nspname::text, pg_get_userbyid(n.nspowner)::text FROM pg_namespace n WHERE n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp\\_%' ORDER BY 1".to_string(),
             &|r| DbObject::new("schema", "", &s(r, 0), &s(r, 1), ""),
+        );
+        run(
+            format!("SELECT n.nspname::text, c.relname::text, pg_total_relation_size(c.oid)::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r','m','p') AND {USER_SCHEMA}"),
+            &|r| DbObject::new("tablesize", "", &if s(r, 0) == "public" { s(r, 1) } else { format!("{}.{}", s(r, 0), s(r, 1)) }, &s(r, 2), ""),
         );
         run(
             format!("SELECT schemaname::text, matviewname::text, definition FROM pg_matviews WHERE {PLAIN} ORDER BY 1, 2"),
@@ -257,6 +261,24 @@ impl Connection for PgConn {
                  FROM pg_sequences WHERE {PLAIN} ORDER BY 1, 2"
             ),
             &|r| DbObject::new("sequence", &s(r, 0), &s(r, 1), &s(r, 2), &format!("SELECT * FROM {}", qualified(&s(r, 0), &s(r, 1)))),
+        );
+        run(
+            format!("SELECT n.nspname::text, t.typname::text, CASE t.typtype WHEN 'e' THEN 'enum' WHEN 'd' THEN 'domain' ELSE 'composite' END, 'SELECT * FROM pg_type WHERE oid = ' || t.oid FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE (t.typtype IN ('e','d') OR (t.typtype = 'c' AND EXISTS (SELECT 1 FROM pg_class c WHERE c.oid = t.typrelid AND c.relkind = 'c'))) AND {USER_SCHEMA} ORDER BY 1, 2"),
+            &|r| DbObject::new("datatype", &s(r, 0), &s(r, 1), &s(r, 2), &s(r, 3)),
+        );
+        run(
+            format!(
+                "SELECT n.nspname::text, c.relname::text, '', 'SELECT * FROM ' || quote_ident(n.nspname) || '.' || quote_ident(c.relname) \
+                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'f' AND {USER_SCHEMA} ORDER BY 1, 2"
+            ),
+            &|r| DbObject::new("foreigntable", &s(r, 0), &s(r, 1), &s(r, 2), &s(r, 3)),
+        );
+        run(
+            format!(
+                "SELECT n.nspname::text, p.proname || '(' || pg_get_function_identity_arguments(p.oid) || ')', '', 'SELECT * FROM pg_aggregate WHERE aggfnoid = ' || p.oid \
+                 FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.prokind = 'a' AND {USER_SCHEMA} ORDER BY 1, 2"
+            ),
+            &|r| DbObject::new("aggregate", &s(r, 0), &s(r, 1), &s(r, 2), &s(r, 3)),
         );
         run(
             format!(
@@ -482,6 +504,47 @@ mod tests {
         assert_eq!((rs.columns.len(), rs.rows.len()), (1, 1));
         assert_eq!(rs.rows[0][0].to_string(), "1");
         c.execute("DROP SEQUENCE s_dx", 10).unwrap();
+    }
+
+    /// Every sidebar kind a PostgreSQL server can show appears, and table sizes use the table list's spelling.
+    #[test]
+    fn live_navigator_objects() {
+        let Ok(hp) = std::env::var("DATRIX_TEST_PG") else { return };
+        let (h, p) = hp.split_once(':').unwrap();
+        let cfg = ConnectionConfig {
+            name: "t".into(),
+            driver: "postgres".into(),
+            options: [("host", h), ("port", p), ("database", "datrix"), ("user", "postgres"), ("password", "datrix"), ("tls", "off")]
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let mut c = PostgresDriver.connect(&cfg).unwrap();
+        for sql in [
+            "DROP SCHEMA IF EXISTS nav CASCADE",
+            "CREATE SCHEMA nav",
+            "CREATE TABLE nav.t(id serial primary key, n text)",
+            "CREATE INDEX nav_ix ON nav.t(n)",
+            "CREATE VIEW nav.v AS SELECT * FROM nav.t",
+            "CREATE MATERIALIZED VIEW nav.mv AS SELECT * FROM nav.t",
+            "CREATE SEQUENCE nav.s",
+            "CREATE TYPE nav.mood AS ENUM ('a','b')",
+            "CREATE FUNCTION nav.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE TRIGGER nav_trg BEFORE INSERT ON nav.t FOR EACH ROW EXECUTE FUNCTION nav.f()",
+            "CREATE AGGREGATE nav.agg(int) (sfunc = int4pl, stype = int4)",
+            "CREATE EXTENSION IF NOT EXISTS file_fdw",
+            "CREATE SERVER IF NOT EXISTS nav_srv FOREIGN DATA WRAPPER file_fdw",
+            "CREATE FOREIGN TABLE nav.ft(x text) SERVER nav_srv OPTIONS (filename '/etc/hostname')",
+        ] {
+            c.execute(sql, 1).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let objs = c.objects().unwrap();
+        for kind in ["database", "schema", "matview", "sequence", "datatype", "function", "index", "trigger", "foreigntable", "aggregate", "role", "extension", "tablesize", "tool", "sys"] {
+            assert!(objs.iter().any(|o| o.kind == kind), "no {kind}");
+        }
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == "nav.t" && o.detail.parse::<u64>().unwrap() > 0), "size of nav.t");
+        assert!(c.tables().unwrap().iter().any(|t| t.name == "nav.t") && c.tables().unwrap().iter().any(|t| t.name.starts_with("pg_catalog.")), "system tables are listed for the toggle");
+        c.execute("DROP SCHEMA nav CASCADE", 1).unwrap();
     }
 
     #[test]

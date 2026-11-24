@@ -125,12 +125,14 @@ public class Sidecar {
             "audsys", "gsmadmin_internal", "lbacsys", "dvsys", "dvf", "ojvmsys", "remote_scheduler_agent", "dip", "anonymous", "xs$null",
             "oracle_ocm", "ords_metadata", "ords_public_user", "gsmcatuser", "gsmuser", "gsmrootuser", "sys$umf", "sysbackup", "sysdg", "syskm", "sysrac",
             // Db2
-            "sysibm", "syscat", "sysstat", "systools", "sysfun", "sysproc", "sysibmadm", "sysibminternal", "sysibmts", "syspublic", "nullid", "sqlj", "syscat_ext"));
+            "sysibm", "syscat", "sysstat", "systools", "sysfun", "sysproc", "sysibmadm", "sysibminternal", "sysibmts", "syspublic", "nullid", "sqlj", "syscat_ext",
+            // SQL Server fixed database roles (exact names: a prefix rule would hide a user schema called db_app)
+            "db_owner", "db_accessadmin", "db_securityadmin", "db_ddladmin", "db_backupoperator", "db_datareader", "db_datawriter", "db_denydatareader", "db_denydatawriter"));
 
     static boolean system(String s) {
         if (s == null) return false; // MySQL-style drivers have no schemas, and their tables are not system ones
         String l = s.toLowerCase();
-        return SYSTEM.contains(l) || l.startsWith("pg_") || l.startsWith("db_");
+        return SYSTEM.contains(l) || l.startsWith("pg_");
     }
 
     static String defaultSchema() {
@@ -143,7 +145,7 @@ public class Sidecar {
         try (ResultSet rs = conn.getMetaData().getSchemas()) {
             while (rs.next()) {
                 String s = rs.getString("TABLE_SCHEM");
-                if (!system(s)) send("R", s, s.equals(def) ? "1" : "0");
+                send("R", s, s != null && s.equals(def) ? "1" : "0");
             }
         }
         send("END", "0");
@@ -152,10 +154,10 @@ public class Sidecar {
     /** TABLES: schema, name, view flag. System schemas are left out. */
     static void tables() throws Exception {
         DatabaseMetaData m = conn.getMetaData();
-        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW"})) {
+        try (ResultSet rs = m.getTables(null, null, "%", new String[]{"TABLE", "VIEW", "SYSTEM TABLE", "SYSTEM VIEW"})) {
             while (rs.next()) {
                 String s = rs.getString("TABLE_SCHEM");
-                if (!system(s)) send("R", s == null ? "" : s, rs.getString("TABLE_NAME"), "VIEW".equals(rs.getString("TABLE_TYPE")) ? "1" : "0");
+                send("R", s == null ? "" : s, rs.getString("TABLE_NAME"), String.valueOf(rs.getString("TABLE_TYPE")).endsWith("VIEW") ? "1" : "0");
             }
         }
         send("END", "0");
@@ -208,11 +210,23 @@ public class Sidecar {
 
     static String nz(String s) { return s == null ? "" : s; }
 
+    /** The schema a table name without a prefix belongs to: the one named public (any case), else the default. */
+    static String bareSchema(DatabaseMetaData m) {
+        try (ResultSet rs = m.getSchemas()) {
+            while (rs.next()) {
+                String s = rs.getString("TABLE_SCHEM");
+                if (s != null && s.equalsIgnoreCase("public")) return s;
+            }
+        } catch (SQLException ignored) { }
+        return defaultSchema();
+    }
+
     static void columns(String[] a) throws Exception {
         DatabaseMetaData m = conn.getMetaData();
-        // "schema.table" as listed by TABLES; a bare name lives in the default schema.
+        // "schema.table" as listed by TABLES. The host drops a "public" prefix, so a bare name is a table of the
+        // schema called public when there is one, else of the default schema.
         int dot = a[1].indexOf('.');
-        String schema = dot < 0 ? defaultSchema() : a[1].substring(0, dot);
+        String schema = dot < 0 ? bareSchema(m) : a[1].substring(0, dot);
         String table = dot < 0 ? a[1] : a[1].substring(dot + 1);
         Set<String> pk = new HashSet<>();
         try (ResultSet rs = m.getPrimaryKeys(null, schema, table)) { while (rs.next()) pk.add(rs.getString("COLUMN_NAME")); }
@@ -260,7 +274,11 @@ public class Sidecar {
                         default: send("ERR", "unknown command " + a[0]);
                     }
                 } catch (Throwable t) {
-                    send("ERR", String.valueOf(t.getMessage() != null ? t.getMessage() : t));
+                    // Errors such as ExceptionInInitializerError carry no text: the cause chain says what really failed.
+                    String m = t.getMessage() != null ? t.getMessage() : t.toString();
+                    for (Throwable c = t.getCause(); c != null && c != c.getCause() && m.length() < 600; c = c.getCause())
+                        m += " <- " + (c.getMessage() != null ? c.getMessage() : c.toString());
+                    send("ERR", m);
                 }
             });
         }

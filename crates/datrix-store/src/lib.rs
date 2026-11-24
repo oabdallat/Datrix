@@ -6,6 +6,7 @@ mod layout;
 pub use layout::Layout;
 
 use datrix_core::{ConnectionConfig, FieldKind, FieldSpec};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, thiserror::Error)]
@@ -144,6 +145,16 @@ impl<S: SecretStore> Store<S> {
         let tmp = file.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(l).map_err(|e| StoreError::Io(e.to_string()))?).map_err(io)?;
         std::fs::rename(&tmp, &file).map_err(io)
+    }
+
+    /// Which database each ODBC connection was last seen to be (`odbc-products.json`), for its sidebar logo.
+    pub fn products(&self) -> BTreeMap<String, String> {
+        std::fs::read(self.file.with_file_name("odbc-products.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    pub fn save_products(&self, p: &BTreeMap<String, String>) -> Result<()> {
+        let file = self.file.with_file_name("odbc-products.json");
+        std::fs::write(&file, serde_json::to_vec_pretty(p).map_err(|e| StoreError::Io(e.to_string()))?).map_err(|e| StoreError::Io(e.to_string()))
     }
 
     /// UI preferences (`ui.json` beside `connections.json`); defaults when missing or unreadable.

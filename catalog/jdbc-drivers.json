@@ -62,7 +62,7 @@
     "license": "Apache-2.0",
     "license_url": "https://github.com/ClickHouse/clickhouse-java/blob/main/LICENSE",
     "min_java": 11,
-    "maven": ["com.clickhouse:clickhouse-jdbc:0.11.2:all"]
+    "maven": ["com.clickhouse:clickhouse-jdbc:0.11.2:all", "org.slf4j:slf4j-api:2.0.17"]
   },
   {
     "id": "db2",

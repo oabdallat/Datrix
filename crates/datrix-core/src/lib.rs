@@ -4,6 +4,8 @@
 //! threads so the UI never blocks. The same trait can later be served
 //! out-of-process (JSON-RPC over stdio) for isolated, separately-downloaded plugins.
 
+pub mod catalog;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -144,6 +146,8 @@ pub enum Dialect {
     /// Double-quoted identifiers, `''` is the only string escape (SQLite, PostgreSQL, ...).
     #[default]
     Ansi,
+    /// Like [`Dialect::Ansi`], but binary literals are `'\x..'` (bytea): `X'..'` would read as a bit string.
+    Postgres,
     /// Backtick identifiers; backslash is an escape character inside strings.
     MySql,
     /// `SELECT TOP n`, and paging needs `OFFSET .. FETCH` behind an `ORDER BY` (SQL Server).
@@ -154,7 +158,11 @@ pub enum Dialect {
 
 impl Dialect {
     pub fn for_driver(id: &str) -> Self {
-        if id == "mysql" { Dialect::MySql } else { Dialect::Ansi }
+        match id {
+            "mysql" => Dialect::MySql,
+            "postgres" => Dialect::Postgres,
+            _ => Dialect::Ansi,
+        }
     }
     /// Dialect from a server's self-description (`SELECT VERSION()` / `@@VERSION`, ODBC DBMS name).
     /// For generic ODBC/JDBC connections, where the driver id says nothing about the database.
@@ -166,7 +174,9 @@ impl Dialect {
             Some(Dialect::SqlServer)
         } else if b.contains("oracle") || b.contains("db2") {
             Some(Dialect::Fetch)
-        } else if b.contains("postgres") || b.contains("sqlite") {
+        } else if b.contains("postgres") {
+            Some(Dialect::Postgres)
+        } else if b.contains("sqlite") {
             Some(Dialect::Ansi)
         } else {
             None
@@ -178,16 +188,21 @@ impl Dialect {
             "mariadb" | "mysql" => Dialect::MySql,
             "sqlserver" => Dialect::SqlServer,
             "oracle" | "db2" => Dialect::Fetch,
+            "postgresql" | "postgres" => Dialect::Postgres,
             _ => Dialect::Ansi,
         }
     }
     /// `SELECT * <rest>` cut to `n` rows; `rest` is `FROM ...` with any WHERE / ORDER BY. A statement
     /// terminator is added only where the dialect's drivers accept one.
     pub fn limited(self, rest: &str, n: usize) -> String {
+        self.limited_cols("*", rest, n)
+    }
+    /// Like [`Dialect::limited`] with an explicit select list instead of `*`.
+    pub fn limited_cols(self, list: &str, rest: &str, n: usize) -> String {
         match self {
-            Dialect::SqlServer => format!("SELECT TOP {n} * {rest}"),
-            Dialect::Fetch => format!("SELECT * {rest} FETCH FIRST {n} ROWS ONLY"),
-            _ => format!("SELECT * {rest} LIMIT {n};"),
+            Dialect::SqlServer => format!("SELECT TOP {n} {list} {rest}"),
+            Dialect::Fetch => format!("SELECT {list} {rest} FETCH FIRST {n} ROWS ONLY"),
+            _ => format!("SELECT {list} {rest} LIMIT {n};"),
         }
     }
     /// Rows `offset..offset + n` of `body` (a single SELECT, no trailing `;`).
@@ -201,7 +216,7 @@ impl Dialect {
     pub fn quote_ident(self, s: &str) -> String {
         match self {
             Dialect::MySql => format!("`{}`", s.replace('`', "``")),
-            Dialect::Ansi | Dialect::SqlServer | Dialect::Fetch => format!("\"{}\"", s.replace('"', "\"\"")),
+            Dialect::Ansi | Dialect::Postgres | Dialect::SqlServer | Dialect::Fetch => format!("\"{}\"", s.replace('"', "\"\"")),
         }
     }
     /// `schema.table` is quoted part by part.
@@ -477,7 +492,8 @@ mod tests {
         assert_eq!(Dialect::from_server("mariadb.org binary distribution"), Some(Dialect::MySql));
         assert_eq!(Dialect::from_server("8.4.13"), None);
         assert_eq!(Dialect::from_server("Microsoft SQL Server 2022"), Some(Dialect::SqlServer));
-        assert_eq!(Dialect::from_server("PostgreSQL 17"), Some(Dialect::Ansi));
+        assert_eq!(Dialect::from_server("PostgreSQL 17"), Some(Dialect::Postgres));
+        assert_eq!(Dialect::for_driver("postgres"), Dialect::Postgres);
         assert_eq!(Dialect::from_server("whatever"), None);
         assert_eq!([Dialect::for_jdbc("mariadb"), Dialect::for_jdbc("sqlserver"), Dialect::for_jdbc("oracle"), Dialect::for_jdbc("clickhouse")], [Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::Ansi]);
         assert_eq!(Dialect::Ansi.limited("FROM t", 5), "SELECT * FROM t LIMIT 5;");

@@ -1,11 +1,13 @@
 //! JDBC driver: runs a small Java sidecar process (needs a JDK on the machine, only when this
 //! driver is used) that loads the user's JDBC jars. Talks to it over a line protocol on stdio.
 
+use datrix_core::catalog;
 use datrix_core::*;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
 
 /// Environment variables passed on to the Java sidecar (everything else is dropped).
 const ENV_ALLOW: &[&str] = &[
@@ -70,7 +72,7 @@ impl Driver for JdbcDriver {
         })?;
         let stdin = child.stdin.take().unwrap();
         let stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut conn = Jdbc { child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)), stdout };
+        let mut conn = Jdbc { child: Arc::new(Mutex::new(child)), stdin: Arc::new(Mutex::new(stdin)), stdout, flavor: catalog::flavor_of(o("url")) };
         // Credentials travel over stdin, never on the command line.
         let stopped = |e: std::io::Error| {
             let hint = if precompiled { "Is `java` version 11 or newer?" } else { "This build runs the sidecar from source, which needs a full JDK 11+ (a JRE is not enough)." };
@@ -127,6 +129,8 @@ struct Jdbc {
     /// Shared so the canceller can write `CANCEL` while a worker thread is blocked reading rows.
     stdin: Arc<Mutex<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
+    /// `sqlserver`, `postgresql`...: picks the catalog queries behind the sidebar (see `objects`).
+    flavor: String,
 }
 
 fn esc(s: &str) -> String {
@@ -275,16 +279,25 @@ impl Connection for Jdbc {
         Ok(v)
     }
 
-    /// User schemas (the sidebar nests tables under them) and stored routines; routines are best effort.
+    /// User schemas (the sidebar nests tables under them), then what the flavor's catalog queries find
+    /// (databases, sequences, routines, indexes, triggers, users). Every part is best effort.
     fn objects(&mut self) -> Result<Vec<DbObject>> {
         let schema_name = |s: &str| if s.eq_ignore_ascii_case("public") { "public".to_string() } else { s.to_string() };
-        let mut out: Vec<DbObject> =
-            self.rpc(&["SCHEMAS"])?.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new("schema", "", &schema_name(&m[1]), "", "")).collect();
-        if let Ok(rows) = self.rpc(&["ROUTINES"]) {
-            out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| {
-                DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")
-            }));
+        let mut out: Vec<DbObject> = vec![];
+        // ClickHouse's "schemas" are its databases, which the Databases folder already lists.
+        if self.flavor != "clickhouse" {
+            out.extend(self.rpc(&["SCHEMAS"])?.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new("schema", "", &schema_name(&m[1]), "", "")));
         }
+        // The flavor's own catalog (databases, indexes, triggers, tools...) replaces the generic routine list.
+        let flavor = self.flavor.clone();
+        let found = catalog::list(self, &flavor);
+        if !found.iter().any(|o| matches!(o.kind.as_str(), "function" | "procedure")) {
+            if let Ok(rows) = self.rpc(&["ROUTINES"]) {
+                out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")));
+            }
+        }
+        out.extend(found);
+        catalog::mark_system(&mut out);
         Ok(out)
     }
 
@@ -365,7 +378,8 @@ mod tests {
         c.execute("CREATE TABLE audit.log(id INT PRIMARY KEY, person INT, FOREIGN KEY (person) REFERENCES public.people(id))", 1).unwrap();
         let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_lowercase()).collect();
         assert!(names.contains(&"people".into()) && names.contains(&"audit.log".into()), "{names:?}");
-        assert!(names.iter().all(|n| !n.contains("information_schema") && !n.starts_with("sys.")), "{names:?}");
+        // System tables are listed too (the sidebar's switch hides them), always behind their schema.
+        assert!(names.iter().any(|n| n.starts_with("information_schema.")), "{names:?}");
         let objs = c.objects().unwrap();
         let schemas: Vec<String> = objs.iter().filter(|o| o.kind == "schema").map(|o| o.name.to_lowercase()).collect();
         assert!(schemas.contains(&"public".into()) && schemas.contains(&"audit".into()) && !schemas.contains(&"information_schema".into()), "{schemas:?}");
@@ -381,6 +395,60 @@ mod tests {
         assert_eq!((got, end.truncated), (700, true));
         assert!(c.execute("SELEKT 1", 1).is_err());
         assert_eq!(c.execute("SELECT 7 AS v", 1).unwrap().rows.len(), 1); // still usable after an error
+    }
+
+    /// Every catalog query of a flavor against a real server. DATRIX_TEST_CAT = lines of
+    /// `flavor|jdbc url|user|password|jar;jar|driver class`; DATRIX_TEST_JDBC_JAVA = java. Fails on any query error.
+    #[test]
+    fn live_catalog_queries() {
+        let Ok(spec) = std::env::var("DATRIX_TEST_CAT") else { return };
+        let java = std::env::var("DATRIX_TEST_JDBC_JAVA").unwrap_or_else(|_| "java".into());
+        let mut failures = vec![];
+        for line in spec.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split('|').collect();
+            let options = [("url", f[1]), ("user", f[2]), ("password", f[3]), ("jars", f[4]), ("driver_class", f[5]), ("java", java.as_str())]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let mut c = match JdbcDriver.connect(&ConnectionConfig { name: "t".into(), driver: "jdbc".into(), options }) {
+                Ok(c) => c,
+                Err(e) => {
+                    failures.push(format!("{}: connect failed: {e}", f[0]));
+                    continue;
+                }
+            };
+            for (kind, sql) in catalog::queries(f[0]) {
+                match c.execute(&sql, 3000) {
+                    Ok(rs) if rs.columns.len() == 4 => eprintln!("{:<12} {kind:<12} ok, {} rows", f[0], rs.rows.len()),
+                    Ok(rs) => failures.push(format!("{} {kind}: {} columns, want 4", f[0], rs.columns.len())),
+                    Err(e) => failures.push(format!("{} {kind}: {e}", f[0])),
+                }
+            }
+            for (name, _, sql) in catalog::tools(f[0]) {
+                // A tool the account may not run is hidden by `catalog::list`; only syntax errors are failures.
+                match c.execute(sql, 5) {
+                    Ok(_) => eprintln!("{:<12} tool {name} ok", f[0]),
+                    Err(e) if e.to_string().contains("ORA-00942") || e.to_string().to_lowercase().contains("permission") => eprintln!("{:<12} tool {name} needs a grant", f[0]),
+                    Err(e) => failures.push(format!("{} tool {name}: {e}", f[0])),
+                }
+            }
+            let objs = c.objects().unwrap();
+            let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+            for o in &objs {
+                *kinds.entry(o.kind.as_str()).or_default() += 1;
+            }
+            eprintln!("{:<12} objects(): {kinds:?}", f[0]);
+            // A size bar only shows when the size row is named exactly like the table in the list.
+            let t0 = Instant::now();
+            let tables: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
+            eprintln!("{:<12} tables(): {} in {} ms", f[0], tables.len(), t0.elapsed().as_millis());
+            let sizes: Vec<&DbObject> = objs.iter().filter(|o| o.kind == "tablesize").collect();
+            if !sizes.is_empty() && !sizes.iter().any(|o| tables.contains(&o.name)) {
+                failures.push(format!("{} tablesize names {:?} match no listed table (e.g. {:?})", f[0], sizes.iter().take(3).map(|o| &o.name).collect::<Vec<_>>(), tables.iter().take(3).collect::<Vec<_>>()));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("
+"));
     }
 
     /// Needs a JDK and a JDBC driver. DATRIX_TEST_JDBC_URL (+ _JARS, _JAVA, _CLASS, _USER, _PASSWORD) against PostgreSQL.

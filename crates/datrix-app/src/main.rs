@@ -13,8 +13,8 @@ mod menu;
 mod theme;
 
 use datrix_application::commands::{delete_row, edit_cell::{self, EditCell}, import_csv, insert_row};
-use datrix_application::queries::{autocomplete, browse_table, export_result, fetch_more, generate_sql, schema_snapshot};
-use datrix_core::{Batch, Canceller, ColumnInfo, Connection, ConnectionConfig, Dialect, FieldKind, Registry, ResultSet, StreamEnd, TableInfo, Value, DbObject};
+use datrix_application::queries::{admin_sql, autocomplete, browse_table, data_tools::{self, CopyFmt, Op}, export_result, fetch_more, generate_sql, schema_snapshot};
+use datrix_core::{Batch, Canceller, ColumnInfo, Connection, ConnectionConfig, Dialect, FieldKind, ForeignKey, Registry, ResultSet, StreamEnd, TableInfo, Value, DbObject};
 use datrix_tunnel as tunnel;
 use datrix_plugins as plugins;
 use datrix_store::{Layout, Store};
@@ -238,6 +238,22 @@ fn objects_or_note(c: &mut dyn Connection) -> (Vec<DbObject>, Option<String>) {
 
 /// Asks a generic (ODBC / custom JDBC) server what it is, so quoting matches the real database:
 /// a MySQL behind ODBC needs backslash escaping, SQL Server needs `N''`. None = unknown (ANSI).
+/// Best guess of the database behind an ODBC connection string from the driver or DSN it names.
+fn odbc_guess(cs: &str) -> Option<&'static str> {
+    // Only what names the driver or the data source: `Database=postgres_copy` must not make a MySQL look like PostgreSQL.
+    let l = cs
+        .split(';')
+        .filter_map(|p| p.split_once('='))
+        .filter(|(k, _)| matches!(k.trim().to_ascii_lowercase().as_str(), "driver" | "dsn"))
+        .map(|(_, v)| v.trim().to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+    [("sql server", "sqlserver"), ("sqlserver", "sqlserver"), ("mssql", "sqlserver"), ("postgres", "postgresql"), ("mariadb", "mariadb"), ("maria", "mariadb"), ("mysql", "mysql"), ("oracle", "oracle"), ("db2", "db2"), ("clickhouse", "clickhouse"), ("sqlite", "sqlite")]
+        .into_iter()
+        .find(|(k, _)| l.contains(k))
+        .map(|(_, id)| id)
+}
+
 fn probe_dialect(c: &mut dyn Connection) -> Option<Dialect> {
     // A stock MySQL answers VERSION() with just "8.0.36", so the last probe asks for the server's comment
     // ("MySQL Community Server - GPL", "mariadb.org binary distribution"), which names the product.
@@ -280,6 +296,8 @@ struct Session {
     nodes: BTreeSet<String>,
     open: BTreeSet<String>,
     cols: BTreeMap<String, Vec<ColumnInfo>>,
+    /// Foreign keys of the whole database, loaded the first time a table opens (for "go to referenced row").
+    fks: Option<Vec<ForeignKey>>,
     /// Interrupts the running statement from another thread, when the driver supports it.
     cancel: Option<Canceller>,
     /// Manual commit mode (toolbar): statements run inside a transaction until Commit or Rollback.
@@ -329,12 +347,35 @@ struct Tab {
     pending: BTreeMap<(usize, usize), Option<String>>,
     /// Last cell click, to recognise a double click.
     last_click: Option<(usize, usize, std::time::Instant)>,
+    /// The other corner of a multi-cell selection; `selected` is the corner the cursor is in.
+    anchor: Option<(usize, usize)>,
+    /// Side panel with the selected cell's whole value (F7).
+    panel: bool,
+    /// One row shown as a vertical form instead of the grid.
+    record: bool,
+    /// Exact number of rows the table (with its filter) holds, once asked for.
+    total: Option<u64>,
+    /// Page of the table preview (0 = first PREVIEW_ROWS rows).
+    page: usize,
+    /// Bumped whenever the rows a count would describe change, so a count still in flight is dropped.
+    count_gen: u32,
+    /// What the last write did, for the status line ("3 rows deleted"); the generic message is used when empty.
+    changed: Option<String>,
+    /// Find-in-results text; Enter jumps to the next cell containing it.
+    find: String,
     /// Statements of a running script still to go, and (done, total).
     queue: std::collections::VecDeque<String>,
     script: Option<(usize, usize)>,
 }
 
 impl Tab {
+    /// The selected block as (first row, first col, last row, last col).
+    fn span(&self) -> Option<(usize, usize, usize, usize)> {
+        let (r, c) = self.selected?;
+        let (ar, ac) = self.anchor.unwrap_or((r, c));
+        Some((r.min(ar), c.min(ac), r.max(ar), c.max(ac)))
+    }
+
     /// Text of a cell as loaded (NULL shows as empty).
     fn original(&self, r: usize, c: usize) -> String {
         match &self.result {
@@ -502,6 +543,10 @@ enum Target {
     Table(String, String),
     /// A grid column header of the active tab.
     Column(String),
+    /// A cell (row, column) of the active tab's grid.
+    Cell(usize, usize),
+    /// More export formats for the active result.
+    Export,
     Blank,
 }
 
@@ -581,6 +626,12 @@ struct App {
     folder_edit: Option<FolderEdit>,
     /// Connected connections whose table list is folded away.
     shut_conns: BTreeSet<String>,
+    /// What an ODBC connection turned out to be (`postgresql`, `sqlserver`...), remembered across runs so its
+    /// logo shows before it is connected. A DSN name says nothing about the database behind it.
+    products: BTreeMap<String, String>,
+    /// Sidebar shows the server's own schemas, databases and tables (pg_catalog, sys, sqlite_*...).
+    show_system: bool,
+    mods: keyboard::Modifiers,
     registry: Arc<Registry>,
     store: Option<Store>,
     saved: Vec<ConnectionConfig>,
@@ -639,6 +690,9 @@ enum Msg {
     ConfirmNo,
     ClickTable(String, String),
     GenSql(String, String, generate_sql::Kind),
+    ToggleSystem,
+    /// Create / Tools submenu: opens the statement in a new tab (session, table or empty, what).
+    AdminSql(String, String, admin_sql::Admin),
     SqlReady(String, String, generate_sql::Kind, Result<Vec<ColumnInfo>, String>),
     NewScript(String),
     RefreshConn(String),
@@ -669,6 +723,8 @@ enum Msg {
     StartEdit,
     /// Write every staged cell edit.
     SaveEdits,
+    /// Open the UPDATE statements the staged edits would run, in a new tab (nothing is executed).
+    PreviewEdits,
     /// Drop every staged cell edit.
     DiscardEdits,
     CloseActive,
@@ -747,6 +803,45 @@ enum Msg {
     DeleteRow,
     FormCancelBrowse,
     Export(Fmt),
+    /// Export every row the table's filter selects, not just the page on screen.
+    ExportAll(Fmt),
+    /// Shift / Ctrl state, for clicks that extend a selection.
+    Mods(keyboard::Modifiers),
+    /// Click on a row number: select the whole row (Shift extends).
+    SelectRow(usize),
+    SelectAll,
+    /// Arrow / Page / Home / End keys: (rows, columns, extend). Big steps are +-1000.
+    MoveSel(i32, i32, bool),
+    /// Copy the selection (format, with column names).
+    CopySel(CopyFmt, bool),
+    /// Right click on a cell.
+    CellMenu(usize, usize),
+    /// Filter the table by a cell (row, column, comparison).
+    FilterBy(usize, usize, Op),
+    /// Delete key: stage NULL in every selected cell.
+    NullSel,
+    /// Ctrl+V: read the clipboard, then [`Msg::PasteText`].
+    Paste,
+    PasteText(Option<String>),
+    /// New-row form pre-filled with the selected row (keys left empty).
+    DuplicateRow,
+    TogglePanel,
+    ToggleRecord,
+    CountRows,
+    /// Previous (-1) / next (+1) page of the table preview.
+    Page(i32),
+    Counted(u64, u32, Result<u64, String>),
+    /// Enter / F2 in the grid: edit the selected cell unless a dialog or page is on top.
+    EditKey,
+    /// Header click: none -> ascending -> descending -> none.
+    SortCycle(usize),
+    FindText(String),
+    FindNext,
+    /// Open the row a foreign key cell points at (row, column).
+    FollowFk(usize, usize),
+    /// Open a child table filtered to the rows that reference this one (row, fk index into the session list).
+    FollowRef(usize, usize),
+    FksLoaded(String, Result<Vec<ForeignKey>, String>),
     Exported(Result<Option<String>, String>),
 }
 
@@ -761,6 +856,9 @@ enum StreamEvent {
 enum Fmt {
     Csv,
     Json,
+    Tsv,
+    Sql,
+    Markdown,
 }
 
 impl App {
@@ -812,6 +910,9 @@ impl App {
             collapsed: BTreeSet::new(),
             folder_edit: None,
             shut_conns: BTreeSet::new(),
+            products: store.as_ref().map(|s| s.products()).unwrap_or_default(),
+            show_system: false,
+            mods: keyboard::Modifiers::default(),
             registry: Arc::new(reg),
             plugins: PluginsView { jdbc: plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default(), system_java: plugins::java::system_java().is_some(), java: plugins::java::java_dir().and_then(|d| plugins::java::installed_java(&d)).map(|(d, _)| d), ..Default::default() },
             home: false,
@@ -872,6 +973,14 @@ impl App {
             editing: None,
             pending: BTreeMap::new(),
             last_click: None,
+            anchor: None,
+            panel: false,
+            record: false,
+            total: None,
+            find: String::new(),
+            page: 0,
+            count_gen: 0,
+            changed: None,
             queue: Default::default(),
             script: None,
         });
@@ -971,7 +1080,7 @@ impl App {
     fn subscription(&self) -> Subscription<Msg> {
         use iced::{event, mouse, window, Event};
         let tick = if self.plugins.progress.is_some() || self.plugins.catalog_loading || !self.connecting.is_empty() { iced::time::every(std::time::Duration::from_millis(150)).map(|_| Msg::Tick) } else { Subscription::none() };
-        let events = event::listen_with(|e, _, _| match e {
+        let events = event::listen_with(|e, status, _| match e {
             // Every move is recorded, but only a drag turns it into a message: each message rebuilds the whole
             // view (grid, tree, toolbar), which must not happen whenever the mouse merely passes over the window.
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -981,18 +1090,140 @@ impl App {
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::GlobalUp),
             Event::Window(window::Event::Resized(s)) | Event::Window(window::Event::Opened { size: s, .. }) => Some(Msg::Resized(s)),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => Some(Msg::Escape),
-            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F2), .. }) => Some(Msg::StartEdit),
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F2), .. }) => Some(Msg::EditKey),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "w" => Some(Msg::CloseActive),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "t" => Some(Msg::NewTab),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Msg::Mods(m)),
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F7), .. }) => Some(Msg::TogglePanel),
+            // The grid keys only act when no text box took the key.
+            Event::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) if status == event::Status::Ignored => match key {
+                keyboard::Key::Named(n) => {
+                    let ext = modifiers.shift();
+                    match n {
+                        Named::ArrowUp => Some(Msg::MoveSel(-1, 0, ext)),
+                        Named::ArrowDown => Some(Msg::MoveSel(1, 0, ext)),
+                        Named::ArrowLeft => Some(Msg::MoveSel(0, -1, ext)),
+                        Named::ArrowRight => Some(Msg::MoveSel(0, 1, ext)),
+                        Named::PageUp => Some(Msg::MoveSel(-20, 0, ext)),
+                        Named::PageDown => Some(Msg::MoveSel(20, 0, ext)),
+                        Named::Home if modifiers.command() => Some(Msg::MoveSel(-1_000_000, -1_000_000, ext)),
+                        Named::End if modifiers.command() => Some(Msg::MoveSel(1_000_000, 1_000_000, ext)),
+                        Named::Home => Some(Msg::MoveSel(0, -1_000_000, ext)),
+                        Named::End => Some(Msg::MoveSel(0, 1_000_000, ext)),
+                        Named::Delete => Some(Msg::NullSel), // stages NULL (Save writes it, Cancel drops it); deleting rows is the toolbar button or the cell menu
+                        Named::Enter | Named::F2 => Some(Msg::EditKey),
+                        _ => None,
+                    }
+                }
+                keyboard::Key::Character(c) if modifiers.command() && c.as_str() == "c" => Some(Msg::CopySel(CopyFmt::Tsv, modifiers.shift())),
+                keyboard::Key::Character(c) if modifiers.command() && c.as_str() == "a" => Some(Msg::SelectAll),
+                keyboard::Key::Character(c) if modifiers.command() && c.as_str() == "v" => Some(Msg::Paste),
+                _ => None,
+            },
             _ => None,
         });
         Subscription::batch([events, tick, iced::system::theme_changes().map(Msg::SystemTheme)])
+    }
+
+    /// Saves the active result to a file. With `all`, a table tab runs its filter again without the page limit.
+    fn export(&mut self, fmt: Fmt, all: bool) -> Task<Msg> {
+        let t = self.active_tab();
+        let Some(Ok(shown)) = t.result.clone() else { return Task::none() };
+        let (ext, name) = match fmt {
+            Fmt::Csv => ("csv", "results.csv"),
+            Fmt::Json => ("json", "results.json"),
+            Fmt::Tsv => ("tsv", "results.tsv"),
+            Fmt::Sql => ("sql", "results.sql"),
+            Fmt::Markdown => ("md", "results.md"),
+        };
+        let d = t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
+        let table = t.table.clone().unwrap_or_else(|| "results".to_string());
+        // The whole table, in the sort the user chose: asked of the database again, in the background.
+        let source = match (all, &t.table, t.session.as_deref().and_then(|s| self.session(s))) {
+            (true, Some(tb), Some(s)) => Some((s.conn.clone(), browse_table::sql_all(tb, d, &t.filter, t.order.as_ref().map(|(c, desc)| (c.as_str(), *desc))))),
+            _ => None,
+        };
+        self.status = if source.is_some() { "Exporting every row...".into() } else { "Exporting...".into() };
+        Task::perform(
+            async move {
+                let Some(f) = rfd::AsyncFileDialog::new().set_file_name(name).add_filter(ext, &[ext]).save_file().await else {
+                    return Ok(None);
+                };
+                let path = f.path().to_path_buf();
+                blocking(move || {
+                    let (rs, capped) = match source {
+                        Some((conn, sql)) => {
+                            let rs = with_conn(&conn, |c| c.execute(&sql, MAX_ROWS))?;
+                            let capped = rs.truncated;
+                            (rs, capped)
+                        }
+                        None => ((*shown).clone(), false),
+                    };
+                    let text = |f: CopyFmt| {
+                        let (rows, cols): (Vec<usize>, Vec<usize>) = ((0..rs.rows.len()).collect(), (0..rs.columns.len()).collect());
+                        data_tools::copy_text(&rs, &rows, &cols, f, true, Some((&table, d)))
+                    };
+                    let data = match fmt {
+                        Fmt::Csv => export_result::csv(&rs),
+                        Fmt::Json => export_result::json(&rs),
+                        Fmt::Tsv => text(CopyFmt::Tsv),
+                        Fmt::Sql => text(CopyFmt::Insert) + "\n",
+                        Fmt::Markdown => text(CopyFmt::Markdown) + "\n",
+                    };
+                    std::fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let note = if capped { format!(" (stopped at the {MAX_ROWS} row limit)") } else { String::new() };
+                    Ok(Some(format!("Exported {} row(s) to {}{note}", rs.rows.len(), path.display())))
+                })
+                .await
+            },
+            Msg::Exported,
+        )
+    }
+
+    /// True when keys and clipboard shortcuts belong to the data grid: no dialog, menu or other page on top.
+    fn grid_ready(&self) -> bool {
+        self.form.is_none() && self.er.is_none() && !self.plugins.open && !self.home && !self.settings && self.menu.is_none() && self.confirm.is_none()
+    }
+
+    /// Opens a table in a new tab, optionally already narrowed by a `WHERE` condition, and makes sure its
+    /// columns (editing, types) and the database's foreign keys (go to referenced row) are loading.
+    fn open_table(&mut self, sess: &str, table: &str, filter: &str) -> Task<Msg> {
+        if self.session(sess).is_none() {
+            return Task::none();
+        }
+        let d = self.dialect(sess);
+        let sql = browse_table::sql_filtered(table, d, filter, None);
+        let id = self.add_tab(table.to_string(), &sql, Some(sess.to_string()));
+        if let Some(t) = self.tab(id) {
+            t.table = Some(table.to_string());
+            t.filter = filter.to_string();
+            t.show_sql = false; // browsing a table: the grid gets the space, SQL is one click away
+        }
+        let mut tasks = vec![];
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
+            if !s.cols.contains_key(table) {
+                let (conn, s2, t2, t3) = (s.conn.clone(), sess.to_string(), table.to_string(), table.to_string());
+                tasks.push(Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t2))), move |r| Msg::ColumnsLoaded(s2.clone(), t3.clone(), r)));
+            }
+            if s.fks.is_none() {
+                s.fks = Some(vec![]); // set now so a second tab does not ask again while this one is loading
+                let (conn, s2) = (s.conn.clone(), sess.to_string());
+                tasks.push(Task::perform(blocking(move || with_conn(&conn, |c| c.foreign_keys())), move |r| Msg::FksLoaded(s2.clone(), r)));
+            }
+        }
+        tasks.push(self.run_in_tab(id, sql));
+        Task::batch(tasks)
     }
 
     /// Re-runs the tab's last SQL to show fresh data, but only when it is a read: a DML statement is
     /// never replayed (it would repeat its effect).
     fn rerun(&mut self, tab_id: u64) -> Task<Msg> {
         let sql = self.tab(tab_id).map(|t| t.sql.clone()).unwrap_or_default();
+        if let Some(t) = self.tab(tab_id) {
+            // The rows may have changed: an exact count taken before is stale (it also drives the pager).
+            t.total = None;
+            t.count_gen += 1;
+        }
         if sqlsplit::replayable(&sql) {
             self.run_in_tab(tab_id, sql)
         } else {
@@ -1086,7 +1317,7 @@ impl App {
             .and_then(|n| self.session(n))
             .map(|s| {
                 // Columns of tables already expanded, then every table name.
-                s.cols.values().flatten().map(|c| c.name.clone()).chain(s.tables.iter().map(|t| t.name.clone())).collect()
+                s.cols.values().flatten().map(|c| c.name.clone()).chain(tree::user_tables(&s.tables, &s.objects).map(|t| t.name.clone())).collect()
             })
             .unwrap_or_default();
         (pre.chars().count(), autocomplete::suggest(pre, dot, &idents))
@@ -1109,6 +1340,38 @@ impl App {
     /// session named `connection / database`.
     fn saved_of(&self, sess: &str) -> Option<&ConnectionConfig> {
         self.saved.iter().find(|c| c.name == sess).or_else(|| sess.split_once(" / ").and_then(|(b, _)| self.saved.iter().find(|c| c.name == b)))
+    }
+
+    /// Pick id used for a connection's logo and family: JDBC catalog drivers are `jdbc:<id>`, and an ODBC
+    /// connection is whatever database it was last seen to be, or what its connection string names.
+    fn pick(&self, c: &ConnectionConfig) -> String {
+        if c.driver == "odbc" {
+            let guess = c.options.get("connection_string").map(|s| odbc_guess(s));
+            if let Some(p) = self.products.get(&c.name).map(String::as_str).or(guess.flatten()) {
+                return format!("jdbc:{p}"); // the same ids as the catalog JDBC drivers, so logos and providers line up
+            }
+        }
+        // A custom JDBC URL shows the logo of its `jdbc:<product>:` prefix.
+        let url_product = c.options.get("url").filter(|_| c.driver == "jdbc" && jdbc_preset("jdbc", &c.options).is_none()).and_then(|u| u.strip_prefix("jdbc:")?.split(':').next());
+        match url_product {
+            Some(p) => format!("jdbc:{p}"),
+            None => providers::pick_of(&c.driver, &c.options),
+        }
+    }
+
+    /// Database family of a session (`postgres`, `sqlserver`...), whichever way it is reached.
+    fn flavor(&self, sess: &str) -> &'static str {
+        let Some(c) = self.saved_of(sess) else { return "other" };
+        match providers::provider_of(&self.pick(c)).map(|p| p.id) {
+            Some("sqlite") => "sqlite",
+            Some("postgres") => "postgres",
+            Some("mysql") => "mysql",
+            Some("sqlserver") => "sqlserver",
+            Some("oracle") => "oracle",
+            Some("clickhouse") => "clickhouse",
+            Some("db2") => "db2",
+            _ => "other",
+        }
     }
 
     fn dialect(&self, sess: &str) -> Dialect {

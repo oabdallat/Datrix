@@ -14,6 +14,13 @@
         "sha256": "2f3a0ee866119948102008107af6a8f4301cacb132975d1a4441895ca62f5713",
         "size": 13766998,
         "coords": "com.clickhouse:clickhouse-jdbc:0.11.2:all"
+      },
+      {
+        "file": "slf4j-api-2.0.17.jar",
+        "url": "https://repo1.maven.org/maven2/org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar",
+        "sha256": "7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832",
+        "size": 69908,
+        "coords": "org.slf4j:slf4j-api:2.0.17"
       }
     ],
     "license": "Apache-2.0",

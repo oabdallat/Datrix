@@ -590,6 +590,12 @@ pub fn row_bg(active: bool, over: bool, drop: bool) -> impl Fn(&Theme) -> contai
     }
 }
 
+/// Fill of a table-size bar in the sidebar.
+pub fn size_bar(t: &Theme) -> container::Style {
+    let k = tok(t);
+    container::Style { background: Some(iced::Color { a: 0.55, ..k.accent }.into()), border: Border { radius: Radius::from(2.0), ..Default::default() }, ..Default::default() }
+}
+
 /// The small "connected" badge on a connection's icon; its ring matches the sidebar so it cuts out.
 pub fn badge(t: &Theme) -> container::Style {
     let k = tok(t);
