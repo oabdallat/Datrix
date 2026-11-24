@@ -123,8 +123,9 @@ pub struct UiSettings {
 /// The window's normal (not maximized) rectangle in screen points, and whether it was maximized.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct WindowState {
-    pub x: f32,
-    pub y: f32,
+    /// Outer position; none: centered (the window was only ever seen maximized).
+    pub x: Option<f32>,
+    pub y: Option<f32>,
     pub width: f32,
     pub height: f32,
     pub maximized: bool,
@@ -344,7 +345,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("datrix-ui-test-{}", std::process::id()));
         let store = Store::new(dir.join("c.json"), Mem::default());
         assert!(store.ui_settings().dark, "dark by default");
-        let w = WindowState { x: 10.0, y: 20.0, width: 900.0, height: 600.0, maximized: true };
+        let w = WindowState { x: Some(10.0), y: Some(20.0), width: 900.0, height: 600.0, maximized: true };
         store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3, window: Some(w) }).unwrap();
         assert_eq!(store.ui_settings().window, Some(w));
         assert!(!store.ui_settings().dark);

@@ -83,31 +83,30 @@ impl App {
                     Box::new(Msg::WinCloseNow),
                 ))
             }
-            Msg::WinCloseNow => iced::window::oldest().and_then(iced::window::is_maximized).map(Msg::Closing),
-            Msg::Maxed(true) => {
-                // Keep the normal rectangle from before maximizing; only the flag changes.
-                if let Some(p) = &mut self.placement {
-                    p.maximized = true;
+            Msg::WinMoved => {
+                let s = self.win;
+                iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Placed(p, s, false))
+            }
+            // Close: the window's rectangle and state as it is now, then save and close.
+            Msg::WinCloseNow => {
+                let s = self.win;
+                iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Placed(p, s, true))
+            }
+            // Asked in this order (size when the event fired, then position, then maximized), a maximize at
+            // any point in between shows up in the last answer and the rectangle is not taken.
+            Msg::Placed(p, s, closing) => iced::window::oldest().and_then(iced::window::is_maximized).map(move |m| Msg::Track(p, s, m, closing)),
+            Msg::Track(p, s, maxed, closing) => {
+                if maxed {
+                    // Keep the normal rectangle from before maximizing (centered default if never seen).
+                    let d = Size::new(1180.0 * self.scale, 720.0 * self.scale);
+                    self.placement.get_or_insert(datrix_store::WindowState { x: None, y: None, width: d.width, height: d.height, maximized: true }).maximized = true;
+                } else if let Some(p) = p.filter(|p| p.x > -10_000.0 && s.width >= 1.0) {
+                    // (A minimized window reports 0x0 at (-32000, -32000): not a place to come back to.)
+                    self.placement = Some(datrix_store::WindowState { x: Some(p.x), y: Some(p.y), width: s.width * self.scale, height: s.height * self.scale, maximized: false });
                 }
-                Task::none()
-            }
-            Msg::Closing(true) => {
-                let _ = self.update(Msg::Maxed(true));
-                self.save_ui();
-                iced::window::oldest().and_then(iced::window::close)
-            }
-            Msg::Maxed(false) => iced::window::oldest().and_then(iced::window::position).map(Msg::Placed),
-            Msg::Placed(p) => {
-                // A minimized window reports 0x0 at (-32000, -32000): not a place to come back to.
-                if let Some(p) = p.filter(|p| p.x > -10_000.0 && self.win.width >= 1.0) {
-                    let (w, h) = (self.win.width * self.scale, self.win.height * self.scale);
-                    self.placement = Some(datrix_store::WindowState { x: p.x, y: p.y, width: w, height: h, maximized: false });
+                if !closing {
+                    return Task::none();
                 }
-                Task::none()
-            }
-            Msg::Closing(false) => iced::window::oldest().and_then(iced::window::position).map(Msg::ClosingAt),
-            Msg::ClosingAt(p) => {
-                let _ = self.update(Msg::Placed(p));
                 self.save_ui();
                 iced::window::oldest().and_then(iced::window::close)
             }
@@ -249,18 +248,16 @@ impl App {
             Msg::Resized(s) => {
                 self.win = s;
                 // Every resize while not maximized updates the rectangle to reopen at.
-                let track = iced::window::oldest().and_then(iced::window::is_maximized).map(Msg::Maxed);
+                let track = iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Placed(p, s, false));
                 if std::mem::replace(&mut self.fitted, true) {
                     return track;
                 }
                 let icon = iced::window::oldest().and_then(|id| iced::window::run(id, crate::set_big_icon)).discard();
-                if self.placement.is_some() {
-                    // A saved spot on a monitor that is gone would open the window out of sight.
-                    let rescue = iced::window::oldest().and_then(|id| iced::window::run(id, crate::on_screen).then(move |on| if on { Task::none() } else { iced::window::move_to(id, Point::new(40.0, 40.0)) }));
-                    return Task::batch([track, icon, rescue]);
-                }
-                // First run at Medium / Large: the default window can outgrow a laptop screen.
-                Task::batch([track, icon, iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor)])
+                // A saved spot on a monitor that is gone would open the window out of sight.
+                let rescue = iced::window::oldest().and_then(|id| iced::window::run(id, crate::on_screen).then(move |on| if on { Task::none() } else { iced::window::move_to(id, Point::new(40.0, 40.0)) }));
+                // The default (first run, Medium / Large) or a saved size can outgrow this screen.
+                let fit = iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor);
+                Task::batch([track, icon, rescue, fit])
             }
             Msg::Monitor(m) => match m {
                 // Both sizes are in UI units; 48 leaves room for a taskbar.

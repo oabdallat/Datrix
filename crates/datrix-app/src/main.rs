@@ -88,8 +88,17 @@ fn main() -> iced::Result {
     // Reopen where the window was last closed, like any desktop app (Windows leaves this to the app).
     let ui = Store::open_default().map(|s| s.ui_settings()).unwrap_or_default();
     let scale = ui_scale(ui.scale);
-    let (size, position, maximized) = match ui.window {
-        Some(w) => (Size::new(w.width / scale, w.height / scale), iced::window::Position::Specific(Point::new(w.x, w.y)), w.maximized),
+    // A hand-edited or damaged ui.json: drop non-finite values, keep the size above the minimum.
+    let finite = |w: &datrix_store::WindowState| [w.width, w.height, w.x.unwrap_or(0.0), w.y.unwrap_or(0.0)].iter().all(|v| v.is_finite());
+    let (size, position, maximized) = match ui.window.filter(finite) {
+        Some(w) => {
+            let size = Size::new((w.width / scale).max(MIN_W), (w.height / scale).max(MIN_H));
+            let position = match (w.x, w.y) {
+                (Some(x), Some(y)) => iced::window::Position::Specific(Point::new(x, y)),
+                _ => iced::window::Position::Centered,
+            };
+            (size, position, w.maximized)
+        }
         // The OS default spot can push the status bar under the taskbar.
         None => (Size::new(1180.0, 720.0), iced::window::Position::Centered, false),
     };
@@ -104,8 +113,7 @@ fn main() -> iced::Result {
             // iced multiplies these by the scale factor (the Size setting), so they stay in UI units.
             size,
             maximized,
-            // Small enough that Windows can snap the window to half of a 1366/1536-wide laptop screen, even at Large.
-            min_size: Some(Size::new(560.0, 400.0)),
+            min_size: Some(Size::new(MIN_W, MIN_H)),
             position,
             // The OS title bar: resize borders, Snap Layouts, Win+arrows. Close goes through `Msg::WinClose`.
             exit_on_close_request: false,
@@ -178,6 +186,10 @@ fn on_screen(_w: &dyn iced::window::Window) -> bool {
     // ponytail: other platforms trust the saved spot; their window managers mostly pull windows on-screen.
     true
 }
+
+/// Smallest window, in UI units: still snaps to half of a 1366/1536-wide laptop screen at Large.
+const MIN_W: f32 = 560.0;
+const MIN_H: f32 = 400.0;
 
 /// The Size setting as a usable iced scale factor.
 fn ui_scale(s: f32) -> f32 {
@@ -833,12 +845,12 @@ enum Msg {
     DisconnectNow(String),
     /// Quit without asking.
     WinCloseNow,
-    /// Window state arrived: maximized or not, then (when not) its outer position.
-    Maxed(bool),
-    Placed(Option<Point>),
-    /// Closing: the same two answers, then save and close.
-    Closing(bool),
-    ClosingAt(Option<Point>),
+    /// The window moved: its new spot is the one to reopen at (unless it moved because it was maximized).
+    WinMoved,
+    /// Window position for a size taken at that moment (`true`: then save and close).
+    Placed(Option<Point>, Size, bool),
+    /// ...and whether it is maximized.
+    Track(Option<Point>, Size, bool, bool),
     Rollback(String),
     TxDone(String, &'static str, Result<(), String>),
     CloseTab(u64),
@@ -1199,6 +1211,7 @@ impl App {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::GlobalUp),
             Event::Window(window::Event::Resized(s)) | Event::Window(window::Event::Opened { size: s, .. }) => Some(Msg::Resized(s)),
+            Event::Window(window::Event::Moved(_)) => Some(Msg::WinMoved),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => Some(Msg::Escape),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F2), .. }) => Some(Msg::EditKey),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "w" => Some(Msg::CloseActive),
@@ -1636,7 +1649,8 @@ impl App {
 
     /// Whether the cursor is inside the sidebar's scrolling connection list (not the header/footer).
     pub(crate) fn over_list(&self) -> bool {
-        self.cursor.x < self.side_w && self.cursor.y > 100.0 && self.cursor.y < self.win.height - 24.0 - 33.0
+        // Below the toolbar (36), the CONNECTIONS header and the filter box; above the footer (33) and status bar (24).
+        self.cursor.x < self.side_w && self.cursor.y > 66.0 && self.cursor.y < self.win.height - 24.0 - 33.0
     }
 
     fn save_layout(&mut self) {

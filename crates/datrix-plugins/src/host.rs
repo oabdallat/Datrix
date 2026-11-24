@@ -212,7 +212,7 @@ impl Driver for ProcessDriver {
         let (streams, browses) = (protocol >= STREAM_PROTOCOL, protocol >= OBJECTS_PROTOCOL);
         match reply {
             Response::Ok => Ok(Box::new(PluginConn { proc: p, streams, browses })),
-            Response::Err(e) => Err(Error::Connect(bare(e))),
+            Response::Err(e) => Err(Error::Connect(bare(e, "connection failed: "))),
             _ => Err(Error::Connect("unexpected reply from plugin".into())),
         }
     }
@@ -227,15 +227,16 @@ struct PluginConn {
 impl PluginConn {
     fn call(&mut self, r: Request) -> Result<Response> {
         match self.proc.call(&r).map_err(Error::Query)? {
-            Response::Err(e) => Err(Error::Query(bare(e))),
+            Response::Err(e) => Err(Error::Query(bare(e, "query failed: "))),
             ok => Ok(ok),
         }
     }
 }
 
-/// The plugin sends its error already formatted ("query failed: ..."); wrapping it again would say it twice.
-fn bare(e: String) -> String {
-    match ["query failed: ", "connection failed: "].iter().find_map(|p| e.strip_prefix(p)) {
+/// The plugin sends its error already formatted ("query failed: ..."); wrapping it in the same kind again
+/// would say it twice. Only that kind's prefix goes: a lost connection mid-query keeps "connection failed".
+fn bare(e: String, prefix: &str) -> String {
+    match e.strip_prefix(prefix) {
         Some(rest) => rest.to_string(),
         None => e,
     }
@@ -275,7 +276,7 @@ impl Connection for PluginConn {
                     write_frame(&mut self.proc.tx, &Request::Continue(go)).map_err(|e| io(format!("plugin unreachable: {e}")))?;
                 }
                 Response::End(e) => return Ok(e),
-                Response::Err(e) => return Err(Error::Query(bare(e))),
+                Response::Err(e) => return Err(Error::Query(bare(e, "query failed: "))),
                 _ => return unexpected(),
             }
         }
@@ -315,6 +316,13 @@ mod tests {
 
     fn hello(protocol: u32) -> Response {
         Response::Hello { protocol, id: "x".into(), name: "X".into(), fields: vec![] }
+    }
+
+    #[test]
+    fn bare_strips_only_its_own_kind() {
+        assert_eq!(bare("query failed: boom".into(), "query failed: "), "boom");
+        assert_eq!(bare("connection failed: reset".into(), "query failed: "), "connection failed: reset");
+        assert_eq!(Error::Query(bare("query failed: boom".into(), "query failed: ")).to_string(), "query failed: boom");
     }
 
     #[test]
