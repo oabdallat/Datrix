@@ -661,6 +661,8 @@ struct App {
     scale: f32,
     /// The first window size arrived and was checked against the screen.
     fitted: bool,
+    /// A connection picked while the active tab showed another one's table: the next new tab uses it.
+    wanted: Option<String>,
     settings: bool,
     /// Sidebar row under the mouse ("c:name" / "f:path"); its actions are only shown then.
     hover: Option<String>,
@@ -884,6 +886,8 @@ enum Msg {
     EditKey,
     /// Enter outside text boxes: continues the wizard's driver step, else edits the selected cell.
     EnterKey,
+    /// Tab / Shift+Tab outside the SQL editor: next / previous text box (dialogs, wizard, filters).
+    FocusNext(bool),
     /// Header click: none -> ascending -> descending -> none.
     SortCycle(usize),
     FindText(String),
@@ -951,6 +955,7 @@ impl App {
             accent: theme::Accent::from_key(&ui.look),
             scale: if ui.scale.is_finite() { ui.scale.clamp(0.75, 2.0) } else { 1.15 },
             fitted: false,
+            wanted: None,
             settings: false,
             hover: None,
             cursor: Point::ORIGIN,
@@ -1044,12 +1049,14 @@ impl App {
     /// Points a tab at a session. A tab showing a table keeps its session (its rows, keys and
     /// refresh SQL belong to it); any other tab drops its stale result when the session changes.
     fn bind_session(&mut self, tab: u64, name: &str) {
+        self.wanted = None;
         let Some(t) = self.tab(tab) else { return };
         if t.session.as_deref() == Some(name) {
             return;
         }
         if t.table.is_some() {
-            self.status = format!("This tab shows a table of {}; open a new tab to use {name}", t.session.as_deref().unwrap_or("another connection"));
+            self.status = format!("This tab shows a table of {}; a new tab (Ctrl+T) uses {name}", t.session.as_deref().unwrap_or("another connection"));
+            self.wanted = Some(name.to_string());
             return;
         }
         t.session = Some(name.to_string());
@@ -1165,6 +1172,7 @@ impl App {
                         Named::End => Some(Msg::MoveSel(0, 1_000_000, ext)),
                         Named::Delete => Some(Msg::NullSel), // stages NULL (Save writes it, Cancel drops it); deleting rows is the toolbar button or the cell menu
                         Named::Enter => Some(Msg::EnterKey),
+                        Named::Tab => Some(Msg::FocusNext(modifiers.shift())),
                         Named::F2 => Some(Msg::EditKey),
                         _ => None,
                     }

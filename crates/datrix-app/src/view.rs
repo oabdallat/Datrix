@@ -1451,6 +1451,8 @@ impl App {
         }
         let tab = self.active_tab();
         let has_sel = tab.editor.selection().is_some_and(|s| !s.trim().is_empty());
+        // A half-screen window (Snap) leaves too little room for every toolbar label.
+        let narrow = self.win.width - self.side_w < 640.0;
 
         // --- toolbar (36px): run buttons for queries, Data / Structure and the WHERE filter for tables
         let sql_toggle = tip(
@@ -1467,8 +1469,10 @@ impl App {
                 t = t
                     // Portion 4 against the spacer's 1, so the filter takes the room before the spacer does.
                     .push(container(filter).max_width(420).width(iced::Length::FillPortion(4)))
-                    .push(small(Ico::Refresh, "Refresh", Msg::Refresh, false))
-                    .push(tip(container(input("Find in rows", &tab.find).on_input(Msg::FindText).on_submit(Msg::FindNext)).width(150), "Enter jumps to the next cell containing this text (loaded rows)"));
+                    .push(small(Ico::Refresh, "Refresh", Msg::Refresh, false));
+                if !narrow {
+                    t = t.push(tip(container(input("Find in rows", &tab.find).on_input(Msg::FindText).on_submit(Msg::FindNext)).width(150), "Enter jumps to the next cell containing this text (loaded rows)"));
+                }
             }
             let t = t.push(Space::new().width(Fill)).push(sql_toggle);
             column![container(t).height(36).padding([0, 10]).width(Fill).align_y(Center).style(th::chrome), th::hline()].into()
@@ -1599,12 +1603,20 @@ impl App {
             if tab.can_more && !tab.running {
                 strip = strip.push(sbtn(Ico::Download, Tone::Ink, format!("Fetch more (+{ROW_LIMIT})"), Some(Msg::FetchMore), th::subtle)).push(Space::new().width(6));
             }
-            strip = strip
-                .push(tip(sbtn(Ico::Eye, Tone::Ink, "Value", Some(Msg::TogglePanel), if tab.panel { th::primary } else { th::subtle }), "Show the selected cell's whole value \u{b7} F7"))
-                .push(Space::new().width(6))
-                .push(tip(sbtn(Ico::Layers, Tone::Ink, "Record", Some(Msg::ToggleRecord), if tab.record { th::primary } else { th::subtle }), "Show one row as a form"))
-                .push(Space::new().width(6))
-                .push(tip(sbtn(Ico::Export, Tone::Ink, "Export", Some(Msg::MenuOpen(Target::Export)), th::subtle), "Save the rows as CSV, JSON, TSV, SQL or Markdown"));
+            strip = if narrow {
+                // 22px icon buttons: a snapped half-screen window has no room for the labelled ones.
+                strip
+                    .push(small(Ico::Eye, "Show the selected cell's whole value \u{b7} F7", Msg::TogglePanel, false))
+                    .push(small(Ico::Layers, "Show one row as a form", Msg::ToggleRecord, false))
+                    .push(small(Ico::Export, "Save the rows as CSV, JSON, TSV, SQL or Markdown", Msg::MenuOpen(Target::Export), false))
+            } else {
+                strip
+                    .push(tip(sbtn(Ico::Eye, Tone::Ink, "Value", Some(Msg::TogglePanel), if tab.panel { th::primary } else { th::subtle }), "Show the selected cell's whole value \u{b7} F7"))
+                    .push(Space::new().width(6))
+                    .push(tip(sbtn(Ico::Layers, Tone::Ink, "Record", Some(Msg::ToggleRecord), if tab.record { th::primary } else { th::subtle }), "Show one row as a form"))
+                    .push(Space::new().width(6))
+                    .push(tip(sbtn(Ico::Export, Tone::Ink, "Export", Some(Msg::MenuOpen(Target::Export)), th::subtle), "Save the rows as CSV, JSON, TSV, SQL or Markdown"))
+            };
         }
         let strip = column![container(strip).height(32).padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 }).width(Fill).align_y(Center).style(th::strip), th::hline()];
 

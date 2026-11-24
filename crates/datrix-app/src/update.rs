@@ -581,6 +581,9 @@ impl App {
             // Step 2 of the wizard has no text box: Enter (not F2) means Continue.
             Msg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::ConfirmDriver),
             Msg::EnterKey => self.update(Msg::EditKey),
+            // ponytail: iced's focus order is the whole widget tree, so Tab past a dialog's last box can reach
+            // one behind it; scope it to the top layer if that bites.
+            Msg::FocusNext(back) => if back { iced::widget::operation::focus_previous() } else { iced::widget::operation::focus_next() },
             Msg::EditKey if !self.grid_ready() => Task::none(),
             Msg::EditKey | Msg::StartEdit => {
                 let id = self.active;
@@ -775,7 +778,11 @@ impl App {
             }
             Msg::NewTab if !self.can_new_query() => Task::none(),
             Msg::NewTab => {
-                let sess = self.active_tab().session.clone();
+                let wanted = self.wanted.take().filter(|s| self.session(s).is_some());
+                if wanted.is_some() {
+                    self.status.clear(); // the "a new tab uses ..." hint is done
+                }
+                let sess = wanted.or_else(|| self.active_tab().session.clone());
                 let n = if self.home { 1 } else { self.tabs.len() + 1 };
                 self.add_tab(format!("Query {n}"), "", sess);
                 iced::widget::operation::focus(crate::view::EDITOR_ID)
