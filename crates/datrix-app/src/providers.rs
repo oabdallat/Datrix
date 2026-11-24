@@ -1,13 +1,14 @@
 //! Databases ("providers") and the ways Datrix can reach each one ("variants": native, JDBC, ODBC).
 //!
 //! Saved connections are unchanged: a variant is just a (driver, options) pair, written here as a
-//! *pick id* (`postgres`, `jdbc:postgresql`, `odbc`, `jdbc`).
+//! *pick id* (`postgres`, `jdbc:postgresql`, `odbc:sqlserver`, `odbc`, `jdbc`).
 
 use std::collections::BTreeMap;
 
 pub struct Variant {
     pub label: &'static str,
-    /// Pick id: a driver id, or `jdbc:<catalog id>` for a catalog JDBC driver.
+    /// Pick id: a driver id, `jdbc:<catalog id>` for a catalog JDBC driver, or `odbc:<provider id>` for a
+    /// system ODBC driver (offered only when one is installed, see [`visible`]).
     pub pick: &'static str,
     pub note: &'static str,
 }
@@ -15,7 +16,7 @@ pub struct Variant {
 pub struct Provider {
     pub id: &'static str,
     pub name: &'static str,
-    /// The first variant is the recommended one.
+    /// The first variant is the recommended one (see [`default_pick`] for the exception).
     pub variants: &'static [Variant],
 }
 
@@ -23,22 +24,32 @@ const fn v(label: &'static str, pick: &'static str, note: &'static str) -> Varia
     Variant { label, pick, note }
 }
 
+const ODBC: &str = "Installed system ODBC driver, no Java needed";
+
 pub const PROVIDERS: &[Provider] = &[
     Provider { id: "sqlite", name: "SQLite", variants: &[v("Native", "sqlite", "Built in")] },
     Provider {
         id: "postgres",
         name: "PostgreSQL",
-        variants: &[v("Native", "postgres", "Fastest, no Java needed"), v("JDBC", "jdbc:postgresql", "Official pgjdbc driver, needs Java")],
+        variants: &[v("Native", "postgres", "Fastest, no Java needed"), v("JDBC", "jdbc:postgresql", "Official pgjdbc driver, needs Java"), v("ODBC", "odbc:postgres", ODBC)],
     },
     Provider {
         id: "mysql",
         name: "MySQL / MariaDB",
-        variants: &[v("Native", "mysql", "Fastest, no Java needed"), v("JDBC", "jdbc:mariadb", "MariaDB Connector/J, needs Java")],
+        variants: &[v("Native", "mysql", "Fastest, no Java needed"), v("JDBC", "jdbc:mariadb", "MariaDB Connector/J, needs Java"), v("ODBC", "odbc:mysql", ODBC)],
     },
-    Provider { id: "sqlserver", name: "SQL Server", variants: &[v("JDBC", "jdbc:sqlserver", "Microsoft JDBC driver, needs Java")] },
-    Provider { id: "oracle", name: "Oracle", variants: &[v("JDBC", "jdbc:oracle", "Oracle JDBC driver, needs Java")] },
-    Provider { id: "clickhouse", name: "ClickHouse", variants: &[v("JDBC", "jdbc:clickhouse", "ClickHouse JDBC driver, needs Java")] },
-    Provider { id: "db2", name: "IBM Db2", variants: &[v("JDBC", "jdbc:db2", "IBM JDBC driver, needs Java")] },
+    Provider {
+        id: "sqlserver",
+        name: "SQL Server",
+        variants: &[v("JDBC", "jdbc:sqlserver", "Microsoft JDBC driver, needs Java"), v("ODBC", "odbc:sqlserver", "Microsoft ODBC driver, no Java needed")],
+    },
+    Provider { id: "oracle", name: "Oracle", variants: &[v("JDBC", "jdbc:oracle", "Oracle JDBC driver, needs Java"), v("ODBC", "odbc:oracle", ODBC)] },
+    Provider {
+        id: "clickhouse",
+        name: "ClickHouse",
+        variants: &[v("JDBC", "jdbc:clickhouse", "ClickHouse JDBC driver, needs Java"), v("ODBC", "odbc:clickhouse", ODBC)],
+    },
+    Provider { id: "db2", name: "IBM Db2", variants: &[v("JDBC", "jdbc:db2", "IBM JDBC driver, needs Java"), v("ODBC", "odbc:db2", ODBC)] },
     Provider {
         id: "other",
         name: "Other (ODBC / JDBC)",
@@ -67,22 +78,131 @@ pub fn provider_of(pick: &str) -> Option<&'static Provider> {
 
 /// A provider id (as shown on a tile) becomes its recommended pick; any other id is already a pick.
 pub fn default_pick(id: &str) -> String {
-    PROVIDERS.iter().find(|p| p.id == id).map_or_else(|| id.to_string(), |p| p.variants[0].pick.to_string())
+    PROVIDERS.iter().find(|p| p.id == id).map_or_else(|| id.to_string(), |p| recommended(p, odbc_drivers()).to_string())
 }
 
-/// `jdbc:oracle` is the generic JDBC plugin with `jdbc_driver=oracle`.
-pub fn split_pick(pick: &str) -> (String, Option<String>) {
-    match pick.strip_prefix("jdbc:") {
-        Some(p) => ("jdbc".into(), Some(p.into())),
-        None => (pick.into(), None),
+/// The first variant, except SQL Server with Microsoft's current "ODBC Driver N" installed: that is
+/// Microsoft's own native driver and needs no Java. Windows' built-in legacy "SQL Server" driver is not.
+fn recommended(p: &Provider, installed: &[String]) -> &'static str {
+    if p.id == "sqlserver" && pick_odbc_driver("sqlserver", installed).is_some_and(|d| d.starts_with("ODBC Driver")) {
+        return "odbc:sqlserver";
     }
+    p.variants[0].pick
+}
+
+/// Variants worth showing: an `odbc:<provider>` one only when a matching driver is installed (or it is
+/// what the connection already uses).
+pub fn visible<'a>(p: &'a Provider, cur_pick: &'a str) -> impl Iterator<Item = &'a Variant> {
+    p.variants.iter().filter(move |v| v.pick == cur_pick || v.pick.strip_prefix("odbc:").is_none_or(|id| odbc_driver(id).is_some()))
+}
+
+/// Driver id of a pick, plus the option that selects its preset: `jdbc:oracle` is the generic JDBC plugin
+/// with `jdbc_driver=oracle`, `odbc:sqlserver` the ODBC plugin with `odbc_provider=sqlserver`.
+pub fn split_pick(pick: &str) -> (String, Option<(&'static str, String)>) {
+    if let Some(p) = pick.strip_prefix("jdbc:") {
+        return ("jdbc".into(), Some(("jdbc_driver", p.into())));
+    }
+    if let Some(p) = pick.strip_prefix("odbc:") {
+        return ("odbc".into(), Some(("odbc_provider", p.into())));
+    }
+    (pick.into(), None)
 }
 
 /// The pick id of a saved connection.
 pub fn pick_of(driver: &str, options: &BTreeMap<String, String>) -> String {
-    match (driver, options.get("jdbc_driver").filter(|s| !s.is_empty())) {
-        ("jdbc", Some(p)) => format!("jdbc:{p}"),
-        _ => driver.to_string(),
+    let key = match driver {
+        "jdbc" => "jdbc_driver",
+        "odbc" => "odbc_provider",
+        _ => return driver.to_string(),
+    };
+    match options.get(key).filter(|s| !s.is_empty()) {
+        Some(p) => format!("{driver}:{p}"),
+        None => driver.to_string(),
+    }
+}
+
+/// Best installed ODBC driver for a provider: Unicode builds and Microsoft's "ODBC Driver N for SQL Server"
+/// (newest N) win over ANSI and legacy ones ("SQL Server", "SQL Server Native Client 11.0").
+pub fn pick_odbc_driver<'a>(provider: &str, installed: &'a [String]) -> Option<&'a str> {
+    let words: &[&str] = match provider {
+        "postgres" => &["postgres"],
+        "mysql" => &["mysql", "mariadb"],
+        "sqlserver" => &["sql server"],
+        "oracle" => &["oracle"],
+        "clickhouse" => &["clickhouse"],
+        "db2" => &["db2"],
+        _ => &[],
+    };
+    installed
+        .iter()
+        .filter(|n| words.iter().any(|w| n.to_ascii_lowercase().contains(w)))
+        .max_by_key(|n| {
+            let l = n.to_ascii_lowercase();
+            (l.contains("unicode") || l.starts_with("odbc driver"), !l.contains("ansi"), n.as_str())
+        })
+        .map(String::as_str)
+}
+
+/// Installed system ODBC driver to use for a provider.
+pub fn odbc_driver(provider: &str) -> Option<&'static str> {
+    pick_odbc_driver(provider, odbc_drivers())
+}
+
+/// ODBC drivers registered with the OS driver manager.
+// ponytail: read once per run; a driver installed while Datrix is open shows after a restart.
+pub fn odbc_drivers() -> &'static [String] {
+    static D: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    D.get_or_init(read_odbc_drivers)
+}
+
+#[cfg(windows)]
+fn read_odbc_drivers() -> Vec<String> {
+    use std::os::windows::process::CommandExt;
+    // The driver manager's list, the same one SQLDrivers reads: `<name>    REG_SZ    Installed` per driver.
+    let out = std::process::Command::new("reg")
+        .args(["query", r"HKLM\SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .output();
+    let Ok(out) = out else { return vec![] };
+    String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_once("REG_SZ")).map(|(n, _)| n.trim().to_string()).filter(|n| !n.is_empty()).collect()
+}
+
+#[cfg(not(windows))]
+fn read_odbc_drivers() -> Vec<String> {
+    // unixODBC / iODBC: every `[section]` of odbcinst.ini but `[ODBC]` is a driver.
+    let dirs = std::env::var("ODBCSYSINI").into_iter().chain(["/etc", "/usr/local/etc", "/opt/homebrew/etc"].map(String::from));
+    let mut names: Vec<String> = dirs
+        .filter_map(|d| std::fs::read_to_string(format!("{d}/odbcinst.ini")).ok())
+        .flat_map(|s| s.lines().filter_map(|l| l.trim().strip_prefix('[')?.strip_suffix(']').map(String::from)).collect::<Vec<_>>())
+        .filter(|n| !n.eq_ignore_ascii_case("ODBC") && !n.eq_ignore_ascii_case("ODBC Drivers"))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Standard port and database of a provider, for a fresh ODBC connection string.
+pub fn odbc_defaults(provider: &str) -> (&'static str, &'static str) {
+    match provider {
+        "postgres" => ("5432", "postgres"),
+        "mysql" => ("3306", ""),
+        "sqlserver" => ("1433", "master"),
+        "oracle" => ("1521", "FREEPDB1"),
+        "clickhouse" => ("8123", "default"),
+        "db2" => ("50000", ""),
+        _ => ("", ""),
+    }
+}
+
+/// Starting connection string for a provider's ODBC driver; each driver names its keys differently.
+pub fn odbc_conn_string(provider: &str, driver: &str, host: &str, port: &str, db: &str) -> String {
+    let d = format!("Driver={{{driver}}};");
+    match provider {
+        "sqlserver" => format!("{d}Server={host},{port};Database={db};"),
+        "oracle" => format!("{d}DBQ={host}:{port}/{db};"),
+        "db2" => format!("{d}Hostname={host};Port={port};Database={db};Protocol=TCPIP;"),
+        "clickhouse" => format!("{d}Host={host};Port={port};Database={db};"),
+        _ => format!("{d}Server={host};Port={port};Database={db};"),
     }
 }
 
@@ -135,11 +255,43 @@ mod tests {
         assert_eq!(default_pick("oracle"), "jdbc:oracle");
         assert_eq!(default_pick("postgres"), "postgres");
         assert_eq!(default_pick("jdbc:oracle"), "jdbc:oracle");
-        assert_eq!(split_pick("jdbc:oracle"), ("jdbc".into(), Some("oracle".into())));
+        assert_eq!(split_pick("jdbc:oracle"), ("jdbc".into(), Some(("jdbc_driver", "oracle".into()))));
+        assert_eq!(split_pick("odbc:sqlserver"), ("odbc".into(), Some(("odbc_provider", "sqlserver".into()))));
         assert_eq!(split_pick("mysql"), ("mysql".into(), None));
         let o: BTreeMap<_, _> = [("jdbc_driver".to_string(), "mariadb".to_string())].into();
         assert_eq!(pick_of("jdbc", &o), "jdbc:mariadb");
+        let o: BTreeMap<_, _> = [("odbc_provider".to_string(), "sqlserver".to_string())].into();
+        assert_eq!(pick_of("odbc", &o), "odbc:sqlserver");
+        assert_eq!(pick_of("odbc", &BTreeMap::new()), "odbc");
         assert_eq!(provider_of("jdbc:mariadb").unwrap().id, "mysql");
+        assert_eq!(provider_of("odbc:sqlserver").unwrap().id, "sqlserver");
         assert_eq!(provider_of("jdbc").unwrap().id, "other");
+        assert_eq!(provider_of("odbc").unwrap().id, "other");
+    }
+
+    /// Microsoft's newest driver beats legacy ones, Unicode beats ANSI, and no driver matches another database.
+    #[test]
+    fn odbc_driver_choice() {
+        let n = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let i = n(&[
+            "SQL Server",
+            "SQL Server Native Client 11.0",
+            "ODBC Driver 17 for SQL Server",
+            "ODBC Driver 18 for SQL Server",
+            "PostgreSQL ANSI(x64)",
+            "PostgreSQL Unicode(x64)",
+            "MySQL ODBC 8.0 ANSI Driver",
+            "MySQL ODBC 8.0 Unicode Driver",
+        ]);
+        assert_eq!(pick_odbc_driver("sqlserver", &i), Some("ODBC Driver 18 for SQL Server"));
+        assert_eq!(pick_odbc_driver("postgres", &i), Some("PostgreSQL Unicode(x64)"));
+        assert_eq!(pick_odbc_driver("mysql", &i), Some("MySQL ODBC 8.0 Unicode Driver"));
+        assert_eq!(pick_odbc_driver("oracle", &i), None);
+        assert_eq!(pick_odbc_driver("sqlserver", &n(&["SQL Server"])), Some("SQL Server"));
+        let ss = PROVIDERS.iter().find(|p| p.id == "sqlserver").unwrap();
+        assert_eq!(recommended(ss, &i), "odbc:sqlserver");
+        assert_eq!(recommended(ss, &n(&["PostgreSQL Unicode(x64)"])), "jdbc:sqlserver");
+        assert_eq!(recommended(ss, &n(&["SQL Server"])), "jdbc:sqlserver");
+        assert_eq!(odbc_conn_string("sqlserver", "ODBC Driver 18 for SQL Server", "h", "1433", "master"), "Driver={ODBC Driver 18 for SQL Server};Server=h,1433;Database=master;");
     }
 }

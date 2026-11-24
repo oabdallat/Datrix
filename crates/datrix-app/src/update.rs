@@ -1219,6 +1219,14 @@ impl App {
                 {
                     values.insert("port".into(), p.clone());
                 }
+                // Into a provider's ODBC variant: the typed server details go into its connection string.
+                if let (Some(p), Some(d)) = (values.get("odbc_provider").cloned(), values.get("odbc_provider").and_then(|p| crate::providers::odbc_driver(p)))
+                    && let Some(host) = old_values.get("host").filter(|h| !h.is_empty())
+                {
+                    let (def_port, def_db) = crate::providers::odbc_defaults(&p);
+                    let get = |k: &str, def: &str| old_values.get(k).filter(|v| !v.is_empty()).cloned().unwrap_or_else(|| def.to_string());
+                    values.insert("connection_string".into(), crate::providers::odbc_conn_string(&p, d, host, &get("port", def_port), &get("database", def_db)));
+                }
                 let missing = self.driver_missing(&driver, &values);
                 if let Some(f) = &mut self.form {
                     f.driver = driver;

@@ -1169,7 +1169,7 @@ impl App {
     /// A pick id (`postgres`, `jdbc:oracle`) whose driver or jars are not installed.
     fn pick_missing(&self, pick: &str) -> bool {
         let (d, p) = providers::split_pick(pick);
-        let o: BTreeMap<String, String> = p.map(|p| ("jdbc_driver".to_string(), p)).into_iter().collect();
+        let o: BTreeMap<String, String> = p.map(|(k, v)| (k.to_string(), v)).into_iter().collect();
         self.driver_missing(&d, &o)
     }
 
@@ -1177,14 +1177,21 @@ impl App {
     fn pick_defaults(&self, pick: &str) -> (String, BTreeMap<String, String>) {
         let (driver, preset) = providers::split_pick(pick);
         let mut defaults: BTreeMap<String, String> = BTreeMap::new();
-        if let Some(p) = &preset {
-            defaults.insert("jdbc_driver".into(), p.clone());
+        if let Some((k, v)) = &preset {
+            defaults.insert(k.to_string(), v.clone());
         }
         for f in self.fields_for(&driver, &defaults) {
             defaults.insert(f.key.to_string(), f.default.to_string());
         }
+        // A provider's ODBC variant starts from a connection string naming its installed driver.
+        if let Some(("odbc_provider", p)) = preset.as_ref().map(|(k, v)| (*k, v.as_str()))
+            && let Some(d) = providers::odbc_driver(p)
+        {
+            let (port, db) = providers::odbc_defaults(p);
+            defaults.insert("connection_string".into(), providers::odbc_conn_string(p, d, "localhost", port, db));
+        }
         // The catalog's port when it is loaded, else the built-in table, so the field is never blank.
-        if let Some(p) = preset.as_deref() {
+        if let Some(p) = preset.as_ref().filter(|(k, _)| *k == "jdbc_driver").map(|(_, v)| v.as_str()) {
             let port = self.jdbc_def(p).map(|d| d.default_port.clone()).filter(|s| !s.is_empty()).or_else(|| providers::jdbc_default_port(p).map(String::from));
             if let Some(port) = port {
                 defaults.insert("port".into(), port);
