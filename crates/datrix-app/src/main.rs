@@ -908,7 +908,7 @@ impl App {
             dark: ui.dark,
             mode: ThemeMode::from_key(&ui.mode),
             accent: theme::Accent::from_key(&ui.look),
-            scale: if ui.scale.is_finite() { ui.scale.clamp(0.75, 2.0) } else { 1.0 },
+            scale: if ui.scale.is_finite() { ui.scale.clamp(0.75, 2.0) } else { 1.15 },
             fitted: false,
             settings: false,
             hover: None,

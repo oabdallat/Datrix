@@ -114,13 +114,13 @@ pub struct UiSettings {
     pub mode: String,
     /// Accent identity: "amber", "cobalt" or "coral".
     pub look: String,
-    /// UI zoom: 1.0 small (the original size), 1.15 medium, 1.3 large.
+    /// UI zoom: 1.0 small (the original size), 1.15 medium (default), 1.3 large.
     pub scale: f32,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.0 }
+        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.15 }
     }
 }
 
