@@ -25,8 +25,8 @@ pub(crate) fn run_one(conn: &mut dyn Connection, d: Dialect, sql: &str) -> Resul
     tracing::debug!(%sql, "single-row write");
     match conn.execute(sql, 1)?.affected {
         Some(1) | None => Ok(()),
-        // A ClickHouse mutation reports no row count; `ensure_one_row` checked the key beforehand.
-        Some(_) if d == Dialect::ClickHouse => Ok(()),
+        // A ClickHouse mutation reports 0 rows; `ensure_one_row` checked the key beforehand.
+        Some(0) if d == Dialect::ClickHouse => Ok(()),
         Some(n) => Err(format!("expected to change 1 row, changed {n}").into()),
     }
 }

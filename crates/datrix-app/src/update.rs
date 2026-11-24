@@ -578,8 +578,9 @@ impl App {
                 }
                 Task::none()
             }
-            // Step 2 of the wizard has no text box: Enter means Continue.
-            Msg::EditKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::ConfirmDriver),
+            // Step 2 of the wizard has no text box: Enter (not F2) means Continue.
+            Msg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::ConfirmDriver),
+            Msg::EnterKey => self.update(Msg::EditKey),
             Msg::EditKey if !self.grid_ready() => Task::none(),
             Msg::EditKey | Msg::StartEdit => {
                 let id = self.active;

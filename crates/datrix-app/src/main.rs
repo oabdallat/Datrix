@@ -843,6 +843,8 @@ enum Msg {
     Counted(u64, u32, Result<u64, String>),
     /// Enter / F2 in the grid: edit the selected cell unless a dialog or page is on top.
     EditKey,
+    /// Enter outside text boxes: continues the wizard's driver step, else edits the selected cell.
+    EnterKey,
     /// Header click: none -> ascending -> descending -> none.
     SortCycle(usize),
     FindText(String),
@@ -1123,7 +1125,8 @@ impl App {
                         Named::Home => Some(Msg::MoveSel(0, -1_000_000, ext)),
                         Named::End => Some(Msg::MoveSel(0, 1_000_000, ext)),
                         Named::Delete => Some(Msg::NullSel), // stages NULL (Save writes it, Cancel drops it); deleting rows is the toolbar button or the cell menu
-                        Named::Enter | Named::F2 => Some(Msg::EditKey),
+                        Named::Enter => Some(Msg::EnterKey),
+                        Named::F2 => Some(Msg::EditKey),
                         _ => None,
                     }
                 }
