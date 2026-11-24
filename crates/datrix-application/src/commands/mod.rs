@@ -21,10 +21,12 @@ pub(crate) fn ensure_one_row(conn: &mut dyn Connection, d: Dialect, table: &str,
 }
 
 /// Runs a write that must touch exactly one row.
-pub(crate) fn run_one(conn: &mut dyn Connection, sql: &str) -> Result<()> {
+pub(crate) fn run_one(conn: &mut dyn Connection, d: Dialect, sql: &str) -> Result<()> {
     tracing::debug!(%sql, "single-row write");
     match conn.execute(sql, 1)?.affected {
         Some(1) | None => Ok(()),
+        // A ClickHouse mutation reports no row count; `ensure_one_row` checked the key beforehand.
+        Some(_) if d == Dialect::ClickHouse => Ok(()),
         Some(n) => Err(format!("expected to change 1 row, changed {n}").into()),
     }
 }

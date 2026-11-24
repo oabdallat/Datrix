@@ -212,7 +212,7 @@ impl Driver for ProcessDriver {
         let (streams, browses) = (protocol >= STREAM_PROTOCOL, protocol >= OBJECTS_PROTOCOL);
         match reply {
             Response::Ok => Ok(Box::new(PluginConn { proc: p, streams, browses })),
-            Response::Err(e) => Err(Error::Connect(e)),
+            Response::Err(e) => Err(Error::Connect(bare(e))),
             _ => Err(Error::Connect("unexpected reply from plugin".into())),
         }
     }
@@ -227,9 +227,17 @@ struct PluginConn {
 impl PluginConn {
     fn call(&mut self, r: Request) -> Result<Response> {
         match self.proc.call(&r).map_err(Error::Query)? {
-            Response::Err(e) => Err(Error::Query(e)),
+            Response::Err(e) => Err(Error::Query(bare(e))),
             ok => Ok(ok),
         }
+    }
+}
+
+/// The plugin sends its error already formatted ("query failed: ..."); wrapping it again would say it twice.
+fn bare(e: String) -> String {
+    match ["query failed: ", "connection failed: "].iter().find_map(|p| e.strip_prefix(p)) {
+        Some(rest) => rest.to_string(),
+        None => e,
     }
 }
 
@@ -267,7 +275,7 @@ impl Connection for PluginConn {
                     write_frame(&mut self.proc.tx, &Request::Continue(go)).map_err(|e| io(format!("plugin unreachable: {e}")))?;
                 }
                 Response::End(e) => return Ok(e),
-                Response::Err(e) => return Err(Error::Query(e)),
+                Response::Err(e) => return Err(Error::Query(bare(e))),
                 _ => return unexpected(),
             }
         }

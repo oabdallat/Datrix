@@ -114,11 +114,13 @@ pub struct UiSettings {
     pub mode: String,
     /// Accent identity: "amber", "cobalt" or "coral".
     pub look: String,
+    /// UI zoom: 1.0 small (the original size), 1.15 medium, 1.3 large.
+    pub scale: f32,
 }
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { dark: true, mode: "system".into(), look: "amber".into() }
+        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.0 }
     }
 }
 
@@ -330,9 +332,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("datrix-ui-test-{}", std::process::id()));
         let store = Store::new(dir.join("c.json"), Mem::default());
         assert!(store.ui_settings().dark, "dark by default");
-        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into() }).unwrap();
+        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3 }).unwrap();
         assert!(!store.ui_settings().dark);
         assert_eq!(store.ui_settings().look, "coral");
+        assert_eq!(store.ui_settings().scale, 1.3);
         let _ = std::fs::remove_dir_all(dir);
     }
 

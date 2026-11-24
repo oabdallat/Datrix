@@ -5,13 +5,13 @@ use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet};
 
 pub fn sql(table: &str, rows: &ResultSet, pks: &[&str], row: usize, d: Dialect) -> Result<String> {
-    Ok(format!("DELETE FROM {} WHERE {}", d.quote_table(table), where_pk(rows, pks, row, d)?))
+    Ok(d.delete(&d.quote_table(table), &where_pk(rows, pks, row, d)?))
 }
 
 pub fn execute(conn: &mut dyn Connection, d: Dialect, table: &str, rows: &ResultSet, pks: &[&str], row: usize) -> Result<()> {
     let sql = sql(table, rows, pks, row, d)?;
     ensure_one_row(conn, d, table, &where_pk(rows, pks, row, d)?)?;
-    run_one(conn, &sql)
+    run_one(conn, d, &sql)
 }
 
 #[cfg(test)]

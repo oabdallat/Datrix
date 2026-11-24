@@ -82,11 +82,15 @@ fn main() -> iced::Result {
         .title("Datrix")
         .theme(|a: &App| theme::theme(a.accent, a.dark))
         .subscription(App::subscription)
+        .scale_factor(|a: &App| a.scale)
         .antialiasing(true)
         .default_font(theme::ui())
         .window(iced::window::Settings {
+            // iced multiplies these by the scale factor (the Size setting), so they stay in UI units.
             size: Size::new(1180.0, 720.0),
             min_size: Some(Size::new(900.0, 560.0)),
+            // The OS default spot can push the status bar under the taskbar.
+            position: iced::window::Position::Centered,
             decorations: false,
             icon: iced::window::icon::from_rgba(include_bytes!("../assets/brand/icon-64.rgba").to_vec(), 64, 64).ok(),
             ..Default::default()
@@ -611,6 +615,10 @@ struct App {
     dark: bool,
     mode: ThemeMode,
     accent: theme::Accent,
+    /// UI zoom (iced scale factor) from the Size setting.
+    scale: f32,
+    /// The first window size arrived and was checked against the screen.
+    fitted: bool,
     settings: bool,
     /// Sidebar row under the mouse ("c:name" / "f:path"); its actions are only shown then.
     hover: Option<String>,
@@ -670,6 +678,8 @@ enum Msg {
     FormSaveConnect,
     ToggleTheme,
     SetAccent(theme::Accent),
+    SetScale(f32),
+    Monitor(Option<Size>),
     SetMode(ThemeMode),
     SystemTheme(iced::theme::Mode),
     ShowSettings,
@@ -898,6 +908,8 @@ impl App {
             dark: ui.dark,
             mode: ThemeMode::from_key(&ui.mode),
             accent: theme::Accent::from_key(&ui.look),
+            scale: if ui.scale.is_finite() { ui.scale.clamp(0.75, 2.0) } else { 1.0 },
+            fitted: false,
             settings: false,
             hover: None,
             cursor: Point::ORIGIN,

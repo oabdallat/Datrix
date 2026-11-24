@@ -18,13 +18,13 @@ pub struct EditCell<'a> {
 pub fn sql(c: &EditCell, d: Dialect) -> Result<String> {
     let col = c.rows.columns.get(c.col).ok_or("column is out of range")?;
     let val = c.new.map_or("NULL".to_string(), |v| d.quote_str(v));
-    Ok(format!("UPDATE {} SET {} = {val} WHERE {}", d.quote_table(c.table), d.quote_ident(col), where_pk(c.rows, c.pks, c.row, d)?))
+    Ok(d.update(&d.quote_table(c.table), &format!("{} = {val}", d.quote_ident(col)), &where_pk(c.rows, c.pks, c.row, d)?))
 }
 
 pub fn execute(conn: &mut dyn Connection, d: Dialect, c: &EditCell) -> Result<()> {
     let sql = sql(c, d)?;
     ensure_one_row(conn, d, c.table, &where_pk(c.rows, c.pks, c.row, d)?)?;
-    run_one(conn, &sql)
+    run_one(conn, d, &sql)
 }
 
 #[cfg(test)]

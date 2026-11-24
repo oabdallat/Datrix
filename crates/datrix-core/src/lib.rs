@@ -154,6 +154,9 @@ pub enum Dialect {
     SqlServer,
     /// `FETCH FIRST n ROWS ONLY` / `OFFSET n ROWS`, statements without a trailing `;` (Oracle 12c+, DB2).
     Fetch,
+    /// Double-quoted identifiers, backslash escapes inside strings, and row changes are
+    /// `ALTER TABLE .. UPDATE / DELETE` mutations (ClickHouse).
+    ClickHouse,
 }
 
 impl Dialect {
@@ -176,6 +179,8 @@ impl Dialect {
             Some(Dialect::Fetch)
         } else if b.contains("postgres") {
             Some(Dialect::Postgres)
+        } else if b.contains("clickhouse") {
+            Some(Dialect::ClickHouse)
         } else if b.contains("sqlite") {
             Some(Dialect::Ansi)
         } else {
@@ -189,6 +194,7 @@ impl Dialect {
             "sqlserver" => Dialect::SqlServer,
             "oracle" | "db2" => Dialect::Fetch,
             "postgresql" | "postgres" => Dialect::Postgres,
+            "clickhouse" => Dialect::ClickHouse,
             _ => Dialect::Ansi,
         }
     }
@@ -217,6 +223,22 @@ impl Dialect {
         match self {
             Dialect::MySql => format!("`{}`", s.replace('`', "``")),
             Dialect::Ansi | Dialect::Postgres | Dialect::SqlServer | Dialect::Fetch => format!("\"{}\"", s.replace('"', "\"\"")),
+            // Backslash escapes inside quoted names too.
+            Dialect::ClickHouse => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\"\"")),
+        }
+    }
+    /// `UPDATE t SET .. WHERE ..`; on ClickHouse a mutation that has finished when the statement returns.
+    pub fn update(self, table: &str, set: &str, wh: &str) -> String {
+        match self {
+            Dialect::ClickHouse => format!("ALTER TABLE {table} UPDATE {set} WHERE {wh} SETTINGS mutations_sync = 2"),
+            _ => format!("UPDATE {table} SET {set} WHERE {wh}"),
+        }
+    }
+    /// `DELETE FROM t WHERE ..`; on ClickHouse a mutation that has finished when the statement returns.
+    pub fn delete(self, table: &str, wh: &str) -> String {
+        match self {
+            Dialect::ClickHouse => format!("ALTER TABLE {table} DELETE WHERE {wh} SETTINGS mutations_sync = 2"),
+            _ => format!("DELETE FROM {table} WHERE {wh}"),
         }
     }
     /// `schema.table` is quoted part by part.
@@ -225,7 +247,7 @@ impl Dialect {
     }
     pub fn quote_str(self, s: &str) -> String {
         let s = s.replace('\'', "''");
-        let s = if self == Dialect::MySql { s.replace('\\', "\\\\") } else { s };
+        let s = if matches!(self, Dialect::MySql | Dialect::ClickHouse) { s.replace('\\', "\\\\") } else { s };
         // SQL Server reads a plain literal as varchar and turns characters outside the code page into `?`.
         // (Oracle/DB2 convert through the database character set; left plain until verified on a server.)
         let national = self == Dialect::SqlServer && !s.is_ascii();
@@ -473,6 +495,19 @@ mod tests {
     }
 
     #[test]
+    fn clickhouse_escapes_backslashes_and_mutates() {
+        let d = Dialect::ClickHouse;
+        assert_eq!(Dialect::for_jdbc("clickhouse"), d);
+        assert_eq!(Dialect::from_server("ClickHouse"), Some(d));
+        // `\'` ends nothing in ClickHouse unless the backslash itself is escaped.
+        assert_eq!(d.quote_str("a\\' OR 1=1 --"), "'a\\\\'' OR 1=1 --'");
+        assert_eq!(d.quote_ident("a\\b\"c"), "\"a\\\\b\"\"c\"");
+        assert_eq!(d.update("t", "a = 1", "id = 2"), "ALTER TABLE t UPDATE a = 1 WHERE id = 2 SETTINGS mutations_sync = 2");
+        assert_eq!(d.delete("t", "id = 2"), "ALTER TABLE t DELETE WHERE id = 2 SETTINGS mutations_sync = 2");
+        assert_eq!(Dialect::Ansi.update("t", "a = 1", "id = 2"), "UPDATE t SET a = 1 WHERE id = 2");
+    }
+
+    #[test]
     fn dialects_quote_differently() {
         assert_eq!(Dialect::Ansi.quote_table("a.b\"c"), "\"a\".\"b\"\"c\"");
         assert_eq!(Dialect::MySql.quote_table("a.b"), "`a`.`b`");
@@ -495,7 +530,7 @@ mod tests {
         assert_eq!(Dialect::from_server("PostgreSQL 17"), Some(Dialect::Postgres));
         assert_eq!(Dialect::for_driver("postgres"), Dialect::Postgres);
         assert_eq!(Dialect::from_server("whatever"), None);
-        assert_eq!([Dialect::for_jdbc("mariadb"), Dialect::for_jdbc("sqlserver"), Dialect::for_jdbc("oracle"), Dialect::for_jdbc("clickhouse")], [Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::Ansi]);
+        assert_eq!([Dialect::for_jdbc("mariadb"), Dialect::for_jdbc("sqlserver"), Dialect::for_jdbc("oracle"), Dialect::for_jdbc("clickhouse")], [Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::ClickHouse]);
         assert_eq!(Dialect::Ansi.limited("FROM t", 5), "SELECT * FROM t LIMIT 5;");
         assert_eq!(Dialect::SqlServer.limited("FROM t", 5), "SELECT TOP 5 * FROM t");
         assert_eq!(Dialect::Fetch.limited("FROM t", 5), "SELECT * FROM t FETCH FIRST 5 ROWS ONLY");

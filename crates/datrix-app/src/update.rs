@@ -4,7 +4,7 @@ use crate::*;
 
 impl App {
     fn save_ui(&mut self) {
-        let s = datrix_store::UiSettings { dark: self.dark, mode: self.mode.key().into(), look: self.accent.key().into() };
+        let s = datrix_store::UiSettings { dark: self.dark, mode: self.mode.key().into(), look: self.accent.key().into(), scale: self.scale };
         if let Some(Err(e)) = self.store.as_ref().map(|st| st.save_ui_settings(&s)) {
             self.status = format!("Could not save the appearance: {e}");
         }
@@ -123,7 +123,11 @@ impl App {
                 }
                 if twice { self.update(Msg::PickDriver(id)) } else { Task::none() }
             }
-            Msg::ContinueDriver => match self.form.as_ref().and_then(|f| f.ui.sel.clone()) {
+            // The picked tile if the search still shows it, else the first match.
+            Msg::ContinueDriver => match self.form.as_ref().and_then(|f| {
+                let shown = self.pick_shown(f);
+                f.ui.sel.clone().filter(|s| shown.iter().any(|o| &o.0 == s)).or_else(|| shown.into_iter().next().map(|o| o.0))
+            }) {
                 Some(id) => self.update(Msg::PickDriver(id)),
                 None => Task::none(),
             },
@@ -162,6 +166,13 @@ impl App {
                     self.apply_dark(m == iced::theme::Mode::Dark);
                     self.save_ui();
                 }
+                Task::none()
+            }
+            Msg::SetScale(z) => {
+                // No Resized event follows a scale change: the same window now holds fewer (or more) UI units.
+                self.win = self.win * (self.scale / z);
+                self.scale = z;
+                self.save_ui();
                 Task::none()
             }
             Msg::SetAccent(l) => {
@@ -213,8 +224,17 @@ impl App {
             }
             Msg::Resized(s) => {
                 self.win = s;
-                Task::none()
+                if std::mem::replace(&mut self.fitted, true) {
+                    return Task::none();
+                }
+                // At Medium / Large the default window can outgrow a laptop screen: check once at startup.
+                iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor)
             }
+            Msg::Monitor(m) => match m {
+                // Both sizes are in UI units; 48 leaves room for a taskbar.
+                Some(m) if self.win.width > m.width || self.win.height > m.height - 48.0 => iced::window::oldest().and_then(|id| iced::window::maximize(id, true)),
+                _ => Task::none(),
+            },
             Msg::Escape => {
                 if self.menu.is_none() && self.confirm.is_none() {
                     // Esc closes the topmost dialog.
@@ -558,6 +578,8 @@ impl App {
                 }
                 Task::none()
             }
+            // Step 2 of the wizard has no text box: Enter means Continue.
+            Msg::EditKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::ConfirmDriver),
             Msg::EditKey if !self.grid_ready() => Task::none(),
             Msg::EditKey | Msg::StartEdit => {
                 let id = self.active;
@@ -755,7 +777,7 @@ impl App {
                 let sess = self.active_tab().session.clone();
                 let n = if self.home { 1 } else { self.tabs.len() + 1 };
                 self.add_tab(format!("Query {n}"), "", sess);
-                Task::none()
+                iced::widget::operation::focus(crate::view::EDITOR_ID)
             }
             Msg::CloseTab(id) => {
                 let Some(pos) = self.tabs.iter().position(|t| t.id == id) else { return Task::none() };
@@ -1505,6 +1527,7 @@ impl App {
                     self.status = "Column list not loaded yet".into();
                 } else if let Some(t) = self.tab(id) {
                     t.inserting = Some(names.into_iter().map(|n| (n, String::new())).collect());
+                    return iced::widget::operation::focus(crate::view::INSERT_FIRST);
                 }
                 Task::none()
             }
