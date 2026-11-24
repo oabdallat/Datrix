@@ -41,7 +41,7 @@ pub const PROVIDERS: &[Provider] = &[
     Provider { id: "db2", name: "IBM Db2", variants: &[v("JDBC", "jdbc:db2", "IBM JDBC driver, needs Java")] },
     Provider {
         id: "other",
-        name: "Other (ODBC / custom JDBC)",
+        name: "Other (ODBC / JDBC)",
         variants: &[v("ODBC", "odbc", "Any database with an ODBC driver"), v("JDBC jar", "jdbc", "Point Datrix at a JDBC jar, needs Java")],
     },
 ];

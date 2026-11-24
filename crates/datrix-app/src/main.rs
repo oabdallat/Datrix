@@ -73,21 +73,50 @@ impl std::fmt::Debug for Hold {
 }
 
 fn main() -> iced::Result {
+    // iced asks wgpu for the high-performance GPU, which wakes a laptop's discrete GPU (battery) and makes
+    // the NVIDIA overlay treat Datrix as a game. A database client draws fine on the integrated one;
+    // `WGPU_POWER_PREF=high` still picks the discrete GPU.
+    if std::env::var_os("WGPU_POWER_PREF").is_none() {
+        // SAFETY: first thing in main, before any other thread exists.
+        unsafe { std::env::set_var("WGPU_POWER_PREF", "low") };
+    }
     // Logs go to stderr; `DATRIX_LOG=debug` (or `datrix_application=debug`) turns them up.
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("DATRIX_LOG").unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
+    // Reopen where the window was last closed, like any desktop app (Windows leaves this to the app).
+    let ui = Store::open_default().map(|s| s.ui_settings()).unwrap_or_default();
+    let scale = ui_scale(ui.scale);
+    // A hand-edited or damaged ui.json: drop non-finite values, keep the size above the minimum.
+    let finite = |w: &datrix_store::WindowState| [w.width, w.height, w.x.unwrap_or(0.0), w.y.unwrap_or(0.0)].iter().all(|v| v.is_finite());
+    let (size, position, maximized) = match ui.window.filter(finite) {
+        Some(w) => {
+            let size = Size::new((w.width / scale).max(MIN_W), (w.height / scale).max(MIN_H));
+            let position = match (w.x, w.y) {
+                (Some(x), Some(y)) => iced::window::Position::Specific(Point::new(x, y)),
+                _ => iced::window::Position::Centered,
+            };
+            (size, position, w.maximized)
+        }
+        // The OS default spot can push the status bar under the taskbar.
+        None => (Size::new(1180.0, 720.0), iced::window::Position::Centered, false),
+    };
     let mut app = iced::application(|| (App::new(), iced::system::theme().map(Msg::SystemTheme)), App::update, App::view)
-        .title("Datrix")
+        .title(App::title)
         .theme(|a: &App| theme::theme(a.accent, a.dark))
         .subscription(App::subscription)
+        .scale_factor(|a: &App| a.scale)
         .antialiasing(true)
         .default_font(theme::ui())
         .window(iced::window::Settings {
-            size: Size::new(1180.0, 720.0),
-            min_size: Some(Size::new(900.0, 560.0)),
-            decorations: false,
+            // iced multiplies these by the scale factor (the Size setting), so they stay in UI units.
+            size,
+            maximized,
+            min_size: Some(Size::new(MIN_W, MIN_H)),
+            position,
+            // The OS title bar: resize borders, Snap Layouts, Win+arrows. Close goes through `Msg::WinClose`.
+            exit_on_close_request: false,
             icon: iced::window::icon::from_rgba(include_bytes!("../assets/brand/icon-64.rgba").to_vec(), 64, 64).ok(),
             ..Default::default()
         });
@@ -95,6 +124,76 @@ fn main() -> iced::Result {
         app = app.font(f);
     }
     app.run()
+}
+
+/// winit gives the window only a small icon (title bar). The taskbar and Alt-Tab ask for the big one,
+/// find none and show Windows' generic app icon, so hand them the exe's embedded icon (build.rs, id 1).
+/// The taskbar reads the icon once when its button appears and ignores WM_SETICON afterwards; setting
+/// the (unchanged) title makes it redraw the button.
+fn set_big_icon(_w: &dyn iced::window::Window) {
+    #[cfg(windows)]
+    {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn LoadImageW(inst: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+            fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            fn GetWindowTextW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+            fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> isize;
+        }
+        const IMAGE_ICON: u32 = 1;
+        const LR_DEFAULTSIZE: u32 = 0x40;
+        const WM_SETICON: u32 = 0x80;
+        const ICON_BIG: usize = 1;
+        let Ok(h) = _w.window_handle() else { return };
+        let RawWindowHandle::Win32(h) = h.as_raw() else { return };
+        // SAFETY: plain Win32 calls on our own window; resource id 1 is passed as MAKEINTRESOURCE(1).
+        unsafe {
+            let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+            if icon != 0 {
+                let hwnd = h.hwnd.get();
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon);
+                let mut title = [0u16; 512];
+                if GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) > 0 {
+                    SetWindowTextW(hwnd, title.as_ptr());
+                }
+            }
+        }
+    }
+}
+
+/// Is any part of the window on a monitor? (A saved position can point at one that was unplugged.)
+fn on_screen(_w: &dyn iced::window::Window) -> bool {
+    #[cfg(windows)]
+    {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn MonitorFromWindow(hwnd: isize, flags: u32) -> isize;
+        }
+        const MONITOR_DEFAULTTONULL: u32 = 0;
+        if let Ok(h) = _w.window_handle()
+            && let RawWindowHandle::Win32(h) = h.as_raw()
+        {
+            // SAFETY: a read-only query on our own window.
+            return unsafe { MonitorFromWindow(h.hwnd.get(), MONITOR_DEFAULTTONULL) } != 0;
+        }
+    }
+    // ponytail: other platforms trust the saved spot; their window managers mostly pull windows on-screen.
+    true
+}
+
+/// Smallest window, in UI units: still snaps to half of a 1366/1536-wide laptop screen at Large.
+const MIN_W: f32 = 560.0;
+const MIN_H: f32 = 400.0;
+
+/// The Size setting as a usable iced scale factor.
+fn ui_scale(s: f32) -> f32 {
+    if s.is_finite() { s.clamp(0.75, 2.0) } else { 1.15 }
 }
 
 /// A drag (splitter, sidebar edge, column, sidebar row) is in progress and needs every mouse move.
@@ -611,6 +710,14 @@ struct App {
     dark: bool,
     mode: ThemeMode,
     accent: theme::Accent,
+    /// UI zoom (iced scale factor) from the Size setting.
+    scale: f32,
+    /// The first window size arrived and was checked against the screen.
+    fitted: bool,
+    /// The window's normal rectangle (screen points) and maximized flag, saved on close.
+    placement: Option<datrix_store::WindowState>,
+    /// A connection picked while the active tab showed another one's table: the next new tab uses it.
+    wanted: Option<String>,
     settings: bool,
     /// Sidebar row under the mouse ("c:name" / "f:path"); its actions are only shown then.
     hover: Option<String>,
@@ -654,9 +761,6 @@ enum Msg {
     ApplyFilter,
     Refresh,
     Filter(String),
-    WinDrag,
-    WinMin,
-    WinMax,
     WinClose,
     SplitStart,
     ResTab(ResTab),
@@ -670,6 +774,8 @@ enum Msg {
     FormSaveConnect,
     ToggleTheme,
     SetAccent(theme::Accent),
+    SetScale(f32),
+    Monitor(Option<Size>),
     SetMode(ThemeMode),
     SystemTheme(iced::theme::Mode),
     ShowSettings,
@@ -739,6 +845,12 @@ enum Msg {
     DisconnectNow(String),
     /// Quit without asking.
     WinCloseNow,
+    /// The window moved: its new spot is the one to reopen at (unless it moved because it was maximized).
+    WinMoved,
+    /// Window position for a size taken at that moment (`true`: then save and close).
+    Placed(Option<Point>, Size, bool),
+    /// ...and whether it is maximized.
+    Track(Option<Point>, Size, bool, bool),
     Rollback(String),
     TxDone(String, &'static str, Result<(), String>),
     CloseTab(u64),
@@ -833,6 +945,10 @@ enum Msg {
     Counted(u64, u32, Result<u64, String>),
     /// Enter / F2 in the grid: edit the selected cell unless a dialog or page is on top.
     EditKey,
+    /// Enter outside text boxes: continues the wizard's driver step, else edits the selected cell.
+    EnterKey,
+    /// Tab / Shift+Tab outside the SQL editor: next / previous text box (dialogs, wizard, filters).
+    FocusNext(bool),
     /// Header click: none -> ascending -> descending -> none.
     SortCycle(usize),
     FindText(String),
@@ -898,6 +1014,10 @@ impl App {
             dark: ui.dark,
             mode: ThemeMode::from_key(&ui.mode),
             accent: theme::Accent::from_key(&ui.look),
+            scale: ui_scale(ui.scale),
+            fitted: false,
+            wanted: None,
+            placement: ui.window,
             settings: false,
             hover: None,
             cursor: Point::ORIGIN,
@@ -991,12 +1111,14 @@ impl App {
     /// Points a tab at a session. A tab showing a table keeps its session (its rows, keys and
     /// refresh SQL belong to it); any other tab drops its stale result when the session changes.
     fn bind_session(&mut self, tab: u64, name: &str) {
+        self.wanted = None;
         let Some(t) = self.tab(tab) else { return };
         if t.session.as_deref() == Some(name) {
             return;
         }
         if t.table.is_some() {
-            self.status = format!("This tab shows a table of {}; open a new tab to use {name}", t.session.as_deref().unwrap_or("another connection"));
+            self.status = format!("This tab shows a table of {}; a new tab (Ctrl+T) uses {name}", t.session.as_deref().unwrap_or("another connection"));
+            self.wanted = Some(name.to_string());
             return;
         }
         t.session = Some(name.to_string());
@@ -1089,6 +1211,7 @@ impl App {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::GlobalUp),
             Event::Window(window::Event::Resized(s)) | Event::Window(window::Event::Opened { size: s, .. }) => Some(Msg::Resized(s)),
+            Event::Window(window::Event::Moved(_)) => Some(Msg::WinMoved),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => Some(Msg::Escape),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::F2), .. }) => Some(Msg::EditKey),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && c.as_str() == "w" => Some(Msg::CloseActive),
@@ -1111,7 +1234,9 @@ impl App {
                         Named::Home => Some(Msg::MoveSel(0, -1_000_000, ext)),
                         Named::End => Some(Msg::MoveSel(0, 1_000_000, ext)),
                         Named::Delete => Some(Msg::NullSel), // stages NULL (Save writes it, Cancel drops it); deleting rows is the toolbar button or the cell menu
-                        Named::Enter | Named::F2 => Some(Msg::EditKey),
+                        Named::Enter => Some(Msg::EnterKey),
+                        Named::Tab => Some(Msg::FocusNext(modifiers.shift())),
+                        Named::F2 => Some(Msg::EditKey),
                         _ => None,
                     }
                 }
@@ -1122,7 +1247,7 @@ impl App {
             },
             _ => None,
         });
-        Subscription::batch([events, tick, iced::system::theme_changes().map(Msg::SystemTheme)])
+        Subscription::batch([events, tick, iced::system::theme_changes().map(Msg::SystemTheme), iced::window::close_requests().map(|_| Msg::WinClose)])
     }
 
     /// Saves the active result to a file. With `all`, a table tab runs its filter again without the page limit.
@@ -1524,7 +1649,8 @@ impl App {
 
     /// Whether the cursor is inside the sidebar's scrolling connection list (not the header/footer).
     pub(crate) fn over_list(&self) -> bool {
-        self.cursor.x < self.side_w && self.cursor.y > 100.0 && self.cursor.y < self.win.height - 24.0 - 33.0
+        // Below the toolbar (36), the CONNECTIONS header and the filter box; above the footer (33) and status bar (24).
+        self.cursor.x < self.side_w && self.cursor.y > 66.0 && self.cursor.y < self.win.height - 24.0 - 33.0
     }
 
     fn save_layout(&mut self) {

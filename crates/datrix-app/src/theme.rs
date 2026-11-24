@@ -14,7 +14,6 @@ pub const R_TILE: f32 = 6.0; // driver tiles, table frames
 pub const R_DLG: f32 = 8.0; // dialogs and the window
 
 // Chrome metrics (px).
-pub const TITLE_H: f32 = 34.0;
 pub const STATUS_H: f32 = 24.0;
 pub const TAB_H: f32 = 34.0;
 pub const ROW: f32 = 24.0;
@@ -392,18 +391,6 @@ pub fn cell(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style 
     }
 }
 
-/// Window buttons in the title bar; `close` turns red on hover.
-pub fn win_btn(close: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
-    move |t, st| {
-        let k = tok(t);
-        match (hot(st), close) {
-            (true, true) => flat(Some(hex(0xc42b1c)), Color::WHITE, rounded(0.0)),
-            (true, false) => flat(Some(k.hover), k.ink, rounded(0.0)),
-            _ => flat(None, k.dim, rounded(0.0)),
-        }
-    }
-}
-
 /// Driver tile (step 1) and settings swatches: bordered, accent border + selection fill when chosen.
 pub fn choice(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, st| {
@@ -473,12 +460,6 @@ pub fn panel(t: &Theme) -> container::Style {
 pub fn tip_box(t: &Theme) -> container::Style {
     let k = tok(t);
     container::Style { background: Some(k.dialog.into()), text_color: Some(k.ink), border: bordered(k.line, R), ..Default::default() }
-}
-
-/// Breadcrumb pill in the title bar.
-pub fn pill(t: &Theme) -> container::Style {
-    let k = tok(t);
-    container::Style { background: Some(k.input.into()), border: bordered(k.line, 5.0), ..Default::default() }
 }
 
 /// 1px divider line (use with a fixed width or height of 1).

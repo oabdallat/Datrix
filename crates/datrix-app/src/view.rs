@@ -1,6 +1,6 @@
 //! View half of the Elm loop: pure functions from state to widgets.
 
-use crate::icons::{brand_mark, icon, logo, spinner, Ico, Tone};
+use crate::icons::{icon, logo, spinner, Ico, Tone};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::*;
@@ -28,6 +28,12 @@ pub(crate) fn small<'a>(i: Ico, tip: &'static str, m: Msg, danger: bool) -> El<'
 /// 24px toolbar button with a leading icon.
 pub(crate) fn sbtn<'a>(i: Ico, tone: Tone, label: impl text::IntoFragment<'a>, m: Option<Msg>, style: fn(&Theme, button::Status) -> button::Style) -> button::Button<'a, Msg> {
     button(row![icon(i, 14.0, tone), text(label).size(12.5)].spacing(6).align_y(Center)).on_press_maybe(m).padding([4, 10]).style(style)
+}
+
+/// A connection name in a toolbar: one line, cut at `max` instead of wrapping when a half-screen
+/// window runs out of room.
+fn one_line<'a>(t: iced::widget::Text<'a, Theme>, max: f32) -> El<'a> {
+    container(t.wrapping(text::Wrapping::None)).max_width(max).clip(true).into()
 }
 
 /// A small hint bubble under a control.
@@ -69,6 +75,12 @@ fn notice<'a>(m: impl text::IntoFragment<'a>, good: bool) -> El<'a> {
 }
 
 /// 24px input (toolbars, sidebar filter).
+/// First field of the New row dialog, focused when it opens.
+pub(crate) const INSERT_FIRST: &str = "datrix-insert-first";
+
+/// The SQL editor, focused when a query tab opens.
+pub(crate) const EDITOR_ID: &str = "datrix-sql-editor";
+
 pub(crate) fn input<'a>(placeholder: &str, value: &str) -> text_input::TextInput<'a, Msg> {
     text_input(placeholder, value).padding([4, 8]).size(12).font(th::ui()).style(th::input)
 }
@@ -207,61 +219,22 @@ fn monogram<'a>(driver: &str, live: bool) -> El<'a> {
 
 impl App {
     /// Custom title bar: logo, breadcrumb pill, window buttons. Dragging it moves the window.
-    pub(crate) fn titlebar(&self) -> El<'_> {
+    /// Window title: the active connection and table with its host, as the old custom title bar showed them.
+    pub(crate) fn title(&self) -> String {
         let t = self.active_tab();
-        let sess = if self.home { None } else { t.session.as_deref() };
-        let mut crumb = String::new();
-        if let Some(s) = sess {
-            crumb.push_str(s);
-            if let Some(tb) = &t.table {
-                crumb.push_str(" / ");
-                crumb.push_str(tb);
+        let Some(s) = (if self.home { None } else { t.session.as_deref() }) else { return "Datrix".into() };
+        let mut title = s.to_string();
+        if let Some(tb) = &t.table {
+            title = format!("{tb} \u{b7} {title}");
+        }
+        if let Some(c) = self.saved_of(s) {
+            match (c.options.get("host"), c.options.get("port")) {
+                (Some(h), Some(p)) if !h.is_empty() && !p.is_empty() => title.push_str(&format!(" ({h}:{p})")),
+                (Some(h), _) if !h.is_empty() => title.push_str(&format!(" ({h})")),
+                _ => {}
             }
         }
-        let hostport = sess
-            .and_then(|s| self.saved_of(s))
-            .map(|c| match (c.options.get("host"), c.options.get("port")) {
-                (Some(h), Some(p)) if !h.is_empty() && !p.is_empty() => format!("{h}:{p}"),
-                (Some(h), _) if !h.is_empty() => h.clone(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
-        let pill = container(
-            row![
-                container(Space::new()).width(7).height(7).style(th::dot(sess.is_some())),
-                text(crumb).size(11.5).style(th::t_dim).wrapping(text::Wrapping::None),
-                Space::new().width(Fill),
-                text(hostport).size(11.5).style(th::t_faint).wrapping(text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Center),
-        )
-        .padding([0, 10])
-        .height(22)
-        .width(Length::Fixed(380.0))
-        .align_y(Center)
-        .style(th::pill);
-        let left = container(
-            row![brand_mark(18.0), text("Datrix").size(12.5).font(th::semibold())]
-                .spacing(8)
-                .align_y(Center),
-        )
-        .width(self.side_w)
-        .height(Fill)
-        .padding([0, 12])
-        .align_y(Center);
-        let wbtn = |i: Ico, m: Msg, close: bool| button(container(icon(i, 13.0, Tone::Dim)).center(Fill)).on_press(m).width(46).height(Fill).padding(0).style(th::win_btn(close));
-        let bar = row![
-            left,
-            // The pill (connection / table, host) only shows when connected; the toolbar says "Not connected".
-            container(if sess.is_some() { Element::from(pill) } else { Space::new().into() }).width(Fill).center_x(Fill).center_y(Fill),
-            wbtn(Ico::Minus, Msg::WinMin, false),
-            wbtn(Ico::Maximize, Msg::WinMax, false),
-            wbtn(Ico::Close, Msg::WinClose, true),
-        ]
-        .align_y(Center);
-        let bar = mouse_area(container(bar).height(th::TITLE_H).width(Fill).style(th::chrome)).on_press(Msg::WinDrag).on_double_click(Msg::WinMax);
-        column![bar, th::hline()].into()
+        format!("{title} \u{2014} Datrix")
     }
 
     /// DBeaver-style main toolbar: connection and script actions, transaction control, the active connection.
@@ -270,31 +243,37 @@ impl App {
         let live = sess.as_ref().and_then(|s| self.session(s));
         let (manual, pending) = live.map_or((false, false), |s| (s.manual, s.pending));
         let div = || container(Space::new()).width(1).height(16).style(th::divider);
+        // A half-screen window (Snap): icon-only buttons (the tooltips still name them).
+        let narrow = self.win.width < 900.0;
+        let label = |l: &'static str| if narrow { "" } else { l };
         let mut t = row![
-            tip(sbtn(Ico::Plus, Tone::Ink, "Connection", Some(Msg::NewConn), th::ghost), "New connection"),
-            tip(sbtn(Ico::Script, Tone::Ink, "SQL", self.can_new_query().then_some(Msg::NewTab), th::ghost), "New SQL script \u{b7} Ctrl+T"),
+            tip(sbtn(Ico::Plus, Tone::Ink, label("Connection"), Some(Msg::NewConn), th::ghost), "New connection"),
+            tip(sbtn(Ico::Script, Tone::Ink, label("SQL"), self.can_new_query().then_some(Msg::NewTab), th::ghost), "New SQL script \u{b7} Ctrl+T"),
             div(),
         ]
         .spacing(4)
         .align_y(Center);
         if let Some(s) = &sess {
-            t = t
-                .push(tip(sbtn(Ico::Check, Tone::Ok, "Commit", pending.then(|| Msg::Commit(s.clone())), th::ghost), "Commit the open transaction"))
-                .push(tip(sbtn(Ico::Undo, Tone::Warn, "Rollback", pending.then(|| Msg::Rollback(s.clone())), th::ghost), "Roll back the open transaction"))
-                .push(tip(
-                    segmented(&[(false, "Auto"), (true, "Manual")], manual, {
-                        let s = s.clone();
-                        move |m| Msg::TxMode(s.clone(), m)
-                    }),
-                    "Auto: every statement commits. Manual: statements stay in a transaction until Commit or Rollback",
-                ));
-            if pending {
-                t = t.push(text("Transaction open").size(11.5).style(th::t_warn));
+            // ClickHouse has no transactions: Commit / Rollback / Manual would only fail there.
+            if self.dialect(s) != Dialect::ClickHouse {
+                t = t
+                    .push(tip(sbtn(Ico::Check, Tone::Ok, label("Commit"), pending.then(|| Msg::Commit(s.clone())), th::ghost), "Commit the open transaction"))
+                    .push(tip(sbtn(Ico::Undo, Tone::Warn, label("Rollback"), pending.then(|| Msg::Rollback(s.clone())), th::ghost), "Roll back the open transaction"))
+                    .push(tip(
+                        segmented(&[(false, "Auto"), (true, "Manual")], manual, {
+                            let s = s.clone();
+                            move |m| Msg::TxMode(s.clone(), m)
+                        }),
+                        "Auto: every statement commits. Manual: statements stay in a transaction until Commit or Rollback",
+                    ));
+                if pending {
+                    t = t.push(text("Transaction open").size(11.5).style(th::t_warn));
+                }
+                t = t.push(div());
             }
             t = t
-                .push(div())
                 .push(container(Space::new()).width(7).height(7).style(th::dot(true)))
-                .push(text(s.clone()).size(12).style(th::t_dim))
+                .push(one_line(text(s.clone()).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 }))
                 .push(small(Ico::Refresh, "Refresh the schema", Msg::RefreshConn(s.clone()), false))
                 .push(small(Ico::Er, "ER diagram", Msg::ShowEr(s.clone()), false))
                 .push(small(Ico::Unplug, "Disconnect", Msg::Disconnect(s.clone()), true));
@@ -633,6 +612,8 @@ impl App {
             col = col.push(
                 mouse_area(tree_row(b, self.picked.as_deref() == Some(key.as_str()), hot, false))
                     .on_press(Msg::ClickTable(s.name.clone(), t.name.clone()))
+                    // The two presses toggle the column list twice (no net change); the double click opens the data.
+                    .on_double_click(Msg::OpenTable(s.name.clone(), t.name.clone()))
                     .on_right_press(Msg::MenuOpen(Target::Table(s.name.clone(), t.name.clone())))
                     .on_enter(Msg::Hover(key.clone()))
                     .on_exit(Msg::HoverOff(key))
@@ -661,7 +642,8 @@ impl App {
     }
 
     /// Wizard step 1: choose the kind of database. Nothing is downloaded here.
-    fn pick_view<'a>(&'a self, f: &'a Form) -> El<'a> {
+    /// The step-1 tiles after the search box and kind filter: (id, name, installed, status line).
+    pub(crate) fn pick_shown(&self, f: &Form) -> Vec<(String, String, bool, String)> {
         let catalog = self.plugins.catalog.as_ref().and_then(|c| c.as_ref().ok());
         // (id, name, installed, status line): one tile per database; its drivers are chosen on the next step.
         let mut opts: Vec<(String, String, bool, String)> = providers::PROVIDERS
@@ -694,10 +676,12 @@ impl App {
             }
         }
         let needle = f.ui.search.trim().to_lowercase();
-        let shown: Vec<&(String, String, bool, String)> = opts
-            .iter()
-            .filter(|o| (needle.is_empty() || o.1.to_lowercase().contains(&needle)) && (f.ui.kind == DriverKind::All || driver_kind(&o.0) == f.ui.kind))
-            .collect();
+        opts.retain(|o| (needle.is_empty() || o.1.to_lowercase().contains(&needle)) && (f.ui.kind == DriverKind::All || driver_kind(&o.0) == f.ui.kind));
+        opts
+    }
+
+    fn pick_view<'a>(&'a self, f: &'a Form) -> El<'a> {
+        let shown = self.pick_shown(f);
 
         let tile = |o: &(String, String, bool, String)| -> El<'a> {
             let on = f.ui.sel.as_deref() == Some(o.0.as_str());
@@ -754,7 +738,8 @@ impl App {
             text("Not listed? Use ODBC, or point Datrix at a JDBC jar.").size(11.5).style(th::t_faint),
             Space::new().width(Fill),
             dbtn("Cancel", Some(Msg::FormCancel), th::subtle),
-            dbtn("Continue", f.ui.sel.as_ref().map(|_| Msg::ContinueDriver), th::primary),
+            // With nothing picked, Continue (and Enter in the search box) takes the first match.
+            dbtn("Continue", (!shown.is_empty()).then_some(Msg::ContinueDriver), th::primary),
         ]
         .spacing(8)
         .align_y(Center);
@@ -890,7 +875,9 @@ impl App {
                         let hint = match (&f.pw_note, f.clear_pw) {
                             (Some(n), _) => n.clone(),
                             (None, true) => "Password will be removed on Save".to_string(),
-                            _ => "Stored in the system keychain; blank keeps it".to_string(),
+                            // Only a saved connection has a password to keep.
+                            _ if f.original.is_some() => "Stored in the system keychain; blank keeps it".to_string(),
+                            _ => "Stored in the system keychain".to_string(),
                         };
                         let mut r = row![field, text(hint).size(11.5).style(th::t_faint)].spacing(10).align_y(Center);
                         if f.original.is_some() && !f.clear_pw {
@@ -909,8 +896,21 @@ impl App {
                         d => d,
                     };
                     let user = g("user");
-                    let url = format!("{scheme}://{}{}:{}/{}", if user.is_empty() { String::new() } else { format!("{user}@") }, g("host"), g("port"), g("database"));
-                    col = col.push(frow("URL", text(url).size(11.5).font(th::mono()).style(th::t_faint).wrapping(text::Wrapping::None).into()));
+                    // A JDBC connection connects to its real JDBC URL: the Advanced override, else the driver's template.
+                    let url = if f.driver == "jdbc" {
+                        let preset = jdbc_preset(&f.driver, &f.values).and_then(|p| self.jdbc_def(p).map(|d| (p, d)));
+                        Some(g("url").trim().to_string()).filter(|u| !u.is_empty()).or_else(|| {
+                            let (id, d) = preset?;
+                            let base = plugins::jdbc::expand_url(&d.url_template, g("host").trim(), g("port").trim(), g("database").trim()).ok()?;
+                            let tls = if g("tls") == "off" { plugins::jdbc::tls_off_suffix(id) } else { plugins::jdbc::tls_on_suffix(id) };
+                            Some(base + tls.unwrap_or_default())
+                        })
+                    } else {
+                        Some(format!("{scheme}://{}{}:{}/{}", if user.is_empty() { String::new() } else { format!("{user}@") }, g("host"), g("port"), g("database")))
+                    };
+                    if let Some(url) = url {
+                        col = col.push(frow("URL", text(url).size(11.5).font(th::mono()).style(th::t_faint).wrapping(text::Wrapping::None).into()));
+                    }
                 }
             }
             FormTab::Ssh => {
@@ -1332,7 +1332,7 @@ impl App {
         };
         let nav = container(
             column![
-                container(input("Search settings", "").width(Fill)).padding(Padding { top: 10.0, right: 10.0, bottom: 8.0, left: 10.0 }),
+                Space::new().height(8),
                 nav_item(Ico::Palette, "Appearance", true, Msg::Noop),
                 nav_item(Ico::Plugins, "Drivers & plugins", false, Msg::ShowPlugins),
             ]
@@ -1355,6 +1355,7 @@ impl App {
             Space::new().height(6),
             frow("Theme", segmented(&[(ThemeMode::System, "System"), (ThemeMode::Dark, "Dark"), (ThemeMode::Light, "Light")], self.mode, Msg::SetMode)),
             frow("Accent", swatches.into()),
+            frow("Size", segmented(&[(1.0, "Small"), (1.15, "Medium"), (1.3, "Large")], self.scale, Msg::SetScale)),
             Space::new().height(10),
             section("About"),
             frow("Version", text(env!("CARGO_PKG_VERSION")).size(12).font(th::mono()).style(th::t_dim).into()),
@@ -1371,10 +1372,12 @@ impl App {
             .width(Fill)
             .style(th::dialog_foot);
         let card = container(column![head, th::hline(), row![nav, th::vline(), scrollable(content).style(th::scroll).height(Fill).width(Fill)].height(Fill), th::hline(), foot])
-            .width(840)
-            .height(580)
+            .width(Fill)
+            .height(Fill)
+            .max_width(840)
+            .max_height(580)
             .style(th::dialog);
-        mouse_area(container(card).center(Fill).style(th::scrim)).on_press(Msg::Noop).into()
+        mouse_area(container(card).center(Fill).padding(16).style(th::scrim)).on_press(Msg::Noop).into()
     }
 
     /// One tab cell: 2px accent line on top when active, a type marker, the name, then a close button.
@@ -1424,7 +1427,7 @@ impl App {
             self.workspace()
         };
         let main = column![self.tab_strip(), page].width(Fill).height(Fill);
-        let base: El = column![self.titlebar(), self.toolbar(), row![self.sidebar(), main].height(Fill), self.statusbar()].into();
+        let base: El = column![self.toolbar(), row![self.sidebar(), main].height(Fill), self.statusbar()].into();
         let mut layers = vec![base];
         if let Some(d) = self.drag.as_ref().filter(|d| d.live) {
             layers.push(self.ghost_layer(d));
@@ -1457,6 +1460,8 @@ impl App {
         }
         let tab = self.active_tab();
         let has_sel = tab.editor.selection().is_some_and(|s| !s.trim().is_empty());
+        // A half-screen window (Snap) leaves too little room for every toolbar label.
+        let narrow = self.win.width - self.side_w < 640.0;
 
         // --- toolbar (36px): run buttons for queries, Data / Structure and the WHERE filter for tables
         let sql_toggle = tip(
@@ -1468,16 +1473,17 @@ impl App {
         );
         let toolbar: El = if tab.table.is_some() {
             let filter = input("WHERE  e.g. total > 100", &tab.filter).font(th::mono()).on_input(Msg::TableFilter).on_submit(Msg::ApplyFilter).width(Fill);
-            let t = row![
-                segmented(&[(TableView::Data, "Data"), (TableView::Structure, "Structure")], tab.view, Msg::TableView),
-                container(filter).max_width(420).width(Fill),
-                small(Ico::Refresh, "Refresh", Msg::Refresh, false),
-                tip(container(input("Find in rows", &tab.find).on_input(Msg::FindText).on_submit(Msg::FindNext)).width(150), "Enter jumps to the next cell containing this text (loaded rows)"),
-                Space::new().width(Fill),
-                sql_toggle,
-            ]
-            .spacing(8)
-            .align_y(Center);
+            let mut t = row![segmented(&[(TableView::Data, "Data"), (TableView::Structure, "Structure")], tab.view, Msg::TableView)].spacing(8).align_y(Center);
+            if tab.view == TableView::Data {
+                t = t
+                    // Portion 4 against the spacer's 1, so the filter takes the room before the spacer does.
+                    .push(container(filter).max_width(420).width(iced::Length::FillPortion(4)))
+                    .push(small(Ico::Refresh, "Refresh", Msg::Refresh, false));
+                if !narrow {
+                    t = t.push(tip(container(input("Find in rows", &tab.find).on_input(Msg::FindText).on_submit(Msg::FindNext)).width(150), "Enter jumps to the next cell containing this text (loaded rows)"));
+                }
+            }
+            let t = t.push(Space::new().width(Fill)).push(sql_toggle);
             column![container(t).height(36).padding([0, 10]).width(Fill).align_y(Center).style(th::chrome), th::hline()].into()
         } else {
             let (_, sugg) = self.suggestions();
@@ -1490,11 +1496,11 @@ impl App {
                         sbtn(Ico::Play, Tone::OnAccent, if has_sel { "Run selection" } else { "Run" }, Some(Msg::Run), th::primary),
                         "Run the selection, or the statement under the cursor \u{b7} Ctrl+Enter",
                     ))
-                    .push(tip(sbtn(Ico::Script, Tone::Ink, "Run script", Some(Msg::RunScript), th::subtle), "Run every statement, in order \u{b7} Alt+X"))
-                    .push(tip(sbtn(Ico::Eye, Tone::Ink, "Explain", Some(Msg::Explain), th::subtle), "Show the query plan"));
+                    .push(tip(sbtn(Ico::Script, Tone::Ink, if narrow { "" } else { "Run script" }, Some(Msg::RunScript), th::subtle), "Run every statement, in order \u{b7} Alt+X"))
+                    .push(tip(sbtn(Ico::Eye, Tone::Ink, if narrow { "" } else { "Explain" }, Some(Msg::Explain), th::subtle), "Show the query plan"));
             }
             let who: El = match tab.session.as_deref() {
-                Some(s) => row![container(Space::new()).width(7).height(7).style(th::dot(true)), text(s).size(12).style(th::t_dim)].spacing(6).align_y(Center).into(),
+                Some(s) => row![container(Space::new()).width(7).height(7).style(th::dot(true)), one_line(text(s).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 })].spacing(6).align_y(Center).into(),
                 None => text("Not connected").size(12).style(th::t_faint).into(),
             };
             t = t.push(container(Space::new()).width(1).height(16).style(th::divider)).push(who);
@@ -1552,8 +1558,10 @@ impl App {
                 }
             }
         };
+        // Structure lists columns, not rows: the row actions (count, export, + Row...) are hidden there.
+        let structure = tab.table.is_some() && tab.view == TableView::Structure;
         let results: El = match self.res_tab {
-            ResTab::Results if tab.table.is_some() && tab.view == TableView::Structure => self.structure_view(tab),
+            ResTab::Results if structure => self.structure_view(tab),
             ResTab::Results => results,
             ResTab::Messages => {
                 let mut lines = Column::new().spacing(4).padding(12);
@@ -1574,7 +1582,7 @@ impl App {
             container(inner).padding(Padding { top: 0.0, right: 0.0, bottom: 2.0, left: 0.0 }).style(th::accent_band(on)).into()
         };
         let mut strip = row![rtab(ResTab::Results, "Results"), rtab(ResTab::Messages, "Messages"), Space::new().width(Fill)].spacing(0).align_y(Center);
-        if has_rows && let Some(Ok(rs)) = &tab.result {
+        if has_rows && !structure && let Some(Ok(rs)) = &tab.result {
             let base = tab.page * browse_table::PREVIEW_ROWS;
             let rows_txt = match tab.total {
                 Some(n) if n as usize > rs.rows.len() => format!("{}-{} of {n} rows in {} ms", base + 1, base + rs.rows.len(), rs.elapsed_ms),
@@ -1604,12 +1612,20 @@ impl App {
             if tab.can_more && !tab.running {
                 strip = strip.push(sbtn(Ico::Download, Tone::Ink, format!("Fetch more (+{ROW_LIMIT})"), Some(Msg::FetchMore), th::subtle)).push(Space::new().width(6));
             }
-            strip = strip
-                .push(tip(sbtn(Ico::Eye, Tone::Ink, "Value", Some(Msg::TogglePanel), if tab.panel { th::primary } else { th::subtle }), "Show the selected cell's whole value \u{b7} F7"))
-                .push(Space::new().width(6))
-                .push(tip(sbtn(Ico::Layers, Tone::Ink, "Record", Some(Msg::ToggleRecord), if tab.record { th::primary } else { th::subtle }), "Show one row as a form"))
-                .push(Space::new().width(6))
-                .push(tip(sbtn(Ico::Export, Tone::Ink, "Export", Some(Msg::MenuOpen(Target::Export)), th::subtle), "Save the rows as CSV, JSON, TSV, SQL or Markdown"));
+            strip = if narrow {
+                // 22px icon buttons: a snapped half-screen window has no room for the labelled ones.
+                strip
+                    .push(small(Ico::Eye, "Show the selected cell's whole value \u{b7} F7", Msg::TogglePanel, false))
+                    .push(small(Ico::Layers, "Show one row as a form", Msg::ToggleRecord, false))
+                    .push(small(Ico::Export, "Save the rows as CSV, JSON, TSV, SQL or Markdown", Msg::MenuOpen(Target::Export), false))
+            } else {
+                strip
+                    .push(tip(sbtn(Ico::Eye, Tone::Ink, "Value", Some(Msg::TogglePanel), if tab.panel { th::primary } else { th::subtle }), "Show the selected cell's whole value \u{b7} F7"))
+                    .push(Space::new().width(6))
+                    .push(tip(sbtn(Ico::Layers, Tone::Ink, "Record", Some(Msg::ToggleRecord), if tab.record { th::primary } else { th::subtle }), "Show one row as a form"))
+                    .push(Space::new().width(6))
+                    .push(tip(sbtn(Ico::Export, Tone::Ink, "Export", Some(Msg::MenuOpen(Target::Export)), th::subtle), "Save the rows as CSV, JSON, TSV, SQL or Markdown"))
+            };
         }
         let strip = column![container(strip).height(32).padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 }).width(Fill).align_y(Center).style(th::strip), th::hline()];
 
@@ -1636,7 +1652,7 @@ impl App {
                 bar = bar.push(tip(sbtn(Ico::Script, Tone::Ink, "Preview SQL", Some(Msg::PreviewEdits), th::subtle), "Open the UPDATE statements these edits will run, without running them"));
                 bar = bar.push(sbtn(Ico::Close, Tone::Ink, "Cancel", Some(Msg::DiscardEdits), th::subtle));
             }
-        } else if tab.table.is_some() {
+        } else if tab.table.is_some() && !structure {
             show_bar = true;
             bar = bar.push(sbtn(Ico::AddRow, Tone::Ink, "Row", Some(Msg::StartInsert), th::subtle)).push(sbtn(Ico::Upload, Tone::Ink, "Import CSV", Some(Msg::StartImport), th::subtle));
             if tab.selected.is_some() {
@@ -1680,6 +1696,7 @@ impl App {
             }
             let hl = column![Space::new().height(8.0 + cur as f32 * EDITOR_LH), container(Space::new()).width(Fill).height(EDITOR_LH).style(th::cur_line)];
             let editor = text_editor(&tab.editor)
+                .id(EDITOR_ID)
                 .on_action(Msg::Edit)
                 .font(th::mono())
                 .size(12)
@@ -1781,14 +1798,15 @@ impl App {
         let cols = self.active_tab().session.as_deref().and_then(|s| self.session(s)).and_then(|s| s.cols.get(table));
         let mut keys: Vec<&String> = vals.keys().collect();
         keys.sort_by_key(|k| cols.and_then(|c| c.iter().position(|x| &x.name == *k)).unwrap_or(usize::MAX));
-        for k in keys {
+        for (i, k) in keys.into_iter().enumerate() {
             let v = &vals[k];
             let key = k.clone();
+            let field = dinput("(default)", v).on_input(move |x| Msg::InsertField(key.clone(), x)).on_submit(Msg::DoInsert);
             let meta = cols.and_then(|c| c.iter().find(|x| &x.name == k)).map(|x| format!("{}{}{}", x.data_type, if x.primary_key { " \u{b7} primary key" } else { "" }, if x.nullable { "" } else { " \u{b7} required" })).unwrap_or_default();
             c = c.push(
                 column![
                     row![text(k.as_str()).size(12).font(th::medium()).style(th::t_dim), text(meta).size(10.5).font(th::mono()).style(th::t_faint)].spacing(8).align_y(Center),
-                    dinput("(default)", v).on_input(move |x| Msg::InsertField(key.clone(), x)).on_submit(Msg::DoInsert)
+                    if i == 0 { field.id(INSERT_FIRST) } else { field }
                 ]
                 .spacing(4),
             );

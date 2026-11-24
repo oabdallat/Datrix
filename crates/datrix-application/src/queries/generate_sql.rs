@@ -56,6 +56,8 @@ pub fn sql(kind: Kind, table: &str, cols: &[ColumnInfo], d: Dialect) -> String {
             let vals = vec!["NULL"; cols.len()].join(", ");
             let key = if pk.is_empty() { "<key>".to_string() } else { pk.join(", ") };
             match d {
+                // No upsert: a ReplacingMergeTree keeps the newest row per sorting key on its own.
+                Dialect::ClickHouse => format!("-- ClickHouse has no upsert; on a ReplacingMergeTree this INSERT replaces the row\nINSERT INTO {t} ({})\nVALUES ({vals});\n", names.join(", ")),
                 Dialect::MySql => {
                     let set: Vec<_> = others.iter().map(|c| format!("{c} = VALUES({c})")).collect();
                     format!("INSERT INTO {t} ({})
@@ -94,8 +96,13 @@ WHEN NOT MATCHED THEN INSERT ({}) VALUES ({});
         Kind::Update => {
             let set: Vec<_> = cols.iter().filter(|c| !c.primary_key).map(|c| format!("{} = NULL", q(c))).collect();
             let set = if set.is_empty() { "<column> = <value>".into() } else { set.join(",\n    ") };
-            format!("UPDATE {t}\nSET {set}\nWHERE {wh};\n")
+            if d == Dialect::ClickHouse {
+                format!("{};\n", d.update(&t, &set, &wh))
+            } else {
+                format!("UPDATE {t}\nSET {set}\nWHERE {wh};\n")
+            }
         }
+        Kind::Delete if d == Dialect::ClickHouse => format!("{};\n", d.delete(&t, &wh)),
         Kind::Delete => format!("DELETE FROM {t}\nWHERE {wh};\n"),
     }
 }

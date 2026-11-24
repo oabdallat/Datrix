@@ -21,10 +21,13 @@ pub(crate) fn ensure_one_row(conn: &mut dyn Connection, d: Dialect, table: &str,
 }
 
 /// Runs a write that must touch exactly one row.
-pub(crate) fn run_one(conn: &mut dyn Connection, sql: &str) -> Result<()> {
+pub(crate) fn run_one(conn: &mut dyn Connection, d: Dialect, sql: &str) -> Result<()> {
     tracing::debug!(%sql, "single-row write");
     match conn.execute(sql, 1)?.affected {
         Some(1) | None => Ok(()),
+        // A ClickHouse mutation (ALTER ... UPDATE / DELETE) reports 0 rows; `ensure_one_row` checked the key
+        // beforehand. An INSERT reports what it wrote, so 0 there is a failure like anywhere else.
+        Some(0) if d == Dialect::ClickHouse && sql.trim_start().get(..6).is_some_and(|k| k.eq_ignore_ascii_case("ALTER ")) => Ok(()),
         Some(n) => Err(format!("expected to change 1 row, changed {n}").into()),
     }
 }
@@ -51,4 +54,36 @@ pub(crate) fn where_pk(rs: &ResultSet, pks: &[&str], row: usize, d: Dialect) -> 
         wh.push(format!("{} = {lit}", d.quote_ident(pk)));
     }
     Ok(wh.join(" AND "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datrix_core::{ColumnInfo, ResultSet, TableInfo};
+    type Result<T> = datrix_core::Result<T>;
+
+    /// Reports the same affected-row count for every statement.
+    struct Affects(Option<u64>);
+    impl Connection for Affects {
+        fn execute(&mut self, _: &str, _: usize) -> Result<ResultSet> {
+            Ok(ResultSet { affected: self.0, ..Default::default() })
+        }
+        fn tables(&mut self) -> Result<Vec<TableInfo>> {
+            Ok(vec![])
+        }
+        fn columns(&mut self, _: &str) -> Result<Vec<ColumnInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn single_row_writes_accept_zero_only_for_clickhouse_mutations() {
+        let ch = Dialect::ClickHouse;
+        assert!(run_one(&mut Affects(Some(0)), ch, "ALTER TABLE t UPDATE a = 1 WHERE id = 1").is_ok());
+        assert!(run_one(&mut Affects(Some(0)), ch, "  alter table t delete where id = 1").is_ok());
+        assert!(run_one(&mut Affects(Some(0)), ch, "INSERT INTO t VALUES (1)").is_err());
+        assert!(run_one(&mut Affects(Some(1)), ch, "INSERT INTO t VALUES (1)").is_ok());
+        assert!(run_one(&mut Affects(Some(0)), Dialect::Postgres, "ALTER TABLE t ADD c int").is_err());
+        assert!(run_one(&mut Affects(Some(2)), ch, "ALTER TABLE t DELETE WHERE id = 1").is_err());
+    }
 }

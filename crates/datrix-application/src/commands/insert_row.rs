@@ -10,7 +10,7 @@ pub fn sql(table: &str, vals: &BTreeMap<String, String>, d: Dialect) -> String {
     if set.is_empty() {
         return match d {
             Dialect::MySql => format!("INSERT INTO {} () VALUES ()", d.quote_table(table)),
-            Dialect::Ansi | Dialect::Postgres | Dialect::SqlServer | Dialect::Fetch => format!("INSERT INTO {} DEFAULT VALUES", d.quote_table(table)),
+            Dialect::Ansi | Dialect::Postgres | Dialect::SqlServer | Dialect::Fetch | Dialect::ClickHouse => format!("INSERT INTO {} DEFAULT VALUES", d.quote_table(table)),
         };
     }
     let cols = set.iter().map(|(k, _)| d.quote_ident(k)).collect::<Vec<_>>().join(", ");
@@ -19,7 +19,7 @@ pub fn sql(table: &str, vals: &BTreeMap<String, String>, d: Dialect) -> String {
 }
 
 pub fn execute(conn: &mut dyn Connection, d: Dialect, table: &str, vals: &BTreeMap<String, String>) -> Result<()> {
-    run_one(conn, &sql(table, vals, d))
+    run_one(conn, d, &sql(table, vals, d))
 }
 
 #[cfg(test)]

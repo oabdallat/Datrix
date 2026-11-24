@@ -4,7 +4,7 @@ use crate::*;
 
 impl App {
     fn save_ui(&mut self) {
-        let s = datrix_store::UiSettings { dark: self.dark, mode: self.mode.key().into(), look: self.accent.key().into() };
+        let s = datrix_store::UiSettings { dark: self.dark, mode: self.mode.key().into(), look: self.accent.key().into(), scale: self.scale, window: self.placement };
         if let Some(Err(e)) = self.store.as_ref().map(|st| st.save_ui_settings(&s)) {
             self.status = format!("Could not save the appearance: {e}");
         }
@@ -72,9 +72,6 @@ impl App {
                 let id = self.active;
                 self.rerun(id)
             }
-            Msg::WinDrag => iced::window::oldest().and_then(iced::window::drag),
-            Msg::WinMin => iced::window::oldest().and_then(|id| iced::window::minimize(id, true)),
-            Msg::WinMax => iced::window::oldest().and_then(iced::window::toggle_maximize),
             Msg::WinClose => {
                 let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
                 if pending.is_empty() {
@@ -86,7 +83,33 @@ impl App {
                     Box::new(Msg::WinCloseNow),
                 ))
             }
-            Msg::WinCloseNow => iced::window::oldest().and_then(iced::window::close),
+            Msg::WinMoved => {
+                let s = self.win;
+                iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Placed(p, s, false))
+            }
+            // Close: the window's rectangle and state as it is now, then save and close.
+            Msg::WinCloseNow => {
+                let s = self.win;
+                iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Placed(p, s, true))
+            }
+            // Asked in this order (size when the event fired, then position, then maximized), a maximize at
+            // any point in between shows up in the last answer and the rectangle is not taken.
+            Msg::Placed(p, s, closing) => iced::window::oldest().and_then(iced::window::is_maximized).map(move |m| Msg::Track(p, s, m, closing)),
+            Msg::Track(p, s, maxed, closing) => {
+                if maxed {
+                    // Keep the normal rectangle from before maximizing (centered default if never seen).
+                    let d = Size::new(1180.0 * self.scale, 720.0 * self.scale);
+                    self.placement.get_or_insert(datrix_store::WindowState { x: None, y: None, width: d.width, height: d.height, maximized: true }).maximized = true;
+                } else if let Some(p) = p.filter(|p| p.x > -10_000.0 && s.width >= 1.0) {
+                    // (A minimized window reports 0x0 at (-32000, -32000): not a place to come back to.)
+                    self.placement = Some(datrix_store::WindowState { x: Some(p.x), y: Some(p.y), width: s.width * self.scale, height: s.height * self.scale, maximized: false });
+                }
+                if !closing {
+                    return Task::none();
+                }
+                self.save_ui();
+                iced::window::oldest().and_then(iced::window::close)
+            }
             Msg::SplitStart => {
                 self.cursor = crate::cursor_now();
                 self.split = Some((self.cursor.y, self.editor_h));
@@ -123,7 +146,11 @@ impl App {
                 }
                 if twice { self.update(Msg::PickDriver(id)) } else { Task::none() }
             }
-            Msg::ContinueDriver => match self.form.as_ref().and_then(|f| f.ui.sel.clone()) {
+            // The picked tile if the search still shows it, else the first match.
+            Msg::ContinueDriver => match self.form.as_ref().and_then(|f| {
+                let shown = self.pick_shown(f);
+                f.ui.sel.clone().filter(|s| shown.iter().any(|o| &o.0 == s)).or_else(|| shown.into_iter().next().map(|o| o.0))
+            }) {
                 Some(id) => self.update(Msg::PickDriver(id)),
                 None => Task::none(),
             },
@@ -162,6 +189,13 @@ impl App {
                     self.apply_dark(m == iced::theme::Mode::Dark);
                     self.save_ui();
                 }
+                Task::none()
+            }
+            Msg::SetScale(z) => {
+                // No Resized event follows a scale change: the same window now holds fewer (or more) UI units.
+                self.win = self.win * (self.scale / z);
+                self.scale = z;
+                self.save_ui();
                 Task::none()
             }
             Msg::SetAccent(l) => {
@@ -213,8 +247,23 @@ impl App {
             }
             Msg::Resized(s) => {
                 self.win = s;
-                Task::none()
+                // Every resize while not maximized updates the rectangle to reopen at.
+                let track = iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Placed(p, s, false));
+                if std::mem::replace(&mut self.fitted, true) {
+                    return track;
+                }
+                let icon = iced::window::oldest().and_then(|id| iced::window::run(id, crate::set_big_icon)).discard();
+                // A saved spot on a monitor that is gone would open the window out of sight.
+                let rescue = iced::window::oldest().and_then(|id| iced::window::run(id, crate::on_screen).then(move |on| if on { Task::none() } else { iced::window::move_to(id, Point::new(40.0, 40.0)) }));
+                // The default (first run, Medium / Large) or a saved size can outgrow this screen.
+                let fit = iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor);
+                Task::batch([track, icon, rescue, fit])
             }
+            Msg::Monitor(m) => match m {
+                // Both sizes are in UI units; 48 leaves room for a taskbar.
+                Some(m) if self.win.width > m.width || self.win.height > m.height - 48.0 => iced::window::oldest().and_then(|id| iced::window::maximize(id, true)),
+                _ => Task::none(),
+            },
             Msg::Escape => {
                 if self.menu.is_none() && self.confirm.is_none() {
                     // Esc closes the topmost dialog.
@@ -558,6 +607,12 @@ impl App {
                 }
                 Task::none()
             }
+            // Step 2 of the wizard has no text box: Enter (not F2) means Continue.
+            Msg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::ConfirmDriver),
+            Msg::EnterKey => self.update(Msg::EditKey),
+            // ponytail: iced's focus order is the whole widget tree, so Tab past a dialog's last box can reach
+            // one behind it; scope it to the top layer if that bites.
+            Msg::FocusNext(back) => if back { iced::widget::operation::focus_previous() } else { iced::widget::operation::focus_next() },
             Msg::EditKey if !self.grid_ready() => Task::none(),
             Msg::EditKey | Msg::StartEdit => {
                 let id = self.active;
@@ -752,10 +807,14 @@ impl App {
             }
             Msg::NewTab if !self.can_new_query() => Task::none(),
             Msg::NewTab => {
-                let sess = self.active_tab().session.clone();
+                let wanted = self.wanted.take().filter(|s| self.session(s).is_some());
+                if wanted.is_some() {
+                    self.status.clear(); // the "a new tab uses ..." hint is done
+                }
+                let sess = wanted.or_else(|| self.active_tab().session.clone());
                 let n = if self.home { 1 } else { self.tabs.len() + 1 };
                 self.add_tab(format!("Query {n}"), "", sess);
-                Task::none()
+                iced::widget::operation::focus(crate::view::EDITOR_ID)
             }
             Msg::CloseTab(id) => {
                 let Some(pos) = self.tabs.iter().position(|t| t.id == id) else { return Task::none() };
@@ -1505,6 +1564,7 @@ impl App {
                     self.status = "Column list not loaded yet".into();
                 } else if let Some(t) = self.tab(id) {
                     t.inserting = Some(names.into_iter().map(|n| (n, String::new())).collect());
+                    return iced::widget::operation::focus(crate::view::INSERT_FIRST);
                 }
                 Task::none()
             }

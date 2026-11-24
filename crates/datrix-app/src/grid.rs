@@ -33,7 +33,8 @@ pub fn widths(rs: &ResultSet) -> Vec<f32> {
                 .map(|r| r.get(i).map_or(0, |v| v.to_string().chars().count().min(60)))
                 .max()
                 .unwrap_or(0)
-                .max(name.chars().count());
+                // The header also holds the PK badge, the short type and the menu chevron (~11 chars).
+                .max(name.chars().count() + 11);
             (longest as f32 * 7.0 + 26.0).clamp(88.0, 440.0)
         })
         .collect()
