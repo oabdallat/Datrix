@@ -30,6 +30,12 @@ pub(crate) fn sbtn<'a>(i: Ico, tone: Tone, label: impl text::IntoFragment<'a>, m
     button(row![icon(i, 14.0, tone), text(label).size(12.5)].spacing(6).align_y(Center)).on_press_maybe(m).padding([4, 10]).style(style)
 }
 
+/// A connection name in a toolbar: one line, cut at `max` instead of wrapping when a half-screen
+/// window runs out of room.
+fn one_line<'a>(t: iced::widget::Text<'a, Theme>, max: f32) -> El<'a> {
+    container(t.wrapping(text::Wrapping::None)).max_width(max).clip(true).into()
+}
+
 /// A small hint bubble under a control.
 pub(crate) fn tip<'a>(content: impl Into<El<'a>>, hint: &'static str) -> El<'a> {
     tooltip(content, tipbox(hint), tooltip::Position::Bottom).gap(4).into()
@@ -237,9 +243,12 @@ impl App {
         let live = sess.as_ref().and_then(|s| self.session(s));
         let (manual, pending) = live.map_or((false, false), |s| (s.manual, s.pending));
         let div = || container(Space::new()).width(1).height(16).style(th::divider);
+        // A half-screen window (Snap): icon-only buttons (the tooltips still name them).
+        let narrow = self.win.width < 900.0;
+        let label = |l: &'static str| if narrow { "" } else { l };
         let mut t = row![
-            tip(sbtn(Ico::Plus, Tone::Ink, "Connection", Some(Msg::NewConn), th::ghost), "New connection"),
-            tip(sbtn(Ico::Script, Tone::Ink, "SQL", self.can_new_query().then_some(Msg::NewTab), th::ghost), "New SQL script \u{b7} Ctrl+T"),
+            tip(sbtn(Ico::Plus, Tone::Ink, label("Connection"), Some(Msg::NewConn), th::ghost), "New connection"),
+            tip(sbtn(Ico::Script, Tone::Ink, label("SQL"), self.can_new_query().then_some(Msg::NewTab), th::ghost), "New SQL script \u{b7} Ctrl+T"),
             div(),
         ]
         .spacing(4)
@@ -248,8 +257,8 @@ impl App {
             // ClickHouse has no transactions: Commit / Rollback / Manual would only fail there.
             if self.dialect(s) != Dialect::ClickHouse {
                 t = t
-                    .push(tip(sbtn(Ico::Check, Tone::Ok, "Commit", pending.then(|| Msg::Commit(s.clone())), th::ghost), "Commit the open transaction"))
-                    .push(tip(sbtn(Ico::Undo, Tone::Warn, "Rollback", pending.then(|| Msg::Rollback(s.clone())), th::ghost), "Roll back the open transaction"))
+                    .push(tip(sbtn(Ico::Check, Tone::Ok, label("Commit"), pending.then(|| Msg::Commit(s.clone())), th::ghost), "Commit the open transaction"))
+                    .push(tip(sbtn(Ico::Undo, Tone::Warn, label("Rollback"), pending.then(|| Msg::Rollback(s.clone())), th::ghost), "Roll back the open transaction"))
                     .push(tip(
                         segmented(&[(false, "Auto"), (true, "Manual")], manual, {
                             let s = s.clone();
@@ -264,7 +273,7 @@ impl App {
             }
             t = t
                 .push(container(Space::new()).width(7).height(7).style(th::dot(true)))
-                .push(text(s.clone()).size(12).style(th::t_dim))
+                .push(one_line(text(s.clone()).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 }))
                 .push(small(Ico::Refresh, "Refresh the schema", Msg::RefreshConn(s.clone()), false))
                 .push(small(Ico::Er, "ER diagram", Msg::ShowEr(s.clone()), false))
                 .push(small(Ico::Unplug, "Disconnect", Msg::Disconnect(s.clone()), true));
@@ -1487,11 +1496,11 @@ impl App {
                         sbtn(Ico::Play, Tone::OnAccent, if has_sel { "Run selection" } else { "Run" }, Some(Msg::Run), th::primary),
                         "Run the selection, or the statement under the cursor \u{b7} Ctrl+Enter",
                     ))
-                    .push(tip(sbtn(Ico::Script, Tone::Ink, "Run script", Some(Msg::RunScript), th::subtle), "Run every statement, in order \u{b7} Alt+X"))
-                    .push(tip(sbtn(Ico::Eye, Tone::Ink, "Explain", Some(Msg::Explain), th::subtle), "Show the query plan"));
+                    .push(tip(sbtn(Ico::Script, Tone::Ink, if narrow { "" } else { "Run script" }, Some(Msg::RunScript), th::subtle), "Run every statement, in order \u{b7} Alt+X"))
+                    .push(tip(sbtn(Ico::Eye, Tone::Ink, if narrow { "" } else { "Explain" }, Some(Msg::Explain), th::subtle), "Show the query plan"));
             }
             let who: El = match tab.session.as_deref() {
-                Some(s) => row![container(Space::new()).width(7).height(7).style(th::dot(true)), text(s).size(12).style(th::t_dim)].spacing(6).align_y(Center).into(),
+                Some(s) => row![container(Space::new()).width(7).height(7).style(th::dot(true)), one_line(text(s).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 })].spacing(6).align_y(Center).into(),
                 None => text("Not connected").size(12).style(th::t_faint).into(),
             };
             t = t.push(container(Space::new()).width(1).height(16).style(th::divider)).push(who);
