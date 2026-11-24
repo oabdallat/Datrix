@@ -73,6 +73,13 @@ impl std::fmt::Debug for Hold {
 }
 
 fn main() -> iced::Result {
+    // iced asks wgpu for the high-performance GPU, which wakes a laptop's discrete GPU (battery) and makes
+    // the NVIDIA overlay treat Datrix as a game. A database client draws fine on the integrated one;
+    // `WGPU_POWER_PREF=high` still picks the discrete GPU.
+    if std::env::var_os("WGPU_POWER_PREF").is_none() {
+        // SAFETY: first thing in main, before any other thread exists.
+        unsafe { std::env::set_var("WGPU_POWER_PREF", "low") };
+    }
     // Logs go to stderr; `DATRIX_LOG=debug` (or `datrix_application=debug`) turns them up.
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("DATRIX_LOG").unwrap_or_else(|_| "warn".into()))
