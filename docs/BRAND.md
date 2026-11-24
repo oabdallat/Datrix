@@ -64,11 +64,13 @@ app icon uses it up to 32 px and the full mark from 48 px.
 
 ## In the codebase
 
-- Title-bar mark: `icons::brand_mark(size)` (two tinted SVG layers, `mark-tables.svg` and `mark-cell.svg`).
-- Window and taskbar icon: `assets/brand/icon-64.rgba` (raw RGBA, no image-decoding dependency), set in
-  `main.rs`.
-- Executable icon (Explorer, Alt-Tab): `build.rs` embeds `assets/brand/icon.ico` on Windows through
-  `winresource`. It needs `windres` (MinGW) or `rc.exe` on PATH; without one the build still succeeds
+- The window uses the OS title bar. `mark-tables.svg` and `mark-cell.svg` remain as the two-layer source of the mark.
+- Title-bar icon: `assets/brand/icon-64.rgba` (raw RGBA, no image-decoding dependency), set in `main.rs`.
+- Executable, taskbar and Alt-Tab icon: `build.rs` embeds `assets/brand/icon.ico` on Windows through
+  `winresource`, and `set_big_icon` in `main.rs` hands it to the window as its big icon (winit sets only
+  the small one). It needs `windres` (MinGW) or `rc.exe` on PATH; without one the build still succeeds
   and warns.
+- `icon.ico` keeps PNG compression for 256 px only; smaller entries are 32-bit DIBs, the format every
+  Windows icon path reads.
 - To regenerate the kit and the embedded files from the geometry, run the two scripts in
   `assets/brand/kit/tools/`: `build_kit.py`, then render the PNG sizes and run `export_icons.py`.

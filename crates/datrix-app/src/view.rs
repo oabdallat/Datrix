@@ -1,6 +1,6 @@
 //! View half of the Elm loop: pure functions from state to widgets.
 
-use crate::icons::{brand_mark, icon, logo, spinner, Ico, Tone};
+use crate::icons::{icon, logo, spinner, Ico, Tone};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::*;
@@ -213,61 +213,22 @@ fn monogram<'a>(driver: &str, live: bool) -> El<'a> {
 
 impl App {
     /// Custom title bar: logo, breadcrumb pill, window buttons. Dragging it moves the window.
-    pub(crate) fn titlebar(&self) -> El<'_> {
+    /// Window title: the active connection and table with its host, as the old custom title bar showed them.
+    pub(crate) fn title(&self) -> String {
         let t = self.active_tab();
-        let sess = if self.home { None } else { t.session.as_deref() };
-        let mut crumb = String::new();
-        if let Some(s) = sess {
-            crumb.push_str(s);
-            if let Some(tb) = &t.table {
-                crumb.push_str(" / ");
-                crumb.push_str(tb);
+        let Some(s) = (if self.home { None } else { t.session.as_deref() }) else { return "Datrix".into() };
+        let mut title = s.to_string();
+        if let Some(tb) = &t.table {
+            title = format!("{tb} \u{b7} {title}");
+        }
+        if let Some(c) = self.saved_of(s) {
+            match (c.options.get("host"), c.options.get("port")) {
+                (Some(h), Some(p)) if !h.is_empty() && !p.is_empty() => title.push_str(&format!(" ({h}:{p})")),
+                (Some(h), _) if !h.is_empty() => title.push_str(&format!(" ({h})")),
+                _ => {}
             }
         }
-        let hostport = sess
-            .and_then(|s| self.saved_of(s))
-            .map(|c| match (c.options.get("host"), c.options.get("port")) {
-                (Some(h), Some(p)) if !h.is_empty() && !p.is_empty() => format!("{h}:{p}"),
-                (Some(h), _) if !h.is_empty() => h.clone(),
-                _ => String::new(),
-            })
-            .unwrap_or_default();
-        let pill = container(
-            row![
-                container(Space::new()).width(7).height(7).style(th::dot(sess.is_some())),
-                text(crumb).size(11.5).style(th::t_dim).wrapping(text::Wrapping::None),
-                Space::new().width(Fill),
-                text(hostport).size(11.5).style(th::t_faint).wrapping(text::Wrapping::None),
-            ]
-            .spacing(8)
-            .align_y(Center),
-        )
-        .padding([0, 10])
-        .height(22)
-        .width(Length::Fixed(380.0))
-        .align_y(Center)
-        .style(th::pill);
-        let left = container(
-            row![brand_mark(18.0), text("Datrix").size(12.5).font(th::semibold())]
-                .spacing(8)
-                .align_y(Center),
-        )
-        .width(self.side_w)
-        .height(Fill)
-        .padding([0, 12])
-        .align_y(Center);
-        let wbtn = |i: Ico, m: Msg, close: bool| button(container(icon(i, 13.0, Tone::Dim)).center(Fill)).on_press(m).width(46).height(Fill).padding(0).style(th::win_btn(close));
-        let bar = row![
-            left,
-            // The pill (connection / table, host) only shows when connected; the toolbar says "Not connected".
-            container(if sess.is_some() { Element::from(pill) } else { Space::new().into() }).width(Fill).center_x(Fill).center_y(Fill),
-            wbtn(Ico::Minus, Msg::WinMin, false),
-            wbtn(Ico::Maximize, Msg::WinMax, false),
-            wbtn(Ico::Close, Msg::WinClose, true),
-        ]
-        .align_y(Center);
-        let bar = mouse_area(container(bar).height(th::TITLE_H).width(Fill).style(th::chrome)).on_press(Msg::WinDrag).on_double_click(Msg::WinMax);
-        column![bar, th::hline()].into()
+        format!("{title} \u{2014} Datrix")
     }
 
     /// DBeaver-style main toolbar: connection and script actions, transaction control, the active connection.
@@ -1457,7 +1418,7 @@ impl App {
             self.workspace()
         };
         let main = column![self.tab_strip(), page].width(Fill).height(Fill);
-        let base: El = column![self.titlebar(), self.toolbar(), row![self.sidebar(), main].height(Fill), self.statusbar()].into();
+        let base: El = column![self.toolbar(), row![self.sidebar(), main].height(Fill), self.statusbar()].into();
         let mut layers = vec![base];
         if let Some(d) = self.drag.as_ref().filter(|d| d.live) {
             layers.push(self.ghost_layer(d));

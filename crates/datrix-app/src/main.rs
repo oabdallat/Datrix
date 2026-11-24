@@ -79,7 +79,7 @@ fn main() -> iced::Result {
         .with_writer(std::io::stderr)
         .init();
     let mut app = iced::application(|| (App::new(), iced::system::theme().map(Msg::SystemTheme)), App::update, App::view)
-        .title("Datrix")
+        .title(App::title)
         .theme(|a: &App| theme::theme(a.accent, a.dark))
         .subscription(App::subscription)
         .scale_factor(|a: &App| a.scale)
@@ -88,10 +88,12 @@ fn main() -> iced::Result {
         .window(iced::window::Settings {
             // iced multiplies these by the scale factor (the Size setting), so they stay in UI units.
             size: Size::new(1180.0, 720.0),
-            min_size: Some(Size::new(900.0, 560.0)),
+            // Small enough that Windows can snap the window to half of a 1366/1536-wide laptop screen, even at Large.
+            min_size: Some(Size::new(560.0, 400.0)),
             // The OS default spot can push the status bar under the taskbar.
             position: iced::window::Position::Centered,
-            decorations: false,
+            // The OS title bar: resize borders, Snap Layouts, Win+arrows. Close goes through `Msg::WinClose`.
+            exit_on_close_request: false,
             icon: iced::window::icon::from_rgba(include_bytes!("../assets/brand/icon-64.rgba").to_vec(), 64, 64).ok(),
             ..Default::default()
         });
@@ -99,6 +101,46 @@ fn main() -> iced::Result {
         app = app.font(f);
     }
     app.run()
+}
+
+/// winit gives the window only a small icon (title bar). The taskbar and Alt-Tab ask for the big one,
+/// find none and show Windows' generic app icon, so hand them the exe's embedded icon (build.rs, id 1).
+/// The taskbar reads the icon once when its button appears and ignores WM_SETICON afterwards; setting
+/// the (unchanged) title makes it redraw the button.
+fn set_big_icon(_w: &dyn iced::window::Window) {
+    #[cfg(windows)]
+    {
+        use iced::window::raw_window_handle::RawWindowHandle;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn LoadImageW(inst: isize, name: *const u16, kind: u32, cx: i32, cy: i32, flags: u32) -> isize;
+            fn SendMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
+            fn GetWindowTextW(hwnd: isize, buf: *mut u16, len: i32) -> i32;
+            fn SetWindowTextW(hwnd: isize, text: *const u16) -> i32;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleW(name: *const u16) -> isize;
+        }
+        const IMAGE_ICON: u32 = 1;
+        const LR_DEFAULTSIZE: u32 = 0x40;
+        const WM_SETICON: u32 = 0x80;
+        const ICON_BIG: usize = 1;
+        let Ok(h) = _w.window_handle() else { return };
+        let RawWindowHandle::Win32(h) = h.as_raw() else { return };
+        // SAFETY: plain Win32 calls on our own window; resource id 1 is passed as MAKEINTRESOURCE(1).
+        unsafe {
+            let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+            if icon != 0 {
+                let hwnd = h.hwnd.get();
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG, icon);
+                let mut title = [0u16; 512];
+                if GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) > 0 {
+                    SetWindowTextW(hwnd, title.as_ptr());
+                }
+            }
+        }
+    }
 }
 
 /// A drag (splitter, sidebar edge, column, sidebar row) is in progress and needs every mouse move.
@@ -662,9 +704,6 @@ enum Msg {
     ApplyFilter,
     Refresh,
     Filter(String),
-    WinDrag,
-    WinMin,
-    WinMax,
     WinClose,
     SplitStart,
     ResTab(ResTab),
@@ -1137,7 +1176,7 @@ impl App {
             },
             _ => None,
         });
-        Subscription::batch([events, tick, iced::system::theme_changes().map(Msg::SystemTheme)])
+        Subscription::batch([events, tick, iced::system::theme_changes().map(Msg::SystemTheme), iced::window::close_requests().map(|_| Msg::WinClose)])
     }
 
     /// Saves the active result to a file. With `all`, a table tab runs its filter again without the page limit.

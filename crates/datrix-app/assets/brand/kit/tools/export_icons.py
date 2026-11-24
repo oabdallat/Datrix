@@ -9,9 +9,18 @@ RENDER = os.path.expanduser("~/.claude/skills/logo-design/scripts/render_png.py"
 PNG = os.path.join(KIT, "png")
 os.makedirs(PNG, exist_ok=True)
 
-# multi-size ICO with PNG-compressed entries (Vista+ and every modern shell read these)
+# multi-size ICO: PNG only for 256 px. The shell's own icon extraction (taskbar, Alt-Tab) shows the
+# generic app icon for PNG-compressed entries below 256, so those are classic 32-bit DIBs.
+def dib(px):
+    im = Image.open(os.path.join(PNG, f"icon-{px}.png")).convert("RGBA")
+    assert im.size == (px, px)
+    r, g, b, a = im.split()
+    bgra = Image.merge("RGBA", (b, g, r, a)).transpose(Image.FLIP_TOP_BOTTOM).tobytes()
+    mask = b"\0" * (((px + 31) // 32) * 4 * px)  # AND mask unused with 32-bit alpha
+    return struct.pack("<IiiHHIIiiII", 40, px, px * 2, 1, 32, 0, len(bgra) + len(mask), 0, 0, 0, 0) + bgra + mask
+
 ico_sizes = [16, 24, 32, 48, 64, 128, 256]
-blobs = [(px, open(os.path.join(PNG, f"icon-{px}.png"), "rb").read()) for px in ico_sizes]
+blobs = [(px, open(os.path.join(PNG, f"icon-{px}.png"), "rb").read() if px == 256 else dib(px)) for px in ico_sizes]
 head = struct.pack("<HHH", 0, 1, len(blobs))
 off = 6 + 16 * len(blobs)
 entries, data = b"", b""

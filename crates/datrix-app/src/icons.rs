@@ -22,7 +22,7 @@ icons! {
     Sun = "sun", Moon = "moon", Palette = "palette", Plugins = "blocks", Edit = "pencil", Trash = "trash-2", Er = "network",
     Unplug = "unplug", Table = "table-2", Eye = "eye", Download = "download", Upload = "file-up",
     Export = "file-down", Copy = "copy", Refresh = "refresh-cw", Script = "square-terminal", Plug = "plug", Key = "key-round", AddRow = "list-plus", Check = "check", Alert = "circle-alert",
-    Minus = "minus", More = "ellipsis", Left = "chevron-left", Sliders = "sliders", Maximize = "square-outline",
+    More = "ellipsis", Left = "chevron-left", Sliders = "sliders",
     Layers = "layers", Hash = "hash", Func = "function", Users = "users", Zap = "zap", Index = "list-tree", Shield = "shield", Loader = "loader",
     Drive = "hard-drive", Activity = "activity", Lock = "lock", Clock = "clock", Info = "info", Undo = "undo-2",
 }
@@ -59,18 +59,6 @@ pub fn icon(i: Ico, size: f32, tone: Tone) -> Svg<'static, Theme> {
         .width(size)
         .height(size)
         .style(move |t: &Theme, _| svg::Style { color: Some(color(t, tone)) })
-}
-
-const MARK_TABLES: &[u8] = include_bytes!("../assets/brand/mark-tables.svg");
-const MARK_CELL: &[u8] = include_bytes!("../assets/brand/mark-cell.svg");
-
-/// The Datrix mark (small cut, see docs/BRAND.md): two tables in the theme's ink and the joined cell
-/// in its accent, so a chosen accent colours the logo too.
-pub fn brand_mark<'a, M: 'a>(size: f32) -> iced::Element<'a, M> {
-    let layer = |bytes: &'static [u8], tone: Tone| {
-        svg(svg::Handle::from_memory(bytes)).width(size).height(size).style(move |t: &Theme, _| svg::Style { color: Some(color(t, tone)) })
-    };
-    iced::widget::stack![layer(MARK_TABLES, Tone::Ink), layer(MARK_CELL, Tone::Accent)].width(size).height(size).into()
 }
 
 /// A spinning arc; `angle` (radians) comes from the app's tick.

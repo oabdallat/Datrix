@@ -72,9 +72,6 @@ impl App {
                 let id = self.active;
                 self.rerun(id)
             }
-            Msg::WinDrag => iced::window::oldest().and_then(iced::window::drag),
-            Msg::WinMin => iced::window::oldest().and_then(|id| iced::window::minimize(id, true)),
-            Msg::WinMax => iced::window::oldest().and_then(iced::window::toggle_maximize),
             Msg::WinClose => {
                 let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
                 if pending.is_empty() {
@@ -228,7 +225,10 @@ impl App {
                     return Task::none();
                 }
                 // At Medium / Large the default window can outgrow a laptop screen: check once at startup.
-                iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor)
+                Task::batch([
+                    iced::window::oldest().and_then(iced::window::monitor_size).map(Msg::Monitor),
+                    iced::window::oldest().and_then(|id| iced::window::run(id, crate::set_big_icon)).discard(),
+                ])
             }
             Msg::Monitor(m) => match m {
                 // Both sizes are in UI units; 48 leaves room for a taskbar.
