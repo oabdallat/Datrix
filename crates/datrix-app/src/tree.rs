@@ -37,6 +37,8 @@ pub enum Kind {
     Subscription,
     Storage,
     Job,
+    /// Redis / Valkey keys.
+    Key,
     /// Connection-level "Administer" heading (sessions, locks, jobs).
     Admin,
     /// Connection-level "System Info" heading, and the groups inside it.
@@ -76,6 +78,7 @@ impl Kind {
             Kind::Subscription => "Subscriptions",
             Kind::Storage => "Storage",
             Kind::Job => "Jobs",
+            Kind::Key => "Keys",
             Kind::Admin => "Administer",
             Kind::SysInfo => "System Info",
             Kind::Sys => "",
@@ -110,6 +113,7 @@ impl Kind {
             "subscription" => Kind::Subscription,
             "tablespace" => Kind::Storage,
             "job" => Kind::Job,
+            "key" => Kind::Key,
             "sys" => Kind::Sys,
             _ => return None,
         })
@@ -134,7 +138,7 @@ fn schema_of(name: &str) -> &str {
 /// Kinds listed inside a schema, in display order.
 const IN_SCHEMA: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Kinds listed at the top of a schema-less database, after tables and views.
-const PLAIN: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const PLAIN: [Kind; 14] = [Kind::Key, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Groups of a database that sit beside its schemas, in display order.
 const DB_LEVEL: [Kind; 9] = [Kind::DbTrigger, Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 
@@ -308,7 +312,9 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
     if schema_list.is_empty() {
         // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
         let tabs: Vec<usize> = (0..tables.len()).filter(|&i| !tables[i].is_view && vis(i)).collect();
-        if group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
+        // A key-value store (keys, no tables) gets no empty Tables folder.
+        let kv = tabs.is_empty() && objects.iter().any(|o| o.kind == "key");
+        if !kv && group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
             out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
         }
         let views: Vec<usize> = (0..tables.len()).filter(|&i| tables[i].is_view && vis(i)).collect();
@@ -417,6 +423,13 @@ mod tests {
         open.insert("k:Index".into());
         let l = labels(&rows(&tables, &objs, &open, true, false));
         assert_eq!(l, ["Tables", "  t0", "Indexes", "  o0", "Users"]);
+    }
+
+    #[test]
+    fn key_value_stores_list_keys_without_an_empty_tables_folder() {
+        let objs = [o("key", "", "user:1"), o("key", "", "user:2")];
+        let open: BTreeSet<String> = ["k:Key".to_string()].into();
+        assert_eq!(labels(&rows(&[], &objs, &open, true, false)), ["Keys", "  o0", "  o1"]);
     }
 
     #[test]

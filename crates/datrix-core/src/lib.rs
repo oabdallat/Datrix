@@ -264,8 +264,11 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn for_driver(id: &str) -> Self {
-        // ODBC and JDBC expose no portable foreign-key metadata.
-        Capabilities { transactions: true, foreign_keys: !matches!(id, "odbc" | "jdbc") }
+        // ODBC and JDBC expose no portable foreign-key metadata; Redis has neither (MULTI is not BEGIN).
+        match id {
+            "redis" => Capabilities { transactions: false, foreign_keys: false },
+            _ => Capabilities { transactions: true, foreign_keys: !matches!(id, "odbc" | "jdbc") },
+        }
     }
 }
 
@@ -412,6 +415,7 @@ pub const KNOWN_DRIVERS: &[KnownDriver] = &[
     KnownDriver { id: "sqlite", name: "SQLite", blurb: "A single file, or in memory" },
     KnownDriver { id: "postgres", name: "PostgreSQL", blurb: "Server over the network" },
     KnownDriver { id: "mysql", name: "MySQL / MariaDB", blurb: "Server over the network" },
+    KnownDriver { id: "redis", name: "Redis / Valkey", blurb: "Key-value server, command console" },
     KnownDriver { id: "odbc", name: "ODBC (generic)", blurb: "Any database with an ODBC driver" },
     KnownDriver { id: "jdbc", name: "JDBC (custom jar, needs Java)", blurb: "Any database: point Datrix at a JDBC driver jar yourself" },
 ];
@@ -434,6 +438,15 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
         "sqlite" => vec![FieldSpec::new("path", "Database file (:memory: = throwaway)", File, "")],
         "postgres" => server("5432", "postgres", "postgres"),
         "mysql" => server("3306", "", "root"),
+        // `database` is the database number (0-15 by default); `user` only for ACL users (Redis 6+).
+        "redis" => vec![
+            FieldSpec::new("host", "Host", Text, "localhost"),
+            FieldSpec::new("port", "Port", Number, "6379"),
+            FieldSpec::new("database", "Database number", Number, "0"),
+            FieldSpec::new("user", "User (optional, ACL)", Text, ""),
+            FieldSpec::new("password", "Password", Password, ""),
+            FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
+        ],
         "odbc" => vec![
             FieldSpec::new("connection_string", "DSN or connection string (e.g. DSN=mydb or Driver={...};Server=...)", Text, ""),
             FieldSpec::new("user", "User (optional)", Text, ""),

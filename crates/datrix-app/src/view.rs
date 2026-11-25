@@ -507,6 +507,7 @@ impl App {
                         tree::Kind::Subscription => Ico::Download,
                         tree::Kind::Storage => Ico::Drive,
                         tree::Kind::Job => Ico::Clock,
+                        tree::Kind::Key => Ico::Key,
                         tree::Kind::Admin => Ico::Shield,
                         tree::Kind::SysInfo => Ico::Info,
                         tree::Kind::Sys => Ico::Folder,
@@ -564,6 +565,7 @@ impl App {
                         "subscription" => Ico::Download,
                         "tablespace" => Ico::Drive,
                         "job" => Ico::Clock,
+                        "key" => Ico::Key,
                         "sys" => Ico::Hash,
                         "tool" => match o.name.as_str() {
                             n if n.contains("Lock") => Ico::Lock,

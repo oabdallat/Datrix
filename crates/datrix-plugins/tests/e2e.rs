@@ -111,3 +111,23 @@ fn signed_install_connect_isolate_and_tamper() {
     assert!(installed(&plug_dir).0.is_empty());
     let _ = fs::remove_dir_all(root);
 }
+
+/// Needs: DATRIX_TEST_PLUGIN_REDIS=<path to datrix-plugin-redis exe> and DATRIX_TEST_REDIS=host:port (TLS off).
+#[test]
+fn redis_plugin_console_and_keys_cross_the_process_boundary() {
+    let (Ok(exe), Ok(hp)) = (std::env::var("DATRIX_TEST_PLUGIN_REDIS"), std::env::var("DATRIX_TEST_REDIS")) else { return };
+    let (id, name, fields) = host::probe(exe.as_ref(), std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(id, "redis");
+    let mut reg = Registry::default();
+    reg.register(Box::new(ProcessDriver::new(&id, &name, &fields, exe.into())));
+    let (h, p) = hp.split_once(':').unwrap();
+    let options = [("host", h), ("port", p), ("database", "db14"), ("tls", "off")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let mut c = reg.connect(&ConnectionConfig { name: "t".into(), driver: "redis".into(), options }).unwrap();
+    c.execute("FLUSHDB\nRPUSH e2e:l a b c", 1).unwrap();
+    assert_eq!(c.execute("LRANGE e2e:l 0 -1", 10).unwrap().rows, vec![vec![Value::Text("a".into())], vec![Value::Text("b".into())], vec![Value::Text("c".into())]]);
+    assert!(c.execute("NOSUCHCOMMAND", 1).unwrap_err().to_string().to_lowercase().contains("unknown"));
+    let objs = c.objects().unwrap();
+    assert!(objs.iter().any(|o| o.kind == "key" && o.name == "e2e:l" && o.ddl == "LRANGE \"e2e:l\" 0 999"), "{objs:?}");
+    assert!(!reg.get("redis").unwrap().capabilities().transactions);
+    c.execute("FLUSHDB", 1).unwrap();
+}

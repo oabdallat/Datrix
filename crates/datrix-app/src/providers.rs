@@ -49,6 +49,7 @@ pub const PROVIDERS: &[Provider] = &[
         name: "ClickHouse",
         variants: &[v("JDBC", "jdbc:clickhouse", "ClickHouse JDBC driver, needs Java"), v("ODBC", "odbc:clickhouse", ODBC)],
     },
+    Provider { id: "redis", name: "Redis / Valkey", variants: &[v("Native", "redis", "Redis and Valkey servers, no Java needed")] },
     Provider { id: "db2", name: "IBM Db2", variants: &[v("JDBC", "jdbc:db2", "IBM JDBC driver, needs Java"), v("ODBC", "odbc:db2", ODBC)] },
     Provider {
         id: "other",
@@ -250,7 +251,7 @@ mod tests {
     /// Server databases offered natively start with their standard port too.
     #[test]
     fn native_server_drivers_have_a_default_port() {
-        for (id, port) in [("postgres", "5432"), ("mysql", "3306")] {
+        for (id, port) in [("postgres", "5432"), ("mysql", "3306"), ("redis", "6379")] {
             let f = datrix_core::known_fields(id);
             assert_eq!(f.iter().find(|f| f.key == "port").map(|f| f.default), Some(port), "{id}");
         }

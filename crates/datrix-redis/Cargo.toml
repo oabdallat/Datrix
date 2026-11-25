@@ -1,0 +1,13 @@
+[package]
+name = "datrix-redis"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+datrix-core = { version = "0.0.1", path = "../datrix-core" }
+datrix-plugin-api = { version = "0.0.1", path = "../datrix-plugin-api" }
+redis = { version = "1.8.3", default-features = false, features = ["tls-native-tls"] }
+[[bin]]
+name = "datrix-plugin-redis"
+path = "src/main.rs"
