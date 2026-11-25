@@ -83,6 +83,7 @@ pub fn logo(driver: &str, size: f32) -> Option<Svg<'static, Theme>> {
         "clickhouse" => l!("clickhouse", 0xf5, 0xc8, 0x00),
         "duckdb" => l!("duckdb", 0xf5, 0xd9, 0x0a),
         "db2" => l!("ibm", 0x45, 0x89, 0xff),
+        "redis" => l!("redis", 0xff, 0x44, 0x38),
         _ => return None,
     };
     Some(svg(svg::Handle::from_memory(bytes)).width(size).height(size).style(move |_: &Theme, _| svg::Style { color: Some(c) }))

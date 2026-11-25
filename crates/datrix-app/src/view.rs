@@ -254,8 +254,8 @@ impl App {
         .spacing(4)
         .align_y(Center);
         if let Some(s) = &sess {
-            // ClickHouse has no transactions: Commit / Rollback / Manual would only fail there.
-            if self.dialect(s) != Dialect::ClickHouse {
+            // ClickHouse and Redis have no transactions: Commit / Rollback / Manual would only fail there.
+            if self.dialect(s) != Dialect::ClickHouse && self.caps(s).transactions {
                 t = t
                     .push(tip(sbtn(Ico::Check, Tone::Ok, label("Commit"), pending.then(|| Msg::Commit(s.clone())), th::ghost), "Commit the open transaction"))
                     .push(tip(sbtn(Ico::Undo, Tone::Warn, label("Rollback"), pending.then(|| Msg::Rollback(s.clone())), th::ghost), "Roll back the open transaction"))
@@ -427,7 +427,7 @@ impl App {
             connected.is_some().then_some(!shut),
             monogram(&self.pick(c), connected.is_some()), // a catalog JDBC or ODBC connection shows its database's logo
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
-            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::visible_tables(&s.tables, &s.objects, self.show_system).to_string())) },
+            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::summary(&s.tables, &s.objects, self.show_system).0.to_string())) },
         );
         col = col.push(self.rowbox(format!("c:{}", c.name), Target::Conn(c.name.clone()), body, is_active, false));
         if let Some(s) = connected.filter(|_| !shut) {
@@ -467,21 +467,28 @@ impl App {
         let over = self.hover.as_deref();
         let needle = self.filter.trim().to_lowercase();
         let ind = |d: u8| 8.0 + f32::from(d + extra + 1) * 14.0;
-        let click = |m: Msg, key: String, b: El<'a>, active: bool| -> El<'a> {
+        // `menu`: what a right-click on the row opens (none for most tree rows).
+        let click_menu = |m: Msg, key: String, b: El<'a>, active: bool, menu: Option<Target>| -> El<'a> {
             let hot = over == Some(key.as_str()) && !live;
-            mouse_area(tree_row(b, active, hot, false))
-                .on_press(m)
-                .on_enter(Msg::Hover(key.clone()))
-                .on_exit(Msg::HoverOff(key))
-                .interaction(iced::mouse::Interaction::Pointer)
-                .into()
+            let mut a = mouse_area(tree_row(b, active, hot, false)).on_press(m).on_enter(Msg::Hover(key.clone())).on_exit(Msg::HoverOff(key));
+            if let Some(t) = menu {
+                a = a.on_right_press(Msg::MenuOpen(t));
+            }
+            a.interaction(iced::mouse::Interaction::Pointer).into()
         };
+        let click = |m: Msg, key: String, b: El<'a>, active: bool| -> El<'a> { click_menu(m, key, b, active, None) };
         // Table sizes the driver reported (kind "tablesize"), drawn as a bar relative to the biggest table.
         let sizes: std::collections::HashMap<&str, u64> =
             s.objects.iter().filter(|o| o.kind == "tablesize").filter_map(|o| Some((o.name.as_str(), o.detail.parse::<u64>().ok()?))).collect();
         let biggest = sizes.values().copied().max().unwrap_or(0).max(1);
         for r in tree::rows(&s.tables, &s.objects, &s.nodes, !body, self.show_system) {
+            // A key row is an object row shown under its own label (its name inside its `:` folder).
+            let (r, key_label) = match r {
+                tree::Row::Key { idx, depth, label } => (tree::Row::Item { idx, depth }, Some(label)),
+                r => (r, None),
+            };
             let (t, d) = match r {
+                tree::Row::Key { .. } => continue, // turned into an Item above
                 tree::Row::Table { idx, depth } => (&s.tables[idx], depth),
                 tree::Row::Group { key, kind, label, count, depth, open } => {
                     let ico = match kind {
@@ -507,6 +514,7 @@ impl App {
                         tree::Kind::Subscription => Ico::Download,
                         tree::Kind::Storage => Ico::Drive,
                         tree::Kind::Job => Ico::Clock,
+                        tree::Kind::Key => Ico::Key,
                         tree::Kind::Admin => Ico::Shield,
                         tree::Kind::SysInfo => Ico::Info,
                         tree::Kind::Sys => Ico::Folder,
@@ -519,7 +527,8 @@ impl App {
                         text(label).size(12.5).font(if is_schema { th::medium() } else { th::ui() }).style(if is_schema { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
                         (count > 0).then(|| meta(count.to_string())),
                     );
-                    col = col.push(click(Msg::ToggleNode(s.name.clone(), key.clone()), format!("g:{}/{key}", s.name), b, false));
+                    let menu = tree::key_prefix(&key).map(|p| Target::KeyGroup(s.name.clone(), p.to_string(), count));
+                    col = col.push(click_menu(Msg::ToggleNode(s.name.clone(), key.clone()), format!("g:{}/{key}", s.name), b, false, menu));
                     continue;
                 }
                 tree::Row::Item { idx, depth } if s.objects[idx].kind == "database" => {
@@ -564,6 +573,8 @@ impl App {
                         "subscription" => Ico::Download,
                         "tablespace" => Ico::Drive,
                         "job" => Ico::Clock,
+                        "key" => Ico::Key,
+                        "keypage" => Ico::More,
                         "sys" => Ico::Hash,
                         "tool" => match o.name.as_str() {
                             n if n.contains("Lock") => Ico::Lock,
@@ -572,15 +583,23 @@ impl App {
                         },
                         _ => Ico::Layers,
                     };
+                    let name = key_label.unwrap_or_else(|| o.name.clone());
+                    // The name comes first, as for tables: the detail drops its leading parts ("string · 42m" ->
+                    // "42m"), then goes, when it would not fit beside the name.
+                    let avail = self.side_w - ind(depth) - 80.0;
+                    let fits = |d: &str| (name.chars().count() as f32 * 6.8) + (d.chars().count() as f32 * 6.0) <= avail;
+                    let tail = o.detail.rsplit(" \u{b7} ").next().unwrap_or_default();
+                    let detail = if fits(&o.detail) { o.detail.clone() } else if fits(tail) { tail.to_string() } else { String::new() };
                     let b = trow(
                         ind(depth),
                         None,
                         icon(ico, 14.0, Tone::Dim).into(),
-                        text(o.name.clone()).size(12.5).wrapping(text::Wrapping::None).into(),
-                        Some(meta(o.detail.clone())),
+                        text(name).size(12.5).wrapping(text::Wrapping::None).into(),
+                        (!detail.is_empty()).then(|| meta(detail)),
                     );
                     let active = self.picked.as_deref() == Some(key.as_str());
-                    col = col.push(click(Msg::OpenObject(s.name.clone(), idx), key, b, active));
+                    let menu = (o.kind == "key").then(|| Target::Key(s.name.clone(), o.name.clone()));
+                    col = col.push(click_menu(Msg::OpenObject(s.name.clone(), idx), key, b, active, menu));
                     continue;
                 }
             };
@@ -1407,7 +1426,7 @@ impl App {
             let marker: El = if t.table.is_some() {
                 icon(Ico::Table, 13.0, Tone::Accent).into()
             } else {
-                text("SQL").size(10).font(th::mono()).style(th::t_faint).into()
+                text(self.lang(t.session.as_deref())).size(10).font(th::mono()).style(th::t_faint).into()
             };
             tabs = tabs.push(self.strip_tab(marker, t.title.clone(), on, Some(Msg::SelectTab(t.id)), Msg::CloseTab(t.id)));
         }
@@ -1469,7 +1488,7 @@ impl App {
 
         // --- toolbar (36px): run buttons for queries, Data / Structure and the WHERE filter for tables
         let sql_toggle = tip(
-            button(row![icon(if tab.show_sql { Ico::Down } else { Ico::Right }, 12.0, Tone::Dim), text("SQL").size(12)].spacing(5).align_y(Center))
+            button(row![icon(if tab.show_sql { Ico::Down } else { Ico::Right }, 12.0, Tone::Dim), text(self.lang(tab.session.as_deref())).size(12)].spacing(5).align_y(Center))
                 .on_press(Msg::ToggleSql)
                 .padding([4, 10])
                 .style(th::ghost),
@@ -1500,8 +1519,11 @@ impl App {
                         sbtn(Ico::Play, Tone::OnAccent, if has_sel { "Run selection" } else { "Run" }, Some(Msg::Run), th::primary),
                         "Run the selection, or the statement under the cursor \u{b7} Ctrl+Enter",
                     ))
-                    .push(tip(sbtn(Ico::Script, Tone::Ink, if narrow { "" } else { "Run script" }, Some(Msg::RunScript), th::subtle), "Run every statement, in order \u{b7} Alt+X"))
-                    .push(tip(sbtn(Ico::Eye, Tone::Ink, if narrow { "" } else { "Explain" }, Some(Msg::Explain), th::subtle), "Show the query plan"));
+                    .push(tip(sbtn(Ico::Script, Tone::Ink, if narrow { "" } else { "Run script" }, Some(Msg::RunScript), th::subtle), "Run every statement, in order \u{b7} Alt+X"));
+                // Only where Datrix can ask for a plan (not on a Redis console, ODBC, JDBC...).
+                if self.explain_prefix(tab.session.as_deref()).is_some() || tab.session.is_none() {
+                    t = t.push(tip(sbtn(Ico::Eye, Tone::Ink, if narrow { "" } else { "Explain" }, Some(Msg::Explain), th::subtle), "Show the query plan"));
+                }
             }
             let who: El = match tab.session.as_deref() {
                 Some(s) => row![container(Space::new()).width(7).height(7).style(th::dot(true)), one_line(text(s).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 })].spacing(6).align_y(Center).into(),

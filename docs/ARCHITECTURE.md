@@ -11,7 +11,7 @@ Hexagonal (ports and adapters) in four layers, one crate per boundary. Arrows on
  Domain           datrix-core        Value, ResultSet, Dialect, Capabilities, and the ports:
       ^                              Driver, Connection, Registry.
       |
- Infrastructure   datrix-sqlite / -postgres / -mysql / -odbc / -jdbc   driver adapters
+ Infrastructure   datrix-sqlite / -postgres / -mysql / -redis / -odbc / -jdbc   driver adapters
                   datrix-plugins + datrix-plugin-api                   out-of-process driver host
                   datrix-store                                         saved connections + OS keyring
                   datrix-tunnel                                        SSH tunnels
@@ -88,6 +88,15 @@ UI thread            worker thread (one per run)           database
 * Mid-query cancel through the plugin process (today a plugin cancels at the next batch).
 * Persistent query history and workspace layout (SQLite via the store crate).
 * Typed driver capabilities from the plugin manifest instead of `for_driver(id)`.
+
+## Key-value stores (Redis, Valkey)
+
+`datrix-redis` implements the same `Connection` port without SQL: `execute` runs each line of the editor as a
+command in redis-cli syntax and turns the reply into a grid (maps are key/value rows, lists one row per item,
+`INFO` section/field/value). `tables()` is empty; `objects()` lists the databases (`db0`..), the first 1000 keys
+(SCAN, never KEYS; kind `key`, a click runs the command that shows its value) and tools (INFO, CLIENT LIST...).
+RESP3 is used when the server speaks it (Redis 6+, Valkey), RESP2 otherwise. A dedicated key-value port with
+typed editors and paged key browsing is DTX-011; this driver is the first step and needs no protocol change.
 
 ## Driver install on demand
 

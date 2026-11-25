@@ -37,6 +37,8 @@ pub enum Kind {
     Subscription,
     Storage,
     Job,
+    /// Redis / Valkey keys.
+    Key,
     /// Connection-level "Administer" heading (sessions, locks, jobs).
     Admin,
     /// Connection-level "System Info" heading, and the groups inside it.
@@ -76,6 +78,7 @@ impl Kind {
             Kind::Subscription => "Subscriptions",
             Kind::Storage => "Storage",
             Kind::Job => "Jobs",
+            Kind::Key => "Keys",
             Kind::Admin => "Administer",
             Kind::SysInfo => "System Info",
             Kind::Sys => "",
@@ -110,6 +113,7 @@ impl Kind {
             "subscription" => Kind::Subscription,
             "tablespace" => Kind::Storage,
             "job" => Kind::Job,
+            "key" => Kind::Key,
             "sys" => Kind::Sys,
             _ => return None,
         })
@@ -124,6 +128,51 @@ pub enum Row {
     Table { idx: usize, depth: u8 },
     /// Index into the session's objects.
     Item { idx: usize, depth: u8 },
+    /// A Redis / Valkey key (index into the objects), shown by its name inside its `:` folder.
+    Key { idx: usize, depth: u8, label: String },
+}
+
+/// Key folder prefix (`user:session:`) of a group key made by [`key_rows`]; `Some("")` for the Keys heading.
+pub fn key_prefix(group_key: &str) -> Option<&str> {
+    if group_key == "k:Key" {
+        return Some("");
+    }
+    group_key.strip_prefix("kp:")
+}
+
+/// Keys as folders split on `:`, like other Redis tools: keys sharing `prefix:` sit in a folder named by that
+/// segment, recursively; a segment holding a single key stays a plain key. Folders first, then keys.
+fn key_rows(out: &mut Vec<Row>, objects: &[DbObject], idxs: Vec<usize>, prefix: &str, depth: u8, group: GroupFn) {
+    let mut folders: std::collections::BTreeMap<&str, Vec<usize>> = Default::default();
+    let mut leaves = vec![];
+    for i in idxs {
+        let rest = &objects[i].name[prefix.len()..];
+        match rest.find(':') {
+            Some(p) => folders.entry(&rest[..=p]).or_default().push(i),
+            None => leaves.push(i),
+        }
+    }
+    for (seg, v) in folders {
+        if v.len() == 1 {
+            leaves.push(v[0]);
+            continue;
+        }
+        let p = format!("{prefix}{seg}");
+        let open = group(out, format!("kp:{p}"), Kind::Key, v.len(), depth);
+        if let Some(Row::Group { label, .. }) = out.last_mut() {
+            let name = seg.trim_end_matches(':');
+            *label = if name.is_empty() { seg.to_string() } else { name.to_string() };
+        }
+        if open {
+            key_rows(out, objects, v, &p, depth + 1, group);
+        }
+    }
+    leaves.sort_by(|a, b| objects[*a].name.cmp(&objects[*b].name));
+    out.extend(leaves.into_iter().map(|idx| {
+        // A key named exactly like its folder (`user:` beside `user:1`) keeps its whole name instead of an empty one.
+        let rest = &objects[idx].name[prefix.len()..];
+        Row::Key { idx, depth, label: if rest.is_empty() { objects[idx].name.clone() } else { rest.to_string() } }
+    }));
 }
 
 /// Schema a table name belongs to (`public` when unprefixed).
@@ -134,7 +183,7 @@ fn schema_of(name: &str) -> &str {
 /// Kinds listed inside a schema, in display order.
 const IN_SCHEMA: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Kinds listed at the top of a schema-less database, after tables and views.
-const PLAIN: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const PLAIN: [Kind; 14] = [Kind::Key, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Groups of a database that sit beside its schemas, in display order.
 const DB_LEVEL: [Kind; 9] = [Kind::DbTrigger, Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 
@@ -185,6 +234,20 @@ fn is_system_table(name: &str, f: &Flagged) -> bool {
 pub fn visible_tables(tables: &[TableInfo], objects: &[DbObject], system: bool) -> usize {
     let f = flagged(objects);
     tables.iter().filter(|t| system || !is_system_table(&t.name, &f)).count()
+}
+
+/// What a connection holds, for its sidebar count and the "Connected" line: its tables, or for a key-value store
+/// (keys, no tables) the keys of the current database (the driver's `current · N keys`, else the listed keys).
+pub fn summary(tables: &[TableInfo], objects: &[DbObject], system: bool) -> (usize, &'static str) {
+    if tables.is_empty() && objects.iter().any(|o| o.kind == "key" || o.kind == "keypage") {
+        let n = objects
+            .iter()
+            .find(|o| o.kind == "database" && o.detail.contains("current"))
+            .and_then(|o| o.detail.split(" keys").next()?.rsplit(' ').next()?.parse().ok())
+            .unwrap_or_else(|| objects.iter().filter(|o| o.kind == "key").count());
+        return (n, "keys");
+    }
+    (visible_tables(tables, objects, system), "tables")
 }
 
 /// The user's own tables and views: what autocomplete, the ER diagram and sidebar search work on.
@@ -308,7 +371,9 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
     if schema_list.is_empty() {
         // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
         let tabs: Vec<usize> = (0..tables.len()).filter(|&i| !tables[i].is_view && vis(i)).collect();
-        if group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
+        // A key-value store (keys, no tables) gets no empty Tables folder.
+        let kv = tabs.is_empty() && objects.iter().any(|o| o.kind == "key");
+        if !kv && group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
             out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
         }
         let views: Vec<usize> = (0..tables.len()).filter(|&i| tables[i].is_view && vis(i)).collect();
@@ -318,7 +383,13 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
         for k in PLAIN {
             let v = of_kind(k, None);
             if !v.is_empty() && group(&mut out, format!("k:{k:?}"), k, v.len(), 0) {
-                items(&mut out, v, 1);
+                if k == Kind::Key {
+                    key_rows(&mut out, objects, v, "", 1, &group);
+                    // "More keys...": the SCAN goes on where the list stopped.
+                    items(&mut out, objects.iter().enumerate().filter(|(_, o)| o.kind == "keypage").map(|(i, _)| i).collect(), 1);
+                } else {
+                    items(&mut out, v, 1);
+                }
             }
         }
     } else if group(&mut out, "schema".into(), Kind::Schema, schema_list.len(), 0) {
@@ -375,6 +446,7 @@ mod tests {
                 Row::Group { label, depth, .. } => format!("{}{label}", "  ".repeat(*depth as usize)),
                 Row::Table { idx, depth } => format!("{}t{idx}", "  ".repeat(*depth as usize)),
                 Row::Item { idx, depth } => format!("{}o{idx}", "  ".repeat(*depth as usize)),
+                Row::Key { label, depth, .. } => format!("{}{label}", "  ".repeat(*depth as usize)),
             })
             .collect()
     }
@@ -420,6 +492,18 @@ mod tests {
     }
 
     #[test]
+    fn key_value_stores_list_keys_without_an_empty_tables_folder() {
+        let objs = [o("key", "", "user:2"), o("key", "", "user:1:name"), o("key", "", "plain"), o("key", "", "user:1:age"), o("key", "", "solo:x"), o("keypage", "", "More keys...")];
+        let mut open: BTreeSet<String> = ["k:Key".to_string()].into();
+        assert_eq!(labels(&rows(&[], &objs, &open, true, false)), ["Keys", "  user", "  plain", "  solo:x", "  o5"], "a one-key segment is no folder");
+        open.extend(["kp:user:".to_string(), "kp:user:1:".to_string()]);
+        assert_eq!(labels(&rows(&[], &objs, &open, true, false)), ["Keys", "  user", "    1", "      age", "      name", "    2", "  plain", "  solo:x", "  o5"]);
+        let objs = [o("key", "", "user:"), o("key", "", "user:1")];
+        assert_eq!(labels(&rows(&[], &objs, &["k:Key".to_string(), "kp:user:".to_string()].into(), true, false)), ["Keys", "  user", "    user:", "    1"]);
+        assert_eq!((key_prefix("kp:user:1:"), key_prefix("k:Key"), key_prefix("k:Index")), (Some("user:1:"), Some(""), None));
+    }
+
+    #[test]
     fn administer_and_system_info_sit_beside_databases_not_inside_them() {
         let tables = [t("users", false)];
         let mut db = o("database", "", "app");
@@ -454,6 +538,11 @@ mod tests {
     fn system_objects_are_hidden_until_asked_for() {
         let tables = [t("users", false), t("sqlite_sequence", false), t("sys.objects", true), t("dbo.a", false)];
         assert_eq!(visible_tables(&tables, &[], false), 2);
+        assert_eq!(summary(&tables, &[], false), (2, "tables"));
+        let mut db = o("database", "", "db0");
+        db.detail = "current · 1509 keys".into();
+        assert_eq!(summary(&[], &[db, o("key", "", "a")], false), (1509, "keys"));
+        assert_eq!(summary(&[], &[o("key", "", "a"), o("key", "", "b")], false), (2, "keys"));
         assert_eq!(visible_tables(&tables, &[], true), 4);
         let objs = [o("database", "", "master"), o("database", "", "app"), o("schema", "", "sys"), o("schema", "", "dbo"), o("tablesize", "", "dbo.a")];
         assert!(has_tree(&objs) && !has_tree(&[o("tablesize", "", "x")]));

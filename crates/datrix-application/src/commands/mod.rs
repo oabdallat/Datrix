@@ -1,5 +1,6 @@
 //! Commands: operations that change data.
 
+pub mod delete_keys;
 pub mod delete_row;
 pub mod edit_cell;
 pub mod import_csv;
