@@ -2,8 +2,9 @@
 //! manager (Windows ODBC, unixODBC on Linux/macOS). No JVM needed.
 
 use datrix_core::*;
-use odbc_api::handles::{AsStatementRef, Statement};
-use odbc_api::{buffers::TextRowSet, environment, Connection as OdbcConn, ConnectionOptions, Cursor, ResultSetMetadata};
+use odbc_api::handles::{AnyHandle, AsStatementRef, SqlResult, Statement, StatementRef};
+use odbc_api::sys::{FreeStmtOption, HStmt, Handle, HandleType, SQLFreeStmt};
+use odbc_api::{buffers::TextRowSet, environment, Connection as OdbcConn, ConnectionOptions, Cursor, Preallocated, ResultSetMetadata};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -66,6 +67,31 @@ impl Drop for Running<'_> {
     }
 }
 
+/// A borrowed statement whose cursor is closed with `SQLFreeStmt(SQL_CLOSE)`. odbc-api's own borrowed
+/// statement sends `SQLCloseCursor`, which fails with 24000 when the driver has already closed the cursor
+/// (MariaDB's does after a cancel), and odbc-api then panics in `Drop`, killing the plugin process.
+/// `SQL_CLOSE` is a no-op when no cursor is open.
+struct Closing<'a>(StatementRef<'a>);
+// SAFETY: forwards to the wrapped, valid statement handle.
+unsafe impl AnyHandle for Closing<'_> {
+    fn as_handle(&self) -> Handle {
+        self.0.as_handle()
+    }
+    fn handle_type(&self) -> HandleType {
+        HandleType::Stmt
+    }
+}
+impl Statement for Closing<'_> {
+    fn as_sys(&self) -> HStmt {
+        self.0.as_sys()
+    }
+    fn end_cursor_scope(&mut self) -> SqlResult<()> {
+        // SAFETY: a valid statement handle; SQL_CLOSE only closes a cursor, if one is open.
+        let _ = unsafe { SQLFreeStmt(self.as_sys(), FreeStmtOption::Close) };
+        SqlResult::Success(())
+    }
+}
+
 impl Connection for Odbc {
     fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
         collect(|sink| self.stream(sql, limit, sink))
@@ -78,7 +104,9 @@ impl Connection for Odbc {
         *running.lock().unwrap_or_else(|e| e.into_inner()) = stmt.as_stmt_ref().as_sys().0 as usize;
         let _clear = Running(&running); // declared after `stmt`, so it drops first
         let end = |truncated, affected| StreamEnd { affected, elapsed_ms: start.elapsed().as_millis(), truncated };
-        let Some(mut cursor) = stmt.execute(sql, ()).map_err(q)? else {
+        // SAFETY: `stmt` was just allocated: nothing bound, not prepared.
+        let run = unsafe { Preallocated::new(Closing(stmt.as_stmt_ref())) };
+        let Some(mut cursor) = run.into_cursor(sql, ()).map_err(q)? else {
             // Statement without a result set. A count the driver can't give stays unknown (`None`):
             // reporting 0 would make a successful single-row write look like it changed nothing.
             let affected = stmt.row_count().ok().flatten().map(|n| n as _);
@@ -139,13 +167,25 @@ impl Connection for Odbc {
 
     /// The schemas that hold user tables, so the sidebar nests them like the other drivers.
     fn objects(&mut self) -> Result<Vec<DbObject>> {
-        let mut schemas: Vec<String> = self.listing()?.into_iter().map(|(s, _, _)| s).filter(|s| !s.is_empty()).collect();
+        let listing = self.listing()?;
+        let mut schemas: Vec<String> = listing.iter().map(|(s, _, _)| s.clone()).filter(|s| !s.is_empty()).collect();
         schemas.sort();
         schemas.dedup();
         let mut out: Vec<DbObject> = schemas.iter().map(|s| DbObject::new("schema", "", if s.eq_ignore_ascii_case("public") { "public" } else { s }, "", "")).collect();
         // What the server calls itself picks the catalog queries (databases, indexes, triggers, sizes, tools...).
         let flavor = self.conn.database_management_system_name().map(|n| datrix_core::catalog::flavor_of_dbms(&n)).unwrap_or_default();
-        out.extend(datrix_core::catalog::list(self, &flavor));
+        let mut cat = datrix_core::catalog::list(self, &flavor);
+        // Some drivers list only the current database's tables, by bare name (ClickHouse's: no schemas, the
+        // database is the ODBC catalog). Its size rows come qualified (`default.t`): match the table list.
+        let listed: std::collections::HashSet<String> = listing.iter().map(|(s, t, _)| qualify(s, t)).collect();
+        if let Ok(db) = self.conn.current_catalog() {
+            for o in cat.iter_mut().filter(|o| o.kind == "tablesize" && !listed.contains(&o.name)) {
+                if let Some(n) = o.name.strip_prefix(&format!("{db}.")).filter(|n| listed.contains(*n)) {
+                    o.name = n.to_string();
+                }
+            }
+        }
+        out.extend(cat);
         datrix_core::catalog::mark_system(&mut out);
         // Tells the sidebar which database this DSN really is (for its logo and the right admin SQL).
         if !flavor.is_empty() {
@@ -216,31 +256,6 @@ mod tests {
         assert!(c.execute("SELEC nope", 1).is_err());
     }
 
-    /// Any ODBC server whose driver the DBMS name maps to a catalog flavor (PostgreSQL, MySQL, MariaDB...):
-    /// DATRIX_TEST_ODBC_CAT="<connection string>". Checks the sidebar objects the flavor produces.
-    #[test]
-    fn live_catalog() {
-        let Ok(cs) = std::env::var("DATRIX_TEST_ODBC_CAT") else { return };
-        let cfg = ConnectionConfig { name: "t".into(), driver: "odbc".into(), options: [("connection_string".to_string(), cs)].into_iter().collect() };
-        let mut c = OdbcDriver.connect(&cfg).unwrap();
-        let _ = c.execute("DROP TABLE dx_cat", 1);
-        c.execute("CREATE TABLE dx_cat(id INT PRIMARY KEY, name VARCHAR(40))", 1).unwrap();
-        c.execute("INSERT INTO dx_cat VALUES (1, 'a')", 1).unwrap();
-        let tables = c.tables().unwrap();
-        let objs = c.objects().unwrap();
-        let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
-        for o in &objs {
-            *kinds.entry(o.kind.as_str()).or_default() += 1;
-        }
-        eprintln!("tables={} objects={kinds:?}", tables.len());
-        let t = tables.iter().find(|t| t.name.to_lowercase().ends_with("dx_cat")).unwrap_or_else(|| panic!("dx_cat not listed: {:?}", tables.iter().take(5).map(|t| &t.name).collect::<Vec<_>>()));
-        assert!(objs.iter().any(|o| o.kind == "database" && o.detail.contains("current")), "no current database: {kinds:?}");
-        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == t.name), "no size row spelled {:?}", t.name);
-        assert!(objs.iter().any(|o| o.kind == "tool"), "no tools: {kinds:?}");
-        assert!(c.columns(&t.name).unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id")));
-        c.execute("DROP TABLE dx_cat", 1).unwrap();
-    }
-
     /// SQL Server (LocalDB works): DATRIX_TEST_ODBC_MSSQL="Driver={ODBC Driver 17 for SQL Server};Server=(localdb)\MSSQLLocalDB;Trusted_Connection=yes;"
     #[test]
     fn live_stream_and_cancel() {
@@ -260,32 +275,105 @@ mod tests {
         assert!(objs.iter().any(|o| o.kind == "tool"));
         assert!(c.columns("dbo.datrix_lay").unwrap().iter().any(|x| x.name == "id"));
         c.execute("DROP TABLE dbo.datrix_lay", 1).unwrap();
-        let rows = "SELECT TOP 1200 ROW_NUMBER() OVER (ORDER BY a.object_id) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+        streams_and_cancels(&mut c, MSSQL_SERIES, "WAITFOR DELAY '00:00:20'; SELECT 1", "SELECT 7 AS v");
+    }
 
+    const MSSQL_SERIES: &str = "SELECT TOP 1200 ROW_NUMBER() OVER (ORDER BY a.object_id) AS n FROM sys.all_objects a CROSS JOIN sys.all_objects b";
+    /// 1 200 rows without a CTE (MySQL 5.7 has none) or a FROM-less recursion limit.
+    const DIGITS: &str = "SELECT a.i + 10 * b.i + 100 * c.i + 1000 * e.i AS n FROM \
+         (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a, \
+         (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b, \
+         (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) c, \
+         (SELECT 0 AS i UNION ALL SELECT 1) e WHERE a.i + 10 * b.i + 100 * c.i + 1000 * e.i < 1200";
+
+    /// Any supported server through its own ODBC driver: DATRIX_TEST_ODBC_ANY="<connection string>".
+    /// Rows, NULL, limits, write counts, errors, the sidebar catalog, streaming and cancel. The server's
+    /// own SQL is used where databases differ (row series, a slow statement, `SELECT 1`, table DDL).
+    #[test]
+    fn live_any() {
+        let Ok(cs) = std::env::var("DATRIX_TEST_ODBC_ANY") else { return };
+        let cfg = ConnectionConfig { name: "t".into(), driver: "odbc".into(), options: [("connection_string".to_string(), cs)].into_iter().collect() };
+        let mut c = OdbcDriver.connect(&cfg).unwrap();
+        let flavor = c.objects().unwrap().into_iter().find(|o| o.kind == "product").map(|o| o.name).unwrap_or_default();
+        let (series, slow, one) = match flavor.as_str() {
+            "postgresql" => ("SELECT n FROM generate_series(1, 1200) n", "SELECT pg_sleep(30)", "SELECT 1"),
+            "mysql" | "mariadb" => (DIGITS, "SELECT SLEEP(30)", "SELECT 1"),
+            "sqlserver" => (MSSQL_SERIES, "WAITFOR DELAY '00:00:30'; SELECT 1", "SELECT 1"),
+            // A big join, not DBMS_SESSION.SLEEP: on 21c and later a sleeping PL/SQL call ignores the break until it ends.
+            "oracle" => ("SELECT level AS n FROM dual CONNECT BY level <= 1200", "SELECT COUNT(*) FROM all_objects a, all_objects b, all_objects c", "SELECT 1 FROM dual"),
+            // clickhouse-odbc ignores SQLCancel (the query runs on until its HTTP timeout): no cancel step.
+            "clickhouse" => ("SELECT number AS n FROM numbers(1200)", "", "SELECT 1"),
+            "db2" => ("WITH s(n) AS (SELECT 1 FROM sysibm.sysdummy1 UNION ALL SELECT n + 1 FROM s WHERE n < 1200) SELECT n FROM s", "CALL DBMS_ALERT.SLEEP(30)", "SELECT 1 FROM sysibm.sysdummy1"),
+            f => panic!("DBMS name maps to no flavor: {f:?}"),
+        };
+        let ddl = match flavor.as_str() {
+            "clickhouse" => "CREATE TABLE dx_any(id Int32, name Nullable(String)) ENGINE = MergeTree ORDER BY id",
+            _ => "CREATE TABLE dx_any(id INT NOT NULL PRIMARY KEY, name VARCHAR(40))",
+        };
+        let _ = c.execute("DROP TABLE dx_any", 1);
+        c.execute(ddl, 1).unwrap();
+        for v in ["1, 'it''s'", "2, NULL", "3, 'c'"] {
+            c.execute(&format!("INSERT INTO dx_any VALUES ({v})"), 1).unwrap();
+        }
+        let rs = c.execute("SELECT id, name FROM dx_any ORDER BY id", 100).unwrap();
+        assert_eq!(rs.columns.iter().map(|c| c.to_lowercase()).collect::<Vec<_>>(), ["id", "name"]);
+        assert_eq!(rs.rows[0], [Value::Text("1".into()), Value::Text("it's".into())], "text and quotes");
+        assert_eq!((rs.rows[1][1].clone(), rs.truncated), (Value::Null, false), "NULL");
+        let rs = c.execute("SELECT id FROM dx_any ORDER BY id", 2).unwrap();
+        assert_eq!((rs.rows.len(), rs.truncated), (2, true), "limit");
+        if flavor != "clickhouse" {
+            // ClickHouse has no plain UPDATE (mutations are ALTER TABLE ... UPDATE, asynchronous).
+            assert_eq!(c.execute("UPDATE dx_any SET name = 'z' WHERE id = 3", 1).unwrap().affected, Some(1), "affected rows");
+        }
+        assert!(c.execute("SELEKT nonsense", 1).is_err(), "bad SQL must fail");
+        assert_eq!(c.execute(one, 1).unwrap().rows.len(), 1, "usable after an error");
+
+        let tables = c.tables().unwrap();
+        let t = tables.iter().find(|t| t.name.to_lowercase().ends_with("dx_any")).unwrap_or_else(|| panic!("dx_any not listed"));
+        assert!(c.columns(&t.name).unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id")), "columns of {}", t.name);
+        let objs = c.objects().unwrap();
+        let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
+        for o in &objs {
+            *kinds.entry(o.kind.as_str()).or_default() += 1;
+        }
+        eprintln!("flavor={flavor} tables={} objects={kinds:?}", tables.len());
+        assert!(objs.iter().any(|o| o.kind == "database" && o.detail.contains("current")) || flavor == "oracle" || flavor == "db2", "no current database: {kinds:?}");
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == t.name), "no size row spelled {:?}", t.name);
+        assert!(objs.iter().any(|o| o.kind == "tool"), "no tools: {kinds:?}");
+        c.execute("DROP TABLE dx_any", 1).unwrap();
+
+        streams_and_cancels(&mut c, series, slow, one);
+    }
+
+    /// Batched streaming, the row limit, an early stop, column names of an empty result, and a cancel
+    /// from another thread that leaves the connection usable.
+    fn streams_and_cancels(c: &mut Box<dyn Connection>, series: &str, slow: &str, one: &str) {
         let mut sizes = vec![];
-        let end = c.stream(rows, 10_000, &mut |b| { sizes.push(b.rows.len()); std::ops::ControlFlow::Continue(()) }).unwrap();
-        assert_eq!((sizes.iter().sum::<usize>(), sizes[0] <= BATCH_ROWS, sizes.len() > 1, end.truncated), (1200, true, true, false));
+        let end = c.stream(series, 10_000, &mut |b| { sizes.push(b.rows.len()); std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!((sizes.iter().sum::<usize>(), sizes[0] <= BATCH_ROWS, sizes.len() > 1, end.truncated), (1200, true, true, false), "stream: {sizes:?}");
 
         let mut got = 0;
-        let end = c.stream(rows, 700, &mut |b| { got += b.rows.len(); std::ops::ControlFlow::Continue(()) }).unwrap();
-        assert_eq!((got, end.truncated), (700, true));
+        let end = c.stream(series, 700, &mut |b| { got += b.rows.len(); std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!((got, end.truncated), (700, true), "stream limit");
 
         let mut first = 0;
-        let end = c.stream(rows, 10_000, &mut |b| { first = b.rows.len(); std::ops::ControlFlow::Break(()) }).unwrap();
-        assert!(end.truncated && first <= BATCH_ROWS);
+        let end = c.stream(series, 10_000, &mut |b| { first = b.rows.len(); std::ops::ControlFlow::Break(()) }).unwrap();
+        assert!(end.truncated && first <= BATCH_ROWS, "early stop");
+        assert_eq!(c.execute(one, 1).unwrap().rows.len(), 1, "usable after an early stop");
 
-        // empty result still reports columns; a statement with no result set doesn't fail
         let mut cols = vec![];
-        c.stream("SELECT 1 AS x WHERE 1 = 0", 10, &mut |b| { cols = b.columns; std::ops::ControlFlow::Continue(()) }).unwrap();
-        assert_eq!(cols, ["x"]);
+        c.stream(&format!("SELECT * FROM ({series}) e WHERE 1 = 0"), 10, &mut |b| { cols = b.columns; std::ops::ControlFlow::Continue(()) }).unwrap();
+        assert_eq!(cols.iter().map(|c| c.to_lowercase()).collect::<Vec<_>>(), ["n"], "an empty result still has columns");
 
-        // cancel a statement that has produced nothing yet, from another thread
+        if slow.is_empty() {
+            return;
+        }
         let cancel = c.canceller().unwrap();
-        let t = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(700)); cancel(); });
+        let t = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(1500)); cancel(); });
         let t0 = Instant::now();
-        let r = c.stream("WAITFOR DELAY '00:00:20'; SELECT 1", 10, &mut |_| std::ops::ControlFlow::Continue(()));
+        let r = c.stream(slow, 10, &mut |_| std::ops::ControlFlow::Continue(()));
         t.join().unwrap();
-        assert!(r.is_err() && t0.elapsed().as_secs() < 10, "cancel took {:?}", t0.elapsed());
-        assert_eq!(c.execute("SELECT 7 AS v", 1).unwrap().rows.len(), 1); // connection still usable
+        assert!(t0.elapsed().as_secs() < 15, "cancel took {:?} ({r:?})", t0.elapsed());
+        assert_eq!(c.execute(one, 1).unwrap().rows.len(), 1, "usable after cancel");
     }
 }

@@ -291,7 +291,10 @@ impl Connection for Jdbc {
         // The flavor's own catalog (databases, indexes, triggers, tools...) replaces the generic routine list.
         let flavor = self.flavor.clone();
         let found = catalog::list(self, &flavor);
-        if !found.iter().any(|o| matches!(o.kind.as_str(), "function" | "procedure")) {
+        // Only for flavors with no routine queries of their own. An empty answer from those means "none", and the
+        // generic fallback can be very slow: Oracle's getProcedures() took ~6 minutes on an account with no routines.
+        let has_routine_queries = catalog::queries(&flavor).iter().any(|(k, _)| matches!(*k, "function" | "procedure"));
+        if !has_routine_queries {
             if let Ok(rows) = self.rpc(&["ROUTINES"]) {
                 out.extend(rows.into_iter().filter(|m| m[0] == "R").map(|m| DbObject::new(if m[3] == "1" { "procedure" } else { "function" }, &schema_name(&m[1]), &m[2], "", "")));
             }

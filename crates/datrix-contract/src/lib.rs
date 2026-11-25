@@ -68,8 +68,14 @@ pub fn run(driver: &dyn Driver, cfg: &ConnectionConfig) {
     cancelling(id, c);
 }
 
-/// 1 200 rows with no recursion (MySQL caps recursive CTEs at 1 000 iterations).
-const SERIES: &str = "WITH d(i) AS (SELECT 0 UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4     UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9)     SELECT a.i + 10 * b.i + 100 * c.i + 1000 * e.i AS n FROM d a, d b, d c, d e WHERE a.i + 10 * b.i + 100 * c.i + 1000 * e.i < 1200";
+/// 1 200 rows with no recursion (MySQL caps recursive CTEs at 1 000 iterations) and no CTE at all
+/// (MySQL 5.7 has none): four copies of a ten-digit derived table.
+const SERIES: &str = "SELECT a.i + 10 * b.i + 100 * c.i + 1000 * e.i AS n FROM \
+     (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) a, \
+     (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) b, \
+     (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8 UNION ALL SELECT 9) c, \
+     (SELECT 0 AS i UNION ALL SELECT 1) e \
+     WHERE a.i + 10 * b.i + 100 * c.i + 1000 * e.i < 1200";
 
 fn streaming(id: &str, c: &mut dyn Connection) {
     // 7. every row arrives, in bounded batches, header first

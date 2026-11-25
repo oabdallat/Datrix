@@ -26,6 +26,19 @@ fn main() {
     let (classes, jar) = (out.join("classes"), out.join("sidecar.jar"));
     let _ = std::fs::remove_dir_all(&classes);
     let _ = std::fs::write(&jar, b"");
+    // A sidecar jar compiled elsewhere (e.g. in a JDK container) for machines with only a Java runtime.
+    println!("cargo:rerun-if-env-changed=DATRIX_SIDECAR_JAR");
+    if let Some(pre) = std::env::var_os("DATRIX_SIDECAR_JAR") {
+        println!("cargo:rerun-if-changed={}", Path::new(&pre).display());
+        let n = std::fs::copy(&pre, &jar).expect("DATRIX_SIDECAR_JAR must point at a readable sidecar jar");
+        // An empty jar means "not built" to the plugin, which would then quietly need a full JDK.
+        assert!(n > 0, "DATRIX_SIDECAR_JAR points at an empty file");
+        let modified = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+        if modified(Path::new(&pre)) < modified(Path::new("sidecar/Sidecar.java")) {
+            println!("cargo:warning=DATRIX_SIDECAR_JAR is older than sidecar/Sidecar.java: rebuild it or the plugin ships a stale sidecar");
+        }
+        return;
+    }
     let built = std::fs::create_dir_all(&classes).is_ok()
         && run(Command::new(tool("javac")).args(["--release", "11", "-d"]).arg(&classes).arg("sidecar/Sidecar.java"))
         && run(Command::new(tool("jar")).args(["--create", "--file"]).arg(&jar).arg("-C").arg(&classes).arg("."));

@@ -649,8 +649,8 @@ impl App {
         let mut opts: Vec<(String, String, bool, String)> = providers::PROVIDERS
             .iter()
             .map(|p| {
-                let ready = p.variants.iter().any(|v| !self.pick_missing(v.pick));
-                let status = if ready { "Ready".to_string() } else { p.variants.iter().map(|v| v.label).collect::<Vec<_>>().join(" \u{b7} ") };
+                let ready = providers::visible(p, "").any(|v| !self.pick_missing(v.pick));
+                let status = if ready { "Ready".to_string() } else { providers::visible(p, "").map(|v| v.label).collect::<Vec<_>>().join(" \u{b7} ") };
                 (p.id.to_string(), p.name.to_string(), ready, status)
             })
             .collect();
@@ -831,15 +831,17 @@ impl App {
                 col = col.push(frow("Folder", pick(folders, FolderOpt(f.folder.clone()), Msg::FormFolder)));
                 col = col.push(th::hline());
                 if let Some(p) = provider.filter(|p| p.id != "sqlite" && f.original.is_some()) {
-                    let cur = p.variants.iter().position(|v| v.pick == cur_pick).unwrap_or(0);
-                    let note = format!("{}{} \u{b7} {}", if cur == 0 && p.variants.len() > 1 { "Recommended \u{b7} " } else { "" }, p.variants[cur].note, if installed { "installed" } else { "not installed" });
+                    let vars: Vec<&providers::Variant> = providers::visible(p, &cur_pick).collect();
+                    let cur = vars.iter().position(|v| v.pick == cur_pick).unwrap_or(0);
+                    let rec = vars.len() > 1 && vars[cur].pick == providers::default_pick(p.id);
+                    let note = format!("{}{} \u{b7} {}", if rec { "Recommended \u{b7} " } else { "" }, vars[cur].note, if installed { "installed" } else { "not installed" });
                     let note = text(note).size(11.5).style(if installed { th::t_ok } else { th::t_faint }).wrapping(text::Wrapping::None);
-                    let picks: Vec<&'static str> = p.variants.iter().map(|v| v.pick).collect();
+                    let picks: Vec<&'static str> = vars.iter().map(|v| v.pick).collect();
                     let choice: El = if picks.len() > 1 {
-                        let items: Vec<(usize, &'static str)> = p.variants.iter().enumerate().map(|(i, v)| (i, v.label)).collect();
+                        let items: Vec<(usize, &'static str)> = vars.iter().enumerate().map(|(i, v)| (i, v.label)).collect();
                         segmented(&items, cur, move |i| Msg::SetVariant(picks[i].to_string()))
                     } else {
-                        text(p.variants[0].label).size(12.5).into()
+                        text(vars[0].label).size(12.5).into()
                     };
                     col = col.push(frow("Driver", row![choice, note].spacing(10).align_y(Center).into()));
                 }
@@ -974,11 +976,13 @@ impl App {
         let Some(p) = providers::provider_of(&cur_pick) else { return self.pick_view(f) };
         let installed = !self.pick_missing(&cur_pick);
         let mut cards = Column::new().spacing(8);
-        for (i, v) in p.variants.iter().enumerate() {
+        let vars: Vec<&providers::Variant> = providers::visible(p, &cur_pick).collect();
+        let rec = providers::default_pick(p.id);
+        for v in &vars {
             let on = v.pick == cur_pick;
             let ready = !self.pick_missing(v.pick);
             let mut title = row![text(v.label).size(13).font(th::semibold())].spacing(8).align_y(Center);
-            if i == 0 && p.variants.len() > 1 {
+            if v.pick == rec && vars.len() > 1 {
                 title = title.push(container(text("Recommended").size(10).font(th::semibold())).padding([1, 6]).style(th::chip(th::ok)));
             }
             let status = text(if ready { "Installed" } else { "Not installed" }).size(11.5).style(if ready { th::t_ok } else { th::t_faint });
