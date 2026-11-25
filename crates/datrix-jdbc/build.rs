@@ -26,6 +26,13 @@ fn main() {
     let (classes, jar) = (out.join("classes"), out.join("sidecar.jar"));
     let _ = std::fs::remove_dir_all(&classes);
     let _ = std::fs::write(&jar, b"");
+    // A sidecar jar compiled elsewhere (e.g. in a JDK container) for machines with only a Java runtime.
+    println!("cargo:rerun-if-env-changed=DATRIX_SIDECAR_JAR");
+    if let Some(pre) = std::env::var_os("DATRIX_SIDECAR_JAR") {
+        println!("cargo:rerun-if-changed={}", Path::new(&pre).display());
+        std::fs::copy(&pre, &jar).expect("DATRIX_SIDECAR_JAR must point at a readable sidecar jar");
+        return;
+    }
     let built = std::fs::create_dir_all(&classes).is_ok()
         && run(Command::new(tool("javac")).args(["--release", "11", "-d"]).arg(&classes).arg("sidecar/Sidecar.java"))
         && run(Command::new(tool("jar")).args(["--create", "--file"]).arg(&jar).arg("-C").arg(&classes).arg("."));

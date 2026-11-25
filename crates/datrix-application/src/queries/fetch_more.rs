@@ -86,7 +86,12 @@ mod tests {
         if let Some(c) = cfg("mysql", "DATRIX_TEST_MYSQL", "root") {
             conns.push(datrix_mysql::MysqlDriver.connect(&c).unwrap());
         }
+        // MySQL 5.7 has no CTEs at all, so there the same 25 rows come from a plain derived table.
+        let no_cte = "SELECT a.i + 5 * b.i + 1 AS i FROM (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) a, \
+                      (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) b ORDER BY i";
         for mut c in conns {
+            let old_mysql = matches!(c.execute("SELECT VERSION()", 1).ok().and_then(|r| r.rows.first().and_then(|r| r.first().cloned())), Some(datrix_core::Value::Text(v)) if v.starts_with("5."));
+            let q = if old_mysql { no_cte } else { q };
             let mut n = 0;
             for offset in [0, 10, 20] {
                 n += c.execute(&sql(q, offset, 10, D).unwrap(), 100).unwrap().rows.len();
