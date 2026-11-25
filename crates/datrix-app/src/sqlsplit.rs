@@ -48,12 +48,29 @@ fn code_words(sql: &str) -> Vec<String> {
     out
 }
 
-/// True for a statement that may add, remove or change tables and other objects.
+/// True for a statement that may add, remove or change tables and other objects, or Redis / Valkey keys (the
+/// sidebar lists keys too).
 pub fn changes_schema(sql: &str) -> bool {
-    // A script batched in one editor run can hold DDL anywhere, so look at every statement.
-    statements(sql).iter().any(|(a, b)| {
-        let first = code_words(&sql[*a..*b]).into_iter().next().unwrap_or_default();
-        matches!(first.as_str(), "create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke")
+    // A script batched in one editor run can hold DDL anywhere, so look at every statement (and every line: a Redis
+    // console runs one command per line).
+    statements(sql).iter().flat_map(|(a, b)| sql[*a..*b].lines()).any(|l| {
+        let first = code_words(l).into_iter().next().unwrap_or_default();
+        matches!(
+            first.as_str(),
+            "create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke" | "del" | "unlink" | "renamenx" | "copy" | "move" | "restore" | "set" | "setex"
+                | "psetex" | "setnx" | "mset" | "msetnx" | "expire" | "pexpire" | "expireat" | "pexpireat" | "persist" | "flushdb" | "flushall" | "swapdb"
+        )
+    })
+}
+
+/// Why a statement deserves a second look before it runs: one that wipes a whole Redis / Valkey database or
+/// server, or stops the server. None for everything else.
+pub fn destructive(sql: &str) -> Option<&'static str> {
+    sql.lines().find_map(|l| match code_words(l).first().map(String::as_str) {
+        Some("flushall") => Some("FLUSHALL deletes every key in every database of this server."),
+        Some("flushdb") => Some("FLUSHDB deletes every key in this database."),
+        Some("shutdown") => Some("SHUTDOWN stops the server."),
+        _ => None,
     })
 }
 
@@ -229,5 +246,13 @@ select \"x;\"", "/* ; */ select 1"]);
     fn offsets_count_chars_not_bytes() {
         assert_eq!(offset("a\u{e9}b\nxy", 0, 2), 3);
         assert_eq!(offset("ab\ncd", 1, 1), 4);
+    }
+
+    #[test]
+    fn wiping_commands_are_flagged_and_key_writes_refresh_the_sidebar() {
+        assert!(destructive("GET a\nflushall").is_some() && destructive("FLUSHDB ASYNC").is_some());
+        assert!(destructive("SELECT 1").is_none() && destructive("GET flushall").is_none());
+        assert!(changes_schema("SET a 1") && changes_schema("GET x\nDEL a") && changes_schema("CREATE TABLE t(a int)"));
+        assert!(!changes_schema("GET a") && !changes_schema("SELECT * FROM t"));
     }
 }

@@ -353,6 +353,83 @@ impl App {
                 Task::none()
             }
             Msg::RefreshConn(name) => self.refresh(&name),
+            Msg::KeyCmd(sess, title, cmd) => {
+                let id = self.add_tab(title, &cmd, Some(sess));
+                self.active = id;
+                Task::none()
+            }
+            Msg::KeyRun(sess, cmd) => {
+                let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+                self.status = format!("Running {cmd}...");
+                Task::perform(
+                    blocking(move || {
+                        let rs = with_conn(&conn, |c| c.execute(&cmd, 1))?;
+                        Ok(match rs.affected {
+                            Some(n) => format!("{cmd}: {n} key(s) changed"),
+                            None => format!("{cmd}: done"),
+                        })
+                    }),
+                    move |r| Msg::KeyDone(sess.clone(), r),
+                )
+            }
+            Msg::KeyDone(sess, r) => match r {
+                Ok(m) => {
+                    self.status = m;
+                    self.refresh(&sess)
+                }
+                Err(e) => {
+                    self.status = e;
+                    Task::none()
+                }
+            },
+            Msg::CountKeys(sess, prefix) => {
+                let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+                self.menu = None;
+                self.status = format!("Counting keys under {prefix}...");
+                let p = prefix.clone();
+                Task::perform(
+                    blocking(move || {
+                        let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                        delete_keys::matching(g.as_mut(), &p).map_err(|e| e.to_string())
+                    }),
+                    move |r| Msg::KeysCounted(sess.clone(), prefix.clone(), r),
+                )
+            }
+            Msg::KeysCounted(sess, prefix, r) => match r {
+                Ok(keys) if keys.is_empty() => {
+                    self.status = format!("No keys start with {prefix}");
+                    Task::none()
+                }
+                Ok(keys) => {
+                    self.status.clear();
+                    let n = keys.len();
+                    self.update(Msg::Ask(
+                        format!("Delete all {n} key(s) that start with '{prefix}'? This cannot be undone."),
+                        "Delete keys",
+                        Box::new(Msg::DeleteKeys(sess, keys)),
+                    ))
+                }
+                Err(e) => {
+                    self.status = format!("Could not list the keys: {e}");
+                    Task::none()
+                }
+            },
+            Msg::DeleteKeys(sess, keys) => {
+                let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+                self.status = format!("Deleting {} key(s)...", keys.len());
+                Task::perform(
+                    blocking(move || {
+                        let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                        delete_keys::execute(g.as_mut(), &keys).map(|n| format!("Deleted {n} key(s)")).map_err(|e| e.to_string())
+                    }),
+                    move |r| Msg::KeyDone(sess.clone(), r),
+                )
+            }
+            Msg::RunConfirmed(id, sql) => self.run_in_tab(id, sql),
+            Msg::RunScriptConfirmed => {
+                self.script_confirmed = true;
+                self.update(Msg::RunScript)
+            }
             Msg::ToggleSystem => {
                 self.show_system = !self.show_system;
                 Task::none()
@@ -549,7 +626,6 @@ impl App {
             Msg::Run | Msg::Explain => {
                 let id = self.active;
                 let explain = matches!(msg, Msg::Explain);
-                let driver = self.active_tab().session.as_deref().and_then(|s| self.saved_of(s)).map(|c| c.driver.clone()).unwrap_or_default();
                 let Some(t) = self.tab(id) else { return Task::none() };
                 t.queue.clear();
                 t.script = None;
@@ -572,15 +648,14 @@ impl App {
                     return Task::none();
                 }
                 if explain {
-                    let prefix = match driver.as_str() {
-                        "sqlite" => "EXPLAIN QUERY PLAN ",
-                        "postgres" | "mysql" => "EXPLAIN ",
-                        _ => {
-                            self.status = "Explain plan is available for SQLite, PostgreSQL and MySQL connections".into();
-                            return Task::none();
-                        }
+                    let Some(prefix) = self.explain_prefix(self.active_tab().session.as_deref()) else {
+                        self.status = "Explain plan is available for SQLite, PostgreSQL and MySQL connections".into();
+                        return Task::none();
                     };
                     sql = format!("{prefix}{}", sql.trim());
+                }
+                if let Some(what) = sqlsplit::destructive(&sql) {
+                    return self.update(Msg::Ask(format!("{what} Run it?"), "Run", Box::new(Msg::RunConfirmed(id, sql))));
                 }
                 self.run_in_tab(id, sql)
             }
@@ -588,6 +663,13 @@ impl App {
                 let id = self.active;
                 let Some(t) = self.tab(id) else { return Task::none() };
                 let text = t.editor.selection().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.editor.text());
+                if let Some(what) = sqlsplit::destructive(&text)
+                    && self.confirm.is_none()
+                    && !std::mem::take(&mut self.script_confirmed)
+                {
+                    return self.update(Msg::Ask(format!("{what} Run the script?"), "Run", Box::new(Msg::RunScriptConfirmed)));
+                }
+                let Some(t) = self.tab(id) else { return Task::none() };
                 let mut list: std::collections::VecDeque<String> = sqlsplit::statements(&text).into_iter().map(|(a, b)| text[a..b].to_string()).collect();
                 let Some(first) = list.pop_front() else { return Task::none() };
                 t.table = None;
@@ -775,6 +857,11 @@ impl App {
                 Task::none()
             }
             Msg::TxMode(sess, manual) => {
+                let driver = self.saved_of(&sess).map(|c| c.driver.clone()).unwrap_or_default();
+                if manual && self.registry.get(&driver).is_some_and(|d| !d.capabilities().transactions) {
+                    self.status = format!("{sess} has no transactions: every command takes effect at once");
+                    return Task::none();
+                }
                 let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
                 s.manual = manual;
                 if !manual && s.pending {
@@ -901,7 +988,8 @@ impl App {
                 let asker = self.connect_tab.remove(&name);
                 match r {
                     Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
-                        self.status = format!("Connected to {name} · {} tables", tree::visible_tables(&tables, &objects, self.show_system));
+                        let (n, what) = tree::summary(&tables, &objects, self.show_system);
+                        self.status = format!("Connected to {name} · {n} {what}");
                         if let Some(n) = objects_note {
                             self.status.push_str(&format!(" · {n}"));
                         }
@@ -1021,7 +1109,7 @@ impl App {
                 let id = self.add_tab(o.name.clone(), &o.ddl, Some(sess));
                 self.active = id;
                 // Tools and catalog entries are queries: show their result straight away.
-                if matches!(o.kind.as_str(), "tool" | "job" | "key" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace") {
+                if matches!(o.kind.as_str(), "tool" | "job" | "key" | "keypage" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace") {
                     return self.run_in_tab(id, o.ddl.clone());
                 }
                 Task::none()

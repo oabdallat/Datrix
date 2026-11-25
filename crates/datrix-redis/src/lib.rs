@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 pub struct RedisDriver;
 
 /// Keys listed in the sidebar; the console's `SCAN` reaches the rest.
-// ponytail: flat list of the first 1000 keys; page with SCAN cursors and group by `:` once the tree has a key browser (DTX-011).
+// ponytail: about 1000 keys, then a "More keys" item continues the SCAN in the console; a paged key browser is DTX-011.
 const KEY_CAP: usize = 1000;
 
 impl Driver for RedisDriver {
@@ -110,24 +110,6 @@ fn split_args(line: &str) -> Result<Vec<Vec<u8>>> {
     }
 }
 
-/// An argument as the console reads it back (see [`split_args`]); always quoted, so any key is safe.
-fn quote_arg(b: &[u8]) -> String {
-    let mut s = String::from("\"");
-    for &c in b {
-        match c {
-            b'"' => s.push_str("\\\""),
-            b'\\' => s.push_str("\\\\"),
-            b'\n' => s.push_str("\\n"),
-            b'\r' => s.push_str("\\r"),
-            b'\t' => s.push_str("\\t"),
-            0x20..=0x7e => s.push(c as char),
-            _ => s.push_str(&format!("\\x{c:02x}")),
-        }
-    }
-    s.push('"');
-    s
-}
-
 fn text(b: &[u8]) -> String {
     String::from_utf8_lossy(b).into_owned()
 }
@@ -169,7 +151,28 @@ fn render(v: &R) -> String {
 /// like `ZRANGE .. WITHSCORES`, one column per position), `INFO` and other multi-line text one row per line.
 fn to_result(cmd: &str, v: R) -> ResultSet {
     let one = |name: &str, rows: Vec<Vec<Value>>| ResultSet { columns: vec![name.into()], rows, ..Default::default() };
+    let scan = ["scan", "sscan", "hscan", "zscan"].into_iter().find(|c| cmd.eq_ignore_ascii_case(c));
     match v {
+        // `[cursor, [items]]`: one row per key / member (field and value pairs for HSCAN and ZSCAN), the cursor to
+        // continue with on the first row (0 = done). A page can be empty while the cursor goes on (MATCH).
+        R::Array(xs) if scan.is_some() && xs.len() == 2 && matches!(&xs[1], R::Array(_)) => {
+            let R::Array(items) = &xs[1] else { unreachable!() };
+            let pairs = matches!(scan, Some("hscan" | "zscan"));
+            let mut columns: Vec<String> = if pairs { vec!["field".into(), "value".into()] } else { vec!["key".into()] };
+            columns.push("next cursor".into());
+            let mut rows: Vec<Vec<Value>> = if pairs {
+                items.chunks(2).map(|p| vec![cell(&p[0]), p.get(1).map_or(Value::Null, cell), Value::Null]).collect()
+            } else {
+                items.iter().map(|k| vec![cell(k), Value::Null]).collect()
+            };
+            if rows.is_empty() {
+                rows.push(vec![Value::Null; columns.len()]);
+            }
+            if let Some(last) = rows[0].last_mut() {
+                *last = cell(&xs[0]);
+            }
+            ResultSet { columns, rows, ..Default::default() }
+        }
         R::Attribute { data, .. } => to_result(cmd, *data),
         R::Map(kv) => ResultSet { columns: vec!["key".into(), "value".into()], rows: kv.iter().map(|(k, v)| vec![cell(k), cell(v)]).collect(), ..Default::default() },
         R::Array(xs) | R::Set(xs) => {
@@ -205,14 +208,35 @@ fn to_result(cmd: &str, v: R) -> ResultSet {
     }
 }
 
+/// Commands that add, remove or rename keys (or change their expiry). They report what they did as an affected
+/// count, which also tells the app to reload the sidebar's key list.
+fn changes_keys(cmd: &str) -> bool {
+    const KEYSPACE: [&str; 21] = [
+        "del", "unlink", "set", "setex", "psetex", "setnx", "mset", "msetnx", "expire", "pexpire", "expireat", "pexpireat", "persist", "rename",
+        "renamenx", "copy", "move", "restore", "flushdb", "flushall", "swapdb",
+    ];
+    KEYSPACE.iter().any(|c| cmd.eq_ignore_ascii_case(c))
+}
+
 /// Commands that turn the connection into a push stream; the console would hang on them.
 fn refused(cmd: &str) -> bool {
     ["subscribe", "psubscribe", "ssubscribe", "monitor", "sync", "psync"].iter().any(|c| cmd.eq_ignore_ascii_case(c))
 }
 
+/// A key's time to live (ms) in the sidebar's few characters: `45s`, `46m`, `5h`, `3d`.
+fn short_ttl(ms: i64) -> String {
+    let s = (ms + 999) / 1000;
+    match s {
+        ..100 => format!("{s}s"),
+        100..6000 => format!("{}m", s / 60),
+        6000..86_400 => format!("{}h", s / 3600),
+        _ => format!("{}d", s / 86_400),
+    }
+}
+
 /// Command that shows a key's value, by its type.
 fn view_command(kind: &str, key: &[u8]) -> String {
-    let k = quote_arg(key);
+    let k = redis_quote(key);
     match kind {
         "string" => format!("GET {k}"),
         "hash" => format!("HGETALL {k}"),
@@ -246,7 +270,12 @@ impl Connection for RedisConn {
             if refused(&cmd) {
                 return Err(Error::Query(format!("{cmd} streams replies forever and is not supported in the console")));
             }
-            rs = to_result(&cmd, self.run(&args)?);
+            let v = self.run(&args)?;
+            rs = match &v {
+                R::Int(n) if changes_keys(&cmd) => ResultSet { affected: Some((*n).max(0) as u64), ..Default::default() },
+                R::Okay | R::SimpleString(_) if changes_keys(&cmd) => ResultSet { affected: Some(1), ..Default::default() },
+                _ => to_result(&cmd, v),
+            };
         }
         rs.truncated = rs.rows.len() > limit;
         rs.rows.truncate(limit);
@@ -278,11 +307,11 @@ impl Connection for RedisConn {
             let (next, page): (u64, Vec<Vec<u8>>) = redis::cmd("SCAN").arg(cursor).arg("COUNT").arg(KEY_CAP).query(&mut self.c).map_err(q)?;
             keys.extend(page);
             cursor = next;
+            // Whole pages only, so the cursor continues exactly after the listed keys.
             if cursor == 0 || keys.len() >= KEY_CAP {
                 break;
             }
         }
-        keys.truncate(KEY_CAP);
         keys.sort();
         let mut p = redis::pipe();
         for k in &keys {
@@ -290,8 +319,11 @@ impl Connection for RedisConn {
         }
         let meta: Vec<(String, i64)> = if keys.is_empty() { vec![] } else { p.query(&mut self.c).map_err(q)? };
         for (k, (kind, ttl)) in keys.iter().zip(meta) {
-            let detail = if ttl > 0 { format!("{kind} · ttl {}s", (ttl + 999) / 1000) } else { kind.clone() };
+            let detail = if ttl > 0 { format!("{kind} · {}", short_ttl(ttl)) } else { kind.clone() };
             out.push(DbObject::new("key", "", &text(k), &detail, &view_command(&kind, k)));
+        }
+        if cursor != 0 {
+            out.push(DbObject::new("keypage", "", "More keys...", "SCAN", &format!("SCAN {cursor} COUNT {KEY_CAP}")));
         }
         let tool = |n: &str, cmd: &str| DbObject::new("tool", "", n, cmd, cmd);
         out.extend([
@@ -337,7 +369,13 @@ mod tests {
         assert_eq!(to_result("GET", R::BulkString(vec![0xff])).rows, vec![vec![Value::Blob(vec![0xff])]]);
         assert_eq!(to_result("SET", R::Okay).rows, vec![vec![Value::Text("OK".into())]]);
         assert_eq!(render(&R::Array(vec![b("id"), R::Array(vec![b("f"), b("v")])])), "[id, [f, v]]");
+        let rs = to_result("SCAN", R::Array(vec![b("17"), R::Array(vec![b("a"), b("b")])]));
+        assert_eq!((rs.columns, rs.rows), (vec!["key".to_string(), "next cursor".into()], vec![vec![Value::Text("a".into()), Value::Text("17".into())], vec![Value::Text("b".into()), Value::Null]]));
+        let rs = to_result("hscan", R::Array(vec![b("0"), R::Array(vec![b("f"), b("v")])]));
+        assert_eq!(rs.rows, vec![vec![Value::Text("f".into()), Value::Text("v".into()), Value::Text("0".into())]]);
+        assert_eq!(to_result("SCAN", R::Array(vec![b("9"), R::Array(vec![])])).rows, vec![vec![Value::Null, Value::Text("9".into())]], "an empty page still carries its cursor");
         assert_eq!((db_index("").unwrap(), db_index("db3").unwrap(), db_index(" 2".trim()).unwrap()), (0, 3, 2));
+        assert_eq!([short_ttl(1), short_ttl(45_000), short_ttl(2_772_000), short_ttl(18_000_000), short_ttl(300_000_000)], ["1s", "45s", "46m", "5h", "3d"]);
         assert!(db_index("x").is_err() && db_index("-1").is_err());
     }
 
@@ -361,10 +399,14 @@ mod tests {
         assert!(rs.truncated && rs.rows.len() == 2);
         assert!(c.execute("HGET dx:s a", 1).is_err(), "WRONGTYPE is an error");
         assert!(c.execute("SUBSCRIBE ch", 1).is_err());
+        assert_eq!(c.execute("SET dx:tmp 1", 1).unwrap().affected, Some(1));
+        assert_eq!(c.execute("DEL dx:tmp dx:nope", 1).unwrap().affected, Some(1), "DEL reports the keys it removed");
+        assert_eq!(c.execute("INCR dx:n", 1).unwrap().rows, vec![vec![Value::Int(1)]], "other replies stay results");
+        c.execute("DEL dx:n", 1).unwrap();
         let objs = c.objects().unwrap();
         assert!(objs.iter().any(|o| o.kind == "database" && o.name == "db15" && o.detail.starts_with("current · 5")), "{objs:?}");
         let s = objs.iter().find(|o| o.kind == "key" && o.name == "dx:s").unwrap();
-        assert!(s.detail.starts_with("string · ttl"), "{}", s.detail);
+        assert_eq!(s.detail, "string · 1m", "TTL 100 s");
         // Every key's sidebar command runs.
         for o in objs.iter().filter(|o| o.kind == "key" || o.kind == "tool") {
             c.execute(&o.ddl, 100).unwrap_or_else(|e| panic!("{}: {e}", o.ddl));

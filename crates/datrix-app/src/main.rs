@@ -12,8 +12,8 @@ mod icons;
 mod menu;
 mod theme;
 
-use datrix_application::commands::{delete_row, edit_cell::{self, EditCell}, import_csv, insert_row};
-use datrix_application::queries::{admin_sql, autocomplete, browse_table, data_tools::{self, CopyFmt, Op}, export_result, fetch_more, generate_sql, schema_snapshot};
+use datrix_application::commands::{delete_keys, delete_row, edit_cell::{self, EditCell}, import_csv, insert_row};
+use datrix_application::queries::{admin_sql, autocomplete, key_commands::{self, KeyAction}, browse_table, data_tools::{self, CopyFmt, Op}, export_result, fetch_more, generate_sql, schema_snapshot};
 use datrix_core::{Batch, Canceller, ColumnInfo, Connection, ConnectionConfig, Dialect, FieldKind, ForeignKey, Registry, ResultSet, StreamEnd, TableInfo, Value, DbObject};
 use datrix_tunnel as tunnel;
 use datrix_plugins as plugins;
@@ -642,6 +642,10 @@ enum Target {
     Conn(String),
     Folder(String),
     Table(String, String),
+    /// A Redis / Valkey key: (session, object index).
+    Key(String, usize),
+    /// A key folder: (session, prefix, keys listed in it). The prefix is empty for the Keys heading.
+    KeyGroup(String, String, usize),
     /// A grid column header of the active tab.
     Column(String),
     /// A cell (row, column) of the active tab's grid.
@@ -728,6 +732,8 @@ struct App {
     menu: Option<Menu>,
     drag: Option<Drag>,
     confirm: Option<Confirm>,
+    /// The next Run script skips the destructive-command question (the user just answered it).
+    script_confirmed: bool,
     /// Sidebar row last clicked ("c:name", "f:path" or "t:conn/table").
     picked: Option<String>,
     layout: Layout,
@@ -804,6 +810,17 @@ enum Msg {
     SqlReady(String, String, generate_sql::Kind, Result<Vec<ColumnInfo>, String>),
     NewScript(String),
     RefreshConn(String),
+    /// Opens a key command in a new tab for review: (session, tab title, command).
+    KeyCmd(String, String, String),
+    /// Runs a key command now, then reloads the key list: (session, command).
+    KeyRun(String, String),
+    KeyDone(String, Result<String, String>),
+    /// Finds every key under a prefix, then asks before deleting them: (session, prefix).
+    CountKeys(String, String),
+    KeysCounted(String, String, Result<Vec<String>, String>),
+    DeleteKeys(String, Vec<String>),
+    /// Runs a statement the user confirmed (FLUSHALL...): (tab, statement).
+    RunConfirmed(u64, String),
     CopyText(String),
     ShowPlugins,
     ClosePlugins,
@@ -826,6 +843,7 @@ enum Msg {
     Edit(text_editor::Action),
     Run,
     RunScript,
+    RunScriptConfirmed,
     Explain,
     ToggleSql,
     StartEdit,
@@ -1027,6 +1045,7 @@ impl App {
             menu: None,
             drag: None,
             confirm: None,
+            script_confirmed: false,
             picked: None,
             layout,
             collapsed: BTreeSet::new(),
@@ -1504,7 +1523,31 @@ impl App {
             Some("oracle") => "oracle",
             Some("clickhouse") => "clickhouse",
             Some("db2") => "db2",
+            Some("redis") => "redis",
             _ => "other",
+        }
+    }
+
+    /// What the session's driver can do (transactions...); unknown drivers get the SQL defaults.
+    fn caps(&self, sess: &str) -> datrix_core::Capabilities {
+        let id = self.saved_of(sess).map(|c| c.driver.as_str()).unwrap_or_default();
+        self.registry.get(id).map_or_else(|| datrix_core::Capabilities::for_driver(id), |d| d.capabilities())
+    }
+
+    /// Label of what the session's editor holds: SQL, or commands for a Redis / Valkey console.
+    fn lang(&self, sess: Option<&str>) -> &'static str {
+        match sess.map(|s| self.flavor(s)) {
+            Some("redis") => "CMD",
+            _ => "SQL",
+        }
+    }
+
+    /// Statement prefix that asks the session's database for a query plan, when Datrix supports one there.
+    fn explain_prefix(&self, sess: Option<&str>) -> Option<&'static str> {
+        match sess.and_then(|s| self.saved_of(s)).map(|c| c.driver.as_str()) {
+            Some("sqlite") => Some("EXPLAIN QUERY PLAN "),
+            Some("postgres" | "mysql") => Some("EXPLAIN "),
+            _ => None,
         }
     }
 

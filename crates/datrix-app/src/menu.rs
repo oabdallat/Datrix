@@ -134,6 +134,44 @@ impl App {
                 }
                 v
             }
+            Target::Key(s, idx) => {
+                let Some(o) = self.session(s).and_then(|x| x.objects.get(*idx)) else { return vec![] };
+                let (name, kind) = (o.name.clone(), key_commands::kind_of(&o.detail));
+                let cmd = |a: KeyAction| key_commands::command(a, &name, kind);
+                let open = |a: KeyAction| Msg::KeyCmd(s.clone(), format!("{} {name}", a.label(kind)), cmd(a));
+                let mut v = vec![
+                    item(Ico::Eye, "Show value", Msg::OpenObject(s.clone(), *idx)),
+                    item(Ico::Edit, KeyAction::Add.label(kind), open(KeyAction::Add)),
+                    Mi::Sep,
+                    item(Ico::Clock, KeyAction::SetTtl.label(kind), open(KeyAction::SetTtl)),
+                ];
+                // The driver adds "· <ttl>" only to keys that expire.
+                if o.detail.contains('\u{b7}') {
+                    v.push(item(Ico::Clock, KeyAction::RemoveTtl.label(kind), Msg::KeyRun(s.clone(), cmd(KeyAction::RemoveTtl))));
+                }
+                v.extend([
+                    item(Ico::Edit, KeyAction::Rename.label(kind), open(KeyAction::Rename)),
+                    Mi::Sep,
+                    item(Ico::Copy, "Copy name", Msg::CopyText(name.clone())),
+                    Mi::Sep,
+                    danger(
+                        Ico::Trash,
+                        KeyAction::Delete.label(kind),
+                        Msg::Ask(format!("Delete the key '{name}'? This cannot be undone."), "Delete key", Box::new(Msg::KeyRun(s.clone(), cmd(KeyAction::Delete)))),
+                    ),
+                ]);
+                v
+            }
+            Target::KeyGroup(s, prefix, n) => {
+                let mut v = vec![item(Ico::Plus, "New key here", Msg::KeyCmd(s.clone(), "New key".into(), key_commands::new_key(prefix)))];
+                v.push(item(Ico::Refresh, "Refresh keys", Msg::RefreshConn(s.clone())));
+                if !prefix.is_empty() {
+                    v.push(Mi::Sep);
+                    v.push(Mi::Info(format!("{n} listed keys start with {prefix}")));
+                    v.push(danger(Ico::Trash, "Delete all keys in this folder...", Msg::CountKeys(s.clone(), prefix.clone())));
+                }
+                v
+            }
             Target::Table(s, tb) => {
                 let g = |k| Msg::GenSql(s.clone(), tb.clone(), k);
                 let fl = self.flavor(s);

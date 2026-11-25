@@ -255,6 +255,25 @@ impl Dialect {
     }
 }
 
+/// A Redis / Valkey console argument in redis-cli syntax: always double-quoted, with `\" \\ \n \r \t` and `\xHH`
+/// for other non-printable bytes, so any key or value survives being typed back in.
+pub fn redis_quote(b: &[u8]) -> String {
+    let mut s = String::from("\"");
+    for &c in b {
+        match c {
+            b'"' => s.push_str("\\\""),
+            b'\\' => s.push_str("\\\\"),
+            b'\n' => s.push_str("\\n"),
+            b'\r' => s.push_str("\\r"),
+            b'\t' => s.push_str("\\t"),
+            0x20..=0x7e => s.push(c as char),
+            _ => s.push_str(&format!("\\x{c:02x}")),
+        }
+    }
+    s.push('"');
+    s
+}
+
 /// What a driver can do, so the UI can say so up front instead of failing later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
