@@ -293,5 +293,28 @@ mod tests {
         assert_eq!(recommended(ss, &n(&["PostgreSQL Unicode(x64)"])), "jdbc:sqlserver");
         assert_eq!(recommended(ss, &n(&["SQL Server"])), "jdbc:sqlserver");
         assert_eq!(odbc_conn_string("sqlserver", "ODBC Driver 18 for SQL Server", "h", "1433", "master"), "Driver={ODBC Driver 18 for SQL Server};Server=h,1433;Database=master;");
+
+        // Names the Linux packages register in odbcinst.ini (tested against live servers by scripts/version-matrix.sh odbc).
+        let l = n(&[
+            "PostgreSQL ANSI",
+            "PostgreSQL Unicode",
+            "MariaDB Unicode",
+            "MySQL ODBC 26.10 Unicode Driver",
+            "ODBC Driver 18 for SQL Server",
+            "Oracle 23 ODBC driver",
+            "IBM DB2 ODBC DRIVER",
+            "ClickHouse ODBC Driver (ANSI)",
+            "ClickHouse ODBC Driver (Unicode)",
+        ]);
+        for (p, d) in [
+            ("postgres", "PostgreSQL Unicode"),
+            ("mysql", "MySQL ODBC 26.10 Unicode Driver"),
+            ("sqlserver", "ODBC Driver 18 for SQL Server"),
+            ("oracle", "Oracle 23 ODBC driver"),
+            ("db2", "IBM DB2 ODBC DRIVER"),
+            ("clickhouse", "ClickHouse ODBC Driver (Unicode)"),
+        ] {
+            assert_eq!(pick_odbc_driver(p, &l), Some(d), "{p}");
+        }
     }
 }
