@@ -598,7 +598,7 @@ impl App {
                         (!detail.is_empty()).then(|| meta(detail)),
                     );
                     let active = self.picked.as_deref() == Some(key.as_str());
-                    let menu = (o.kind == "key").then(|| Target::Key(s.name.clone(), idx));
+                    let menu = (o.kind == "key").then(|| Target::Key(s.name.clone(), o.name.clone()));
                     col = col.push(click_menu(Msg::OpenObject(s.name.clone(), idx), key, b, active, menu));
                     continue;
                 }

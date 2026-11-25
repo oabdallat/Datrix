@@ -48,19 +48,31 @@ fn code_words(sql: &str) -> Vec<String> {
     out
 }
 
-/// True for a statement that may add, remove or change tables and other objects, or Redis / Valkey keys (the
-/// sidebar lists keys too).
-pub fn changes_schema(sql: &str) -> bool {
-    // A script batched in one editor run can hold DDL anywhere, so look at every statement (and every line: a Redis
-    // console runs one command per line).
-    statements(sql).iter().flat_map(|(a, b)| sql[*a..*b].lines()).any(|l| {
-        let first = code_words(l).into_iter().next().unwrap_or_default();
-        matches!(
-            first.as_str(),
-            "create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke" | "del" | "unlink" | "renamenx" | "copy" | "move" | "restore" | "set" | "setex"
-                | "psetex" | "setnx" | "mset" | "msetnx" | "expire" | "pexpire" | "expireat" | "pexpireat" | "persist" | "flushdb" | "flushall" | "swapdb"
-        )
+/// True for a statement that may add, remove or change tables and other objects. With `console` (a Redis / Valkey
+/// command console, one command per line) true for a command that adds, removes or renames keys instead, since the
+/// sidebar lists keys there.
+pub fn changes_schema(sql: &str, console: bool) -> bool {
+    if console {
+        return commands(sql).iter().any(|l| {
+            let first = l.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
+            matches!(
+                first.as_str(),
+                "del" | "unlink" | "rename" | "renamenx" | "copy" | "move" | "restore" | "set" | "setex" | "psetex" | "setnx" | "mset" | "msetnx" | "expire" | "pexpire"
+                    | "expireat" | "pexpireat" | "persist" | "flushdb" | "flushall" | "swapdb"
+            )
+        });
+    }
+    // A script batched in one editor run can hold DDL anywhere, so look at every statement.
+    statements(sql).iter().any(|(a, b)| {
+        let first = code_words(&sql[*a..*b]).into_iter().next().unwrap_or_default();
+        matches!(first.as_str(), "create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke")
     })
+}
+
+/// The commands of a Redis / Valkey console: one per non-empty line, without `#` / `--` comment lines. A console
+/// is never split on `;`, which may sit inside a quoted value (`"a\"; b"`).
+pub fn commands(text: &str) -> Vec<&str> {
+    text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("--")).collect()
 }
 
 /// Why a statement deserves a second look before it runs: one that wipes a whole Redis / Valkey database or
@@ -187,15 +199,15 @@ mod tests {
     fn only_ddl_triggers_a_metadata_refresh() {
         use super::changes_schema;
         for yes in ["CREATE TABLE t(a int)", "  alter table t add b int", "DROP VIEW v", "INSERT INTO t VALUES (1); DROP TABLE t"] {
-            assert!(changes_schema(yes), "{yes}");
+            assert!(changes_schema(yes, false), "{yes}");
         }
         assert!(changes_schema("-- new table
-CREATE TABLE t(a int)"));
-        assert!(changes_schema("/* x */ DROP TABLE t"));
+CREATE TABLE t(a int)", false));
+        assert!(changes_schema("/* x */ DROP TABLE t", false));
         assert!(!changes_schema("-- create table
-SELECT 1"));
+SELECT 1", false));
         for no in ["INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t", "SELECT 1", "BEGIN", "COMMIT"] {
-            assert!(!changes_schema(no), "{no}");
+            assert!(!changes_schema(no, false), "{no}");
         }
     }
 
@@ -252,7 +264,10 @@ select \"x;\"", "/* ; */ select 1"]);
     fn wiping_commands_are_flagged_and_key_writes_refresh_the_sidebar() {
         assert!(destructive("GET a\nflushall").is_some() && destructive("FLUSHDB ASYNC").is_some());
         assert!(destructive("SELECT 1").is_none() && destructive("GET flushall").is_none());
-        assert!(changes_schema("SET a 1") && changes_schema("GET x\nDEL a") && changes_schema("CREATE TABLE t(a int)"));
-        assert!(!changes_schema("GET a") && !changes_schema("SELECT * FROM t"));
+        assert!(changes_schema("SET a 1", true) && changes_schema("GET x\nDEL a", true) && changes_schema("CREATE TABLE t(a int)", false));
+        assert!(!changes_schema("GET a", true) && !changes_schema("SELECT * FROM t", false));
+        // SQL keeps looking at each statement's first word: a SET clause on its own line is no schema change.
+        assert!(!changes_schema("UPDATE t\nSET a = 1\nWHERE id = 2", false) && !changes_schema("SET search_path = x", false));
+        assert_eq!(commands("GET a\n\n# note\n  SET k \"a\\\"; b\"  \n-- x"), ["GET a", "SET k \"a\\\"; b\""]);
     }
 }

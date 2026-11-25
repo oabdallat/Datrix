@@ -168,7 +168,11 @@ fn key_rows(out: &mut Vec<Row>, objects: &[DbObject], idxs: Vec<usize>, prefix: 
         }
     }
     leaves.sort_by(|a, b| objects[*a].name.cmp(&objects[*b].name));
-    out.extend(leaves.into_iter().map(|idx| Row::Key { idx, depth, label: objects[idx].name[prefix.len()..].to_string() }));
+    out.extend(leaves.into_iter().map(|idx| {
+        // A key named exactly like its folder (`user:` beside `user:1`) keeps its whole name instead of an empty one.
+        let rest = &objects[idx].name[prefix.len()..];
+        Row::Key { idx, depth, label: if rest.is_empty() { objects[idx].name.clone() } else { rest.to_string() } }
+    }));
 }
 
 /// Schema a table name belongs to (`public` when unprefixed).
@@ -494,6 +498,8 @@ mod tests {
         assert_eq!(labels(&rows(&[], &objs, &open, true, false)), ["Keys", "  user", "  plain", "  solo:x", "  o5"], "a one-key segment is no folder");
         open.extend(["kp:user:".to_string(), "kp:user:1:".to_string()]);
         assert_eq!(labels(&rows(&[], &objs, &open, true, false)), ["Keys", "  user", "    1", "      age", "      name", "    2", "  plain", "  solo:x", "  o5"]);
+        let objs = [o("key", "", "user:"), o("key", "", "user:1")];
+        assert_eq!(labels(&rows(&[], &objs, &["k:Key".to_string(), "kp:user:".to_string()].into(), true, false)), ["Keys", "  user", "    user:", "    1"]);
         assert_eq!((key_prefix("kp:user:1:"), key_prefix("k:Key"), key_prefix("k:Index")), (Some("user:1:"), Some(""), None));
     }
 

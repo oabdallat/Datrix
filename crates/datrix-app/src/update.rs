@@ -425,7 +425,21 @@ impl App {
                     move |r| Msg::KeyDone(sess.clone(), r),
                 )
             }
-            Msg::RunConfirmed(id, sql) => self.run_in_tab(id, sql),
+            Msg::RunConfirmed(id, sql) => {
+                if let Some(t) = self.tab(id) {
+                    t.queue.clear();
+                    t.script = None;
+                    // Typed SQL is no longer the table browse: editing keys would come from the wrong table.
+                    t.table = None;
+                    t.editing = None;
+                    t.inserting = None;
+                    // Typed SQL is not the table's pages: row numbers and Previous/Next must not carry over.
+                    t.page = 0;
+                    t.total = None;
+                    t.count_gen += 1;
+                }
+                self.run_in_tab(id, sql)
+            }
             Msg::RunScriptConfirmed => {
                 self.script_confirmed = true;
                 self.update(Msg::RunScript)
@@ -626,22 +640,14 @@ impl App {
             Msg::Run | Msg::Explain => {
                 let id = self.active;
                 let explain = matches!(msg, Msg::Explain);
+                let console = self.lang(self.active_tab().session.as_deref()) == "CMD";
                 let Some(t) = self.tab(id) else { return Task::none() };
-                t.queue.clear();
-                t.script = None;
-                // Typed SQL is no longer the table browse: editing keys would come from the wrong table.
-                t.table = None;
-                t.editing = None;
-                t.inserting = None;
-                // Typed SQL is not the table's pages: row numbers and Previous/Next must not carry over.
-                t.page = 0;
-                t.total = None;
-                t.count_gen += 1;
-                // The selection if there is one, else the statement under the cursor.
+                // The selection if there is one, else the statement under the cursor (its line, on a command console).
                 let text = t.editor.text();
                 let cur = t.editor.cursor().position;
                 let mut sql = match t.editor.selection().filter(|s| !s.trim().is_empty()) {
                     Some(sel) => sel,
+                    None if console => text.split('\n').nth(cur.line).unwrap_or_default().trim().to_string(),
                     None => sqlsplit::at(&text, sqlsplit::offset(&text, cur.line, cur.column)).unwrap_or_default().to_string(),
                 };
                 if sql.trim().is_empty() {
@@ -654,23 +660,30 @@ impl App {
                     };
                     sql = format!("{prefix}{}", sql.trim());
                 }
+                // Asked before the tab changes, so Cancel leaves it as it was.
                 if let Some(what) = sqlsplit::destructive(&sql) {
                     return self.update(Msg::Ask(format!("{what} Run it?"), "Run", Box::new(Msg::RunConfirmed(id, sql))));
                 }
-                self.run_in_tab(id, sql)
+                self.update(Msg::RunConfirmed(id, sql))
             }
             Msg::RunScript => {
                 let id = self.active;
+                let console = self.lang(self.active_tab().session.as_deref()) == "CMD";
+                let confirmed = std::mem::take(&mut self.script_confirmed);
                 let Some(t) = self.tab(id) else { return Task::none() };
                 let text = t.editor.selection().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.editor.text());
                 if let Some(what) = sqlsplit::destructive(&text)
-                    && self.confirm.is_none()
-                    && !std::mem::take(&mut self.script_confirmed)
+                    && !confirmed
                 {
                     return self.update(Msg::Ask(format!("{what} Run the script?"), "Run", Box::new(Msg::RunScriptConfirmed)));
                 }
                 let Some(t) = self.tab(id) else { return Task::none() };
-                let mut list: std::collections::VecDeque<String> = sqlsplit::statements(&text).into_iter().map(|(a, b)| text[a..b].to_string()).collect();
+                // A command console runs line by line; SQL statement by statement.
+                let mut list: std::collections::VecDeque<String> = if console {
+                    sqlsplit::commands(&text).into_iter().map(str::to_string).collect()
+                } else {
+                    sqlsplit::statements(&text).into_iter().map(|(a, b)| text[a..b].to_string()).collect()
+                };
                 let Some(first) = list.pop_front() else { return Task::none() };
                 t.table = None;
                 t.editing = None;
@@ -712,6 +725,7 @@ impl App {
                 self.update(Msg::CloseTab(id))
             }
             Msg::Stream(id, run, ev) => {
+                let console = self.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.lang(t.session.as_deref()) == "CMD");
                 let Some(t) = self.tab(id) else { return Task::none() };
                 if t.run != run {
                     return Task::none();
@@ -757,7 +771,7 @@ impl App {
                                 }
                                 t.can_more = truncated && !cancelled && n < MAX_ROWS && fetch_more::pageable(&t.sql);
                                 // Only a schema change needs the (expensive) metadata crawl; plain DML does not.
-                                if end.affected.is_some() && sqlsplit::changes_schema(&t.sql) {
+                                if end.affected.is_some() && sqlsplit::changes_schema(&t.sql, console) {
                                     refresh = t.session.clone();
                                 }
                                 if let Some((done, total)) = t.script {

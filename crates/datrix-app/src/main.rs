@@ -642,8 +642,9 @@ enum Target {
     Conn(String),
     Folder(String),
     Table(String, String),
-    /// A Redis / Valkey key: (session, object index).
-    Key(String, usize),
+    /// A Redis / Valkey key: (session, key name). By name, so a sidebar refresh under an open menu cannot point it
+    /// at another key.
+    Key(String, String),
     /// A key folder: (session, prefix, keys listed in it). The prefix is empty for the Keys heading.
     KeyGroup(String, String, usize),
     /// A grid column header of the active tab.

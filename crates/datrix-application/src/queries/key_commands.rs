@@ -13,6 +13,23 @@ pub enum KeyAction {
     Delete,
 }
 
+/// The key exactly as the server knows it, quoted for the console: the first argument of the key object's view
+/// command (`HGETALL "user:\xff"`). The sidebar name is only a readable (lossy) spelling of keys that are not
+/// UTF-8, so commands must not be built from it. None when the command has no quoted argument.
+pub fn key_arg(view_cmd: &str) -> Option<&str> {
+    let start = view_cmd.find('"')?;
+    let b = view_cmd.as_bytes();
+    let mut i = start + 1;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(&view_cmd[start..=i]),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// The key's type as the driver reports it at the start of the object's detail (`hash · ttl 30s`).
 pub fn kind_of(detail: &str) -> &str {
     detail.split(' ').next().unwrap_or("")
@@ -37,9 +54,9 @@ impl KeyAction {
     }
 }
 
-/// The command for `action` on `key` (of type `kind`). Rename uses RENAMENX, so it never overwrites another key.
-pub fn command(action: KeyAction, key: &str, kind: &str) -> String {
-    let k = redis_quote(key.as_bytes());
+/// The command for `action` on the key `k` (quoted, see [`key_arg`]) of type `kind`. Rename uses RENAMENX, so it
+/// never overwrites another key.
+pub fn command(action: KeyAction, k: &str, kind: &str) -> String {
     match action {
         KeyAction::Add => match kind {
             "string" => format!("SET {k} \"new value\""),
@@ -52,7 +69,7 @@ pub fn command(action: KeyAction, key: &str, kind: &str) -> String {
         },
         KeyAction::SetTtl => format!("# Seconds until the key expires\nEXPIRE {k} 3600"),
         KeyAction::RemoveTtl => format!("PERSIST {k}"),
-        KeyAction::Rename => format!("RENAMENX {k} {}", redis_quote(format!("{key}_renamed").as_bytes())),
+        KeyAction::Rename => format!("RENAMENX {k} {}_renamed\"", k.strip_suffix('"').unwrap_or(k)),
         KeyAction::Delete => format!("UNLINK {k}"),
     }
 }
@@ -68,10 +85,15 @@ mod tests {
 
     #[test]
     fn commands_quote_the_key_and_never_overwrite_on_rename() {
-        assert_eq!(command(KeyAction::Add, "user:1", "hash"), "HSET \"user:1\" \"field\" \"value\"");
-        assert_eq!(command(KeyAction::Delete, "a \"b\"", "string"), "UNLINK \"a \\\"b\\\"\"");
-        assert_eq!(command(KeyAction::Rename, "k", "set"), "RENAMENX \"k\" \"k_renamed\"");
-        assert!(command(KeyAction::SetTtl, "k", "list").ends_with("EXPIRE \"k\" 3600"));
+        let q = |s: &str| redis_quote(s.as_bytes());
+        assert_eq!(command(KeyAction::Add, &q("user:1"), "hash"), "HSET \"user:1\" \"field\" \"value\"");
+        assert_eq!(command(KeyAction::Delete, &q("a \"b\""), "string"), "UNLINK \"a \\\"b\\\"\"");
+        assert_eq!(command(KeyAction::Rename, &q("k"), "set"), "RENAMENX \"k\" \"k_renamed\"");
+        assert!(command(KeyAction::SetTtl, &q("k"), "list").ends_with("EXPIRE \"k\" 3600"));
+        // The raw key comes from the view command, escapes and all, never from the lossy sidebar name.
+        assert_eq!(key_arg("ZRANGE \"bin:\\xff \\\" x\" 0 999 WITHSCORES"), Some("\"bin:\\xff \\\" x\""));
+        assert_eq!(command(KeyAction::Delete, key_arg("GET \"bin:\\xff\"").unwrap(), "string"), "UNLINK \"bin:\\xff\"");
+        assert_eq!(key_arg("TYPE k"), None);
         assert_eq!(kind_of("zset · ttl 5s"), "zset");
         assert_eq!(KeyAction::Add.label(kind_of("stream")), "Add entry");
         assert_eq!(new_key("user:"), "SET \"user:new\" \"value\"");

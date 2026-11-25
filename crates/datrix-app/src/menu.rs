@@ -134,13 +134,14 @@ impl App {
                 }
                 v
             }
-            Target::Key(s, idx) => {
-                let Some(o) = self.session(s).and_then(|x| x.objects.get(*idx)) else { return vec![] };
+            Target::Key(s, key) => {
+                let Some((idx, o)) = self.session(s).and_then(|x| x.objects.iter().enumerate().find(|(_, o)| o.kind == "key" && &o.name == key)) else { return vec![] };
                 let (name, kind) = (o.name.clone(), key_commands::kind_of(&o.detail));
-                let cmd = |a: KeyAction| key_commands::command(a, &name, kind);
+                let k = key_commands::key_arg(&o.ddl).map_or_else(|| datrix_core::redis_quote(name.as_bytes()), str::to_string);
+                let cmd = |a: KeyAction| key_commands::command(a, &k, kind);
                 let open = |a: KeyAction| Msg::KeyCmd(s.clone(), format!("{} {name}", a.label(kind)), cmd(a));
                 let mut v = vec![
-                    item(Ico::Eye, "Show value", Msg::OpenObject(s.clone(), *idx)),
+                    item(Ico::Eye, "Show value", Msg::OpenObject(s.clone(), idx)),
                     item(Ico::Edit, KeyAction::Add.label(kind), open(KeyAction::Add)),
                     Mi::Sep,
                     item(Ico::Clock, KeyAction::SetTtl.label(kind), open(KeyAction::SetTtl)),

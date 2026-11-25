@@ -151,13 +151,15 @@ fn render(v: &R) -> String {
 /// like `ZRANGE .. WITHSCORES`, one column per position), `INFO` and other multi-line text one row per line.
 fn to_result(cmd: &str, v: R) -> ResultSet {
     let one = |name: &str, rows: Vec<Vec<Value>>| ResultSet { columns: vec![name.into()], rows, ..Default::default() };
-    let scan = ["scan", "sscan", "hscan", "zscan"].into_iter().find(|c| cmd.eq_ignore_ascii_case(c));
+    let base = cmd.split(' ').next().unwrap_or(cmd);
+    let scan = ["scan", "sscan", "hscan", "zscan"].into_iter().find(|c| base.eq_ignore_ascii_case(c));
     match v {
         // `[cursor, [items]]`: one row per key / member (field and value pairs for HSCAN and ZSCAN), the cursor to
         // continue with on the first row (0 = done). A page can be empty while the cursor goes on (MATCH).
         R::Array(xs) if scan.is_some() && xs.len() == 2 && matches!(&xs[1], R::Array(_)) => {
             let R::Array(items) = &xs[1] else { unreachable!() };
-            let pairs = matches!(scan, Some("hscan" | "zscan"));
+            // `HSCAN .. NOVALUES` (Redis 7.4+, Valkey 8) answers fields only; it is passed as `hscan novalues`.
+            let pairs = matches!(scan, Some("hscan" | "zscan")) && !cmd.eq_ignore_ascii_case("hscan novalues");
             let mut columns: Vec<String> = if pairs { vec!["field".into(), "value".into()] } else { vec!["key".into()] };
             columns.push("next cursor".into());
             let mut rows: Vec<Vec<Value>> = if pairs {
@@ -234,7 +236,8 @@ fn short_ttl(ms: i64) -> String {
     }
 }
 
-/// Command that shows a key's value, by its type.
+/// Command that shows a key's value, by its type. Its first argument is always the raw key, quoted: the app takes
+/// the key from there for its key menu (`key_commands::key_arg`), since the object's name is lossy for non-UTF-8 keys.
 fn view_command(kind: &str, key: &[u8]) -> String {
     let k = redis_quote(key);
     match kind {
@@ -274,6 +277,8 @@ impl Connection for RedisConn {
             rs = match &v {
                 R::Int(n) if changes_keys(&cmd) => ResultSet { affected: Some((*n).max(0) as u64), ..Default::default() },
                 R::Okay | R::SimpleString(_) if changes_keys(&cmd) => ResultSet { affected: Some(1), ..Default::default() },
+                // HSCAN NOVALUES lists fields only, so the grid must not pair them up.
+                _ if cmd.eq_ignore_ascii_case("hscan") && args.iter().any(|a| a.eq_ignore_ascii_case(b"novalues")) => to_result("hscan novalues", v),
                 _ => to_result(&cmd, v),
             };
         }
@@ -373,6 +378,8 @@ mod tests {
         assert_eq!((rs.columns, rs.rows), (vec!["key".to_string(), "next cursor".into()], vec![vec![Value::Text("a".into()), Value::Text("17".into())], vec![Value::Text("b".into()), Value::Null]]));
         let rs = to_result("hscan", R::Array(vec![b("0"), R::Array(vec![b("f"), b("v")])]));
         assert_eq!(rs.rows, vec![vec![Value::Text("f".into()), Value::Text("v".into()), Value::Text("0".into())]]);
+        let rs = to_result("hscan novalues", R::Array(vec![b("0"), R::Array(vec![b("f"), b("g")])]));
+        assert_eq!((rs.columns.len(), rs.rows.len()), (2, 2), "NOVALUES: one field per row");
         assert_eq!(to_result("SCAN", R::Array(vec![b("9"), R::Array(vec![])])).rows, vec![vec![Value::Null, Value::Text("9".into())]], "an empty page still carries its cursor");
         assert_eq!((db_index("").unwrap(), db_index("db3").unwrap(), db_index(" 2".trim()).unwrap()), (0, 3, 2));
         assert_eq!([short_ttl(1), short_ttl(45_000), short_ttl(2_772_000), short_ttl(18_000_000), short_ttl(300_000_000)], ["1s", "45s", "46m", "5h", "3d"]);
