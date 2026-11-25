@@ -167,7 +167,8 @@ impl Connection for Odbc {
 
     /// The schemas that hold user tables, so the sidebar nests them like the other drivers.
     fn objects(&mut self) -> Result<Vec<DbObject>> {
-        let mut schemas: Vec<String> = self.listing()?.into_iter().map(|(s, _, _)| s).filter(|s| !s.is_empty()).collect();
+        let listing = self.listing()?;
+        let mut schemas: Vec<String> = listing.iter().map(|(s, _, _)| s.clone()).filter(|s| !s.is_empty()).collect();
         schemas.sort();
         schemas.dedup();
         let mut out: Vec<DbObject> = schemas.iter().map(|s| DbObject::new("schema", "", if s.eq_ignore_ascii_case("public") { "public" } else { s }, "", "")).collect();
@@ -176,7 +177,7 @@ impl Connection for Odbc {
         let mut cat = datrix_core::catalog::list(self, &flavor);
         // Some drivers list only the current database's tables, by bare name (ClickHouse's: no schemas, the
         // database is the ODBC catalog). Its size rows come qualified (`default.t`): match the table list.
-        let listed: std::collections::HashSet<String> = self.tables()?.into_iter().map(|t| t.name).collect();
+        let listed: std::collections::HashSet<String> = listing.iter().map(|(s, t, _)| qualify(s, t)).collect();
         if let Ok(db) = self.conn.current_catalog() {
             for o in cat.iter_mut().filter(|o| o.kind == "tablesize" && !listed.contains(&o.name)) {
                 if let Some(n) = o.name.strip_prefix(&format!("{db}.")).filter(|n| listed.contains(*n)) {

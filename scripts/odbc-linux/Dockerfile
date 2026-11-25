@@ -7,14 +7,23 @@ RUN apt-get update && apt-get install -y --no-install-recommends unixodbc unixod
  && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
  && rm -rf /var/lib/apt/lists/*
 WORKDIR /opt
-RUN curl -fsSL https://cdn.mysql.com/Downloads/Connector-ODBC/26.10/mysql-connector-odbc-26.10.0-linux-glibc2.28-x86-64bit.tar.gz | tar xz \
- && mv mysql-connector-odbc-* mysql-odbc \
+# Pinned by SHA-256 (taken 2026-11-25). Oracle's and IBM's URLs always serve their latest build, so when
+# they publish a new one the check fails: re-hash, and re-run the matrix on the new driver.
+RUN curl -fsSLo m.tgz https://cdn.mysql.com/Downloads/Connector-ODBC/26.10/mysql-connector-odbc-26.10.0-linux-glibc2.28-x86-64bit.tar.gz \
  && curl -fsSLo b.zip https://download.oracle.com/otn_software/linux/instantclient/instantclient-basic-linuxx64.zip \
  && curl -fsSLo o.zip https://download.oracle.com/otn_software/linux/instantclient/instantclient-odbc-linuxx64.zip \
- && unzip -q b.zip && unzip -qo o.zip && rm b.zip o.zip && mv instantclient_* oracle \
- && curl -fsSL https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz | tar xz \
+ && curl -fsSLo d.tgz https://public.dhe.ibm.com/ibmdl/export/pub/software/data/db2/drivers/odbc_cli/linuxx64_odbc_cli.tar.gz \
  && curl -fsSLo c.zip https://github.com/ClickHouse/clickhouse-odbc/releases/download/v1.6.0.20261116/clickhouse-odbc-linux-Clang-UnixODBC-Release.zip \
- && mkdir clickhouse && unzip -q c.zip -d clickhouse && rm c.zip \
+ && printf '%s\n' \
+    '0f49d6ff2aeeaadd99a0e873e035aaeb3d834ce521bdabe2060da2de51ae4935  m.tgz' \
+    '4c17d54d57db68d7af54009e99e9871a9f068ca93cbf4d81f1a6606f5f28ea05  b.zip' \
+    'c3bfe1379457ca83ae907823c3165077957e9bb50938192962ff91972135b44d  o.zip' \
+    '77b754d19be2cd5c55f6feb8bd951c2b17aa6646289944855612c5a2ac555f55  d.tgz' \
+    '619ce0f2c162875fcc549c9bfbf5d082699dfede8d7652e2a16d698afc3a1b39  c.zip' | sha256sum -c - \
+ && tar xzf m.tgz && mv mysql-connector-odbc-* mysql-odbc \
+ && unzip -q b.zip && unzip -qo o.zip && mv instantclient_* oracle \
+ && tar xzf d.tgz \
+ && mkdir clickhouse && unzip -q c.zip -d clickhouse && rm m.tgz b.zip o.zip d.tgz c.zip \
  && (cd clickhouse && for f in *.tar.gz; do [ -e "$f" ] && tar xzf "$f"; done; true)
 ENV LD_LIBRARY_PATH=/opt/oracle
 # Driver names as each vendor's installer registers them.

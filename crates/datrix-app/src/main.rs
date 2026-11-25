@@ -85,6 +85,8 @@ fn main() -> iced::Result {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("DATRIX_LOG").unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
+    // The installed ODBC drivers decide which variants the connection form shows: read them off the UI thread.
+    std::thread::spawn(providers::odbc_drivers);
     // Reopen where the window was last closed, like any desktop app (Windows leaves this to the app).
     let ui = Store::open_default().map(|s| s.ui_settings()).unwrap_or_default();
     let scale = ui_scale(ui.scale);

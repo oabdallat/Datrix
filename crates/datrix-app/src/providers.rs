@@ -169,10 +169,16 @@ fn read_odbc_drivers() -> Vec<String> {
 
 #[cfg(not(windows))]
 fn read_odbc_drivers() -> Vec<String> {
-    // unixODBC / iODBC: every `[section]` of odbcinst.ini but `[ODBC]` is a driver.
-    let dirs = std::env::var("ODBCSYSINI").into_iter().chain(["/etc", "/usr/local/etc", "/opt/homebrew/etc"].map(String::from));
-    let mut names: Vec<String> = dirs
-        .filter_map(|d| std::fs::read_to_string(format!("{d}/odbcinst.ini")).ok())
+    // unixODBC / iODBC: every `[section]` of odbcinst.ini but `[ODBC]` is a driver. System files, the
+    // user's own (~/.odbcinst.ini for unixODBC, ~/Library/ODBC for iODBC on macOS) and $ODBCSYSINI.
+    let home = std::env::var("HOME").unwrap_or_default();
+    let files = std::env::var("ODBCSYSINI")
+        .into_iter()
+        .chain(["/etc", "/etc/unixODBC", "/usr/local/etc", "/opt/homebrew/etc", "/Library/ODBC"].map(String::from))
+        .map(|d| format!("{d}/odbcinst.ini"))
+        .chain([format!("{home}/.odbcinst.ini"), format!("{home}/Library/ODBC/odbcinst.ini")]);
+    let mut names: Vec<String> = files
+        .filter_map(|f| std::fs::read_to_string(f).ok())
         .flat_map(|s| s.lines().filter_map(|l| l.trim().strip_prefix('[')?.strip_suffix(']').map(String::from)).collect::<Vec<_>>())
         .filter(|n| !n.eq_ignore_ascii_case("ODBC") && !n.eq_ignore_ascii_case("ODBC Drivers"))
         .collect();
