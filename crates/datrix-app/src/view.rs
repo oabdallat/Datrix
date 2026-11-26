@@ -960,7 +960,13 @@ impl App {
                         row![switch(on, Msg::FormToggle(key, !on)), text(s.label).size(12.5)].spacing(10).align_y(Center).into(),
                     ));
                 }
-                col = col.push(frow("", text("Turn off only for local or private servers that have no TLS.").size(11.5).style(th::t_faint).into()));
+                // A separate certificate switch (Elasticsearch) is the one to turn off for a self-signed certificate.
+                let hint = if toggles.iter().any(|s| s.key == "verify") {
+                    "Turn off verification for a self-signed certificate (Elasticsearch 8 makes one on first start)."
+                } else {
+                    "Turn off only for local or private servers that have no TLS."
+                };
+                col = col.push(frow("", text(hint).size(11.5).style(th::t_faint).into()));
             }
             FormTab::Advanced => {
                 for spec in specs.iter().filter(|s| adv_text(s.key)) {

@@ -353,7 +353,8 @@ impl Connection for ElasticConn {
                 continue;
             }
             let docs = i["docs.count"].as_str().unwrap_or("0");
-            let detail = [format!("{docs} docs"), i["store.size"].as_str().unwrap_or_default().to_string(), i["health"].as_str().unwrap_or_default().to_string()]
+            // The sidebar keeps the last part when the row is narrow: the document count.
+            let detail = [i["health"].as_str().unwrap_or_default().to_string(), i["store.size"].as_str().unwrap_or_default().to_string(), format!("{docs} docs")]
                 .into_iter()
                 .filter(|s| !s.is_empty())
                 .collect::<Vec<_>>()
@@ -494,7 +495,7 @@ mod tests {
         assert_eq!(rs.rows.first(), Some(&vec![Value::Text("bob".into())]), "{rs:?}");
         let objs = c.objects().unwrap();
         let i = objs.iter().find(|o| o.kind == "docindex" && o.name == "dx_test").unwrap_or_else(|| panic!("{objs:?}"));
-        assert!(i.detail.starts_with("2 docs"), "{}", i.detail);
+        assert!(i.detail.ends_with("2 docs"), "{}", i.detail);
         for o in objs.iter().filter(|o| o.kind == "tool" || o.name == "dx_test") {
             c.execute(&o.ddl, 100).unwrap_or_else(|e| panic!("{}: {e}", o.ddl));
         }

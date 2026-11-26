@@ -473,7 +473,7 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
             FieldSpec::new("port", "Port", Number, "9200"),
             FieldSpec::new("user", "User (optional)", Text, ""),
             FieldSpec::new("password", "Password", Password, ""),
-            FieldSpec::new("api_key", "API key (optional, instead of user and password)", Password, ""),
+            FieldSpec::new("api_key", "API key (optional)", Password, ""),
             FieldSpec::new("tls", "Use HTTPS", Toggle, "on"),
             FieldSpec::new("verify", "Verify server certificate", Toggle, "on"),
         ],

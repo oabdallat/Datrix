@@ -1009,6 +1009,7 @@ impl App {
                 match r {
                     Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
                         let (n, what) = tree::summary(&tables, &objects, self.show_system);
+                        let what = if n == 1 { what.strip_suffix("ices").map_or_else(|| what.trim_end_matches('s').to_string(), |w| format!("{w}ex")) } else { what.to_string() };
                         self.status = format!("Connected to {name} · {n} {what}");
                         if let Some(n) = objects_note {
                             self.status.push_str(&format!(" · {n}"));

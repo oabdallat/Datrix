@@ -75,8 +75,12 @@ impl App {
                         v.push(item(Ico::Er, "ER diagram", Msg::ShowEr(n.clone())));
                         v.push(Mi::Sub(Ico::Plus, "Create", admin_sql::create_on_connection(fl).into_iter().map(|a| item(Ico::Script, a.label(), Msg::AdminSql(n.clone(), String::new(), a))).collect()));
                     }
-                    v.push(item(Ico::Refresh, "Refresh tables", Msg::RefreshConn(n.clone())));
-                    v.push(item(Ico::Eye, if self.show_system { "Hide system objects" } else { "Show system objects" }, Msg::ToggleSystem));
+                    if matches!(fl, "redis" | "elastic") {
+                        v.push(item(Ico::Refresh, "Refresh", Msg::RefreshConn(n.clone())));
+                    } else {
+                        v.push(item(Ico::Refresh, "Refresh tables", Msg::RefreshConn(n.clone())));
+                        v.push(item(Ico::Eye, if self.show_system { "Hide system objects" } else { "Show system objects" }, Msg::ToggleSystem));
+                    }
                     v.push(Mi::Sep);
                     v.push(item(Ico::Unplug, "Disconnect", Msg::Disconnect(n.clone())));
                 } else {

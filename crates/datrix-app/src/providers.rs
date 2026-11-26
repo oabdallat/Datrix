@@ -50,7 +50,7 @@ pub const PROVIDERS: &[Provider] = &[
         variants: &[v("JDBC", "jdbc:clickhouse", "ClickHouse JDBC driver, needs Java"), v("ODBC", "odbc:clickhouse", ODBC)],
     },
     Provider { id: "redis", name: "Redis / Valkey", variants: &[v("Native", "redis", "Redis and Valkey servers, no Java needed")] },
-    Provider { id: "elastic", name: "Elasticsearch / OpenSearch", variants: &[v("Native", "elastic", "Elasticsearch and OpenSearch over HTTP, no Java needed")] },
+    Provider { id: "elastic", name: "Elastic / OpenSearch", variants: &[v("Native", "elastic", "Elasticsearch and OpenSearch over HTTP, no Java needed")] },
     Provider { id: "db2", name: "IBM Db2", variants: &[v("JDBC", "jdbc:db2", "IBM JDBC driver, needs Java"), v("ODBC", "odbc:db2", ODBC)] },
     Provider {
         id: "other",
