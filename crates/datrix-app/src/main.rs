@@ -1525,6 +1525,7 @@ impl App {
             Some("clickhouse") => "clickhouse",
             Some("db2") => "db2",
             Some("redis") => "redis",
+            Some("elastic") => "elastic",
             _ => "other",
         }
     }
@@ -1535,10 +1536,12 @@ impl App {
         self.registry.get(id).map_or_else(|| datrix_core::Capabilities::for_driver(id), |d| d.capabilities())
     }
 
-    /// Label of what the session's editor holds: SQL, or commands for a Redis / Valkey console.
+    /// Label of what the session's editor holds: SQL, commands for a Redis / Valkey console, or requests (and SQL)
+    /// for an Elasticsearch / OpenSearch console.
     fn lang(&self, sess: Option<&str>) -> &'static str {
         match sess.map(|s| self.flavor(s)) {
             Some("redis") => "CMD",
+            Some("elastic") => "REST",
             _ => "SQL",
         }
     }

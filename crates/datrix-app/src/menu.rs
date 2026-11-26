@@ -66,10 +66,15 @@ impl App {
             Target::Conn(n) => {
                 let mut v = Vec::new();
                 if self.session(n).is_some() {
-                    v.push(item(Ico::Script, "New SQL script", Msg::NewScript(n.clone())));
-                    v.push(item(Ico::Er, "ER diagram", Msg::ShowEr(n.clone())));
                     let fl = self.flavor(n);
-                    v.push(Mi::Sub(Ico::Plus, "Create", admin_sql::create_on_connection(fl).into_iter().map(|a| item(Ico::Script, a.label(), Msg::AdminSql(n.clone(), String::new(), a))).collect()));
+                    // Consoles (Redis, Elasticsearch) have no tables to diagram or SQL DDL to generate.
+                    if matches!(fl, "redis" | "elastic") {
+                        v.push(item(Ico::Script, "New console", Msg::NewScript(n.clone())));
+                    } else {
+                        v.push(item(Ico::Script, "New SQL script", Msg::NewScript(n.clone())));
+                        v.push(item(Ico::Er, "ER diagram", Msg::ShowEr(n.clone())));
+                        v.push(Mi::Sub(Ico::Plus, "Create", admin_sql::create_on_connection(fl).into_iter().map(|a| item(Ico::Script, a.label(), Msg::AdminSql(n.clone(), String::new(), a))).collect()));
+                    }
                     v.push(item(Ico::Refresh, "Refresh tables", Msg::RefreshConn(n.clone())));
                     v.push(item(Ico::Eye, if self.show_system { "Hide system objects" } else { "Show system objects" }, Msg::ToggleSystem));
                     v.push(Mi::Sep);

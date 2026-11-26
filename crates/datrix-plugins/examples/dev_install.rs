@@ -1,7 +1,7 @@
 //! Installs locally built plugin executables the way the installer would, minus the signed catalog.
 //!
-//!   cargo build -p datrix-jdbc -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-odbc --bins
-//!   cargo run -p datrix-plugins --example dev_install -- target/debug jdbc postgres mysql redis odbc
+//!   cargo build -p datrix-jdbc -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic -p datrix-odbc --bins
+//!   cargo run -p datrix-plugins --example dev_install -- target/debug jdbc postgres mysql redis elastic odbc
 //!
 //! Close Datrix first: the copy fails while a plugin is running. Overwrites the installed plugin.
 use datrix_plugins::{host::probe, install::Manifest};

@@ -515,6 +515,7 @@ impl App {
                         tree::Kind::Storage => Ico::Drive,
                         tree::Kind::Job => Ico::Clock,
                         tree::Kind::Key => Ico::Key,
+                        tree::Kind::DocIndex => Ico::Layers,
                         tree::Kind::Admin => Ico::Shield,
                         tree::Kind::SysInfo => Ico::Info,
                         tree::Kind::Sys => Ico::Folder,
@@ -574,6 +575,7 @@ impl App {
                         "tablespace" => Ico::Drive,
                         "job" => Ico::Clock,
                         "key" => Ico::Key,
+                        "docindex" => Ico::Layers,
                         "keypage" => Ico::More,
                         "sys" => Ico::Hash,
                         "tool" => match o.name.as_str() {

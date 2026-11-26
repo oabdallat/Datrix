@@ -283,9 +283,9 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn for_driver(id: &str) -> Self {
-        // ODBC and JDBC expose no portable foreign-key metadata; Redis has neither (MULTI is not BEGIN).
+        // ODBC and JDBC expose no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
         match id {
-            "redis" => Capabilities { transactions: false, foreign_keys: false },
+            "redis" | "elastic" => Capabilities { transactions: false, foreign_keys: false },
             _ => Capabilities { transactions: true, foreign_keys: !matches!(id, "odbc" | "jdbc") },
         }
     }
@@ -435,6 +435,7 @@ pub const KNOWN_DRIVERS: &[KnownDriver] = &[
     KnownDriver { id: "postgres", name: "PostgreSQL", blurb: "Server over the network" },
     KnownDriver { id: "mysql", name: "MySQL / MariaDB", blurb: "Server over the network" },
     KnownDriver { id: "redis", name: "Redis / Valkey", blurb: "Key-value server, command console" },
+    KnownDriver { id: "elastic", name: "Elasticsearch / OpenSearch", blurb: "Search server, REST console and SQL" },
     KnownDriver { id: "odbc", name: "ODBC (generic)", blurb: "Any database with an ODBC driver" },
     KnownDriver { id: "jdbc", name: "JDBC (custom jar, needs Java)", blurb: "Any database: point Datrix at a JDBC driver jar yourself" },
 ];
@@ -465,6 +466,16 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
             FieldSpec::new("user", "User (optional, ACL)", Text, ""),
             FieldSpec::new("password", "Password", Password, ""),
             FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
+        ],
+        // An API key wins over user and password. ES 8 starts with a self-signed certificate: switch `verify` off for it.
+        "elastic" => vec![
+            FieldSpec::new("host", "Host", Text, "localhost"),
+            FieldSpec::new("port", "Port", Number, "9200"),
+            FieldSpec::new("user", "User (optional)", Text, ""),
+            FieldSpec::new("password", "Password", Password, ""),
+            FieldSpec::new("api_key", "API key (optional, instead of user and password)", Password, ""),
+            FieldSpec::new("tls", "Use HTTPS", Toggle, "on"),
+            FieldSpec::new("verify", "Verify server certificate", Toggle, "on"),
         ],
         "odbc" => vec![
             FieldSpec::new("connection_string", "DSN or connection string (e.g. DSN=mydb or Driver={...};Server=...)", Text, ""),
