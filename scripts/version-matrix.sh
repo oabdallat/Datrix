@@ -3,7 +3,7 @@
 # Never more than MAX containers run at once (counting containers already running on the machine).
 #
 #   scripts/version-matrix.sh                 # every family
-#   scripts/version-matrix.sh pg mysql        # some: pg mysql mariadb mssql oracle clickhouse db2
+#   scripts/version-matrix.sh pg mysql        # some: pg mysql mariadb mssql oracle clickhouse db2 elastic opensearch
 #   PG_VERSIONS="16 17" scripts/version-matrix.sh pg   # some versions (also MYSQL_, MARIADB_, MSSQL_, ...)
 #
 # Per version: native suite (contract + driver live tests), JDBC catalog suite (needs a JDK, see below),
@@ -182,13 +182,23 @@ db2_test() {
     check db2 "$2" "odbc linux (IBM CLI)" "DATRIX_TEST_ODBC_ANY=Driver={IBM DB2 ODBC DRIVER};Hostname=$1;Port=50000;Database=datrix;Protocol=TCPIP;UID=db2inst1;PWD=datrix;" -- -p datrix-odbc live_any
 }
 
+# ---- Elasticsearch / OpenSearch: native (REST, security off, plain HTTP)
+es_start() { docker run -d --network dxv-net --name "$1" -e discovery.type=single-node -e xpack.security.enabled=false -e ES_JAVA_OPTS="-Xms512m -Xmx512m" -p 127.0.0.1::9200 "elasticsearch:$2"; }
+os_start() { docker run -d --network dxv-net --name "$1" -e discovery.type=single-node -e DISABLE_SECURITY_PLUGIN=true -e DISABLE_INSTALL_DEMO_CONFIG=true -e OPENSEARCH_JAVA_OPTS="-Xms512m -Xmx512m" -p 127.0.0.1::9200 "opensearchproject/opensearch:$2"; }
+es_test() { # name version family
+    local fam=${3:-elastic}
+    wait_ready "$1" 180 "curl -sf localhost:9200/_cluster/health" || { record "$fam" "$2" "-" "not ready"; return; }
+    check "$fam" "$2" native DATRIX_TEST_ELASTIC=127.0.0.1:$(port "$1" 9200) -- -p datrix-elastic live_
+}
+os_test() { es_test "$1" "$2" opensearch; }
+
 cd "$ROOT" || exit 1
 cargo test --locked --workspace --no-run >"$OUT/build.log" 2>&1 || { echo "build failed, see $OUT/build.log"; exit 1; }
 if want odbc; then
     docker build -t datrix-odbc-linux scripts/odbc-linux >"$OUT/odbc-image.log" 2>&1 || { echo "ODBC image failed, see $OUT/odbc-image.log"; exit 1; }
     runner datrix-odbc-linux cargo test --locked -p datrix-odbc --no-run >"$OUT/odbc-build.log" 2>&1 || { echo "ODBC build failed, see $OUT/odbc-build.log"; exit 1; }
 fi
-for f in "${@:-pg mysql mariadb mssql oracle clickhouse db2}"; do for fam in $f; do
+for f in "${@:-pg mysql mariadb mssql oracle clickhouse db2 elastic opensearch}"; do for fam in $f; do
     case $fam in
         pg) family pg 4 pg_start pg_test ${PG_VERSIONS:-11 12 13 14 15 16 17 18} ;;
         mysql) family mysql 4 my_start my_test ${MYSQL_VERSIONS:-5.7 8.0 8.4 9} ;;
@@ -197,6 +207,8 @@ for f in "${@:-pg mysql mariadb mssql oracle clickhouse db2}"; do for fam in $f;
         oracle) family oracle 1 ora_start ora_test ${ORACLE_VERSIONS:-oracle-xe:18-slim oracle-xe:21-slim oracle-free:23-slim} ;;
         clickhouse) family clickhouse 4 ch_start ch_test ${CLICKHOUSE_VERSIONS:-24.8 25.3 25.8 26.3} ;;
         db2) family db2 1 db2_start db2_test ${DB2_VERSIONS:-11.5.9.0 latest} ;;
+        elastic) family elastic 2 es_start es_test ${ELASTIC_VERSIONS:-7.17.28 8.19.26 9.5.7} ;;
+        opensearch) family opensearch 2 os_start os_test ${OPENSEARCH_VERSIONS:-1.3.20 2.19.8 3.10.1} ;;
         *) echo "unknown family $fam" ;;
     esac
 done; done
