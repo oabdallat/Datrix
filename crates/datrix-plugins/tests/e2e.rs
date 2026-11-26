@@ -131,3 +131,25 @@ fn redis_plugin_console_and_keys_cross_the_process_boundary() {
     assert!(!reg.get("redis").unwrap().capabilities().transactions);
     c.execute("FLUSHDB", 1).unwrap();
 }
+
+/// Needs: DATRIX_TEST_PLUGIN_ELASTIC=<path to datrix-plugin-elastic exe> and DATRIX_TEST_ELASTIC=host:port (plain HTTP).
+#[test]
+fn elastic_plugin_console_and_indices_cross_the_process_boundary() {
+    let (Ok(exe), Ok(hp)) = (std::env::var("DATRIX_TEST_PLUGIN_ELASTIC"), std::env::var("DATRIX_TEST_ELASTIC")) else { return };
+    let (id, name, fields) = host::probe(exe.as_ref(), std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(id, "elastic");
+    let mut reg = Registry::default();
+    reg.register(Box::new(ProcessDriver::new(&id, &name, &fields, exe.into())));
+    let (h, p) = hp.rsplit_once(':').unwrap();
+    let options = [("host", h), ("port", p), ("tls", "off")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let mut c = reg.connect(&ConnectionConfig { name: "t".into(), driver: "elastic".into(), options }).unwrap();
+    let _ = c.execute("DELETE /dx-e2e", 1);
+    c.execute("PUT /dx-e2e/_doc/1?refresh=true\n{\"name\": \"ann\"}", 1).unwrap();
+    let rs = c.execute("GET /dx-e2e/_search", 10).unwrap();
+    assert_eq!((rs.columns, rs.rows), (vec!["_id".to_string(), "name".into()], vec![vec![Value::Text("1".into()), Value::Text("ann".into())]]));
+    assert!(c.execute("GET /dx-nope/_search", 1).unwrap_err().to_string().contains("index_not_found"));
+    let objs = c.objects().unwrap();
+    assert!(objs.iter().any(|o| o.kind == "docindex" && o.name == "dx-e2e"), "{objs:?}");
+    assert!(!reg.get("elastic").unwrap().capabilities().transactions);
+    c.execute("DELETE /dx-e2e", 1).unwrap();
+}

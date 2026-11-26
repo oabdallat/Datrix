@@ -98,6 +98,17 @@ command in redis-cli syntax and turns the reply into a grid (maps are key/value 
 RESP3 is used when the server speaks it (Redis 6+, Valkey), RESP2 otherwise. A dedicated key-value port with
 typed editors and paged key browsing is DTX-011; this driver is the first step and needs no protocol change.
 
+## Search servers (Elasticsearch, OpenSearch)
+
+`datrix-elastic` uses the same port over the REST API (ureq). The editor is a console in Kibana Dev Tools syntax:
+a request line (`GET /_cat/indices`) with an optional JSON body below it; text with no request line is SQL, sent to
+`_sql` (Elasticsearch) or `_plugins/_sql` (OpenSearch, detected from `GET /`). Replies become grids: search hits
+one row per document (`_id` plus flattened `_source`), aggregations one row per bucket, SQL its own columns, `_cat`
+(always asked for as JSON) one row per entry, other objects one row per dotted field; writes report an affected
+count. `tables()` is empty; `objects()` lists indices and data streams (kind `docindex`, a click runs a search)
+and cluster tools. The app's REST console runs the request under the cursor and asks before deleting whole indices
+or data streams, and before `_delete_by_query`. SQL follows its cursor up to the row limit and closes it.
+
 ## Driver install on demand
 
 Only SQLite ships in the binary. Every other driver is a signed plugin from the catalog

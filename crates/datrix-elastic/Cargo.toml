@@ -1,0 +1,16 @@
+[package]
+name = "datrix-elastic"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+base64 = "0.22.1"
+datrix-core = { version = "0.0.1", path = "../datrix-core" }
+datrix-plugin-api = { version = "0.0.1", path = "../datrix-plugin-api" }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+ureq = "3.5.2"
+
+[[bin]]
+name = "datrix-plugin-elastic"
+path = "src/main.rs"

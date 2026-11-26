@@ -48,11 +48,14 @@ fn code_words(sql: &str) -> Vec<String> {
     out
 }
 
-/// True for a statement that may add, remove or change tables and other objects. With `console` (a Redis / Valkey
-/// command console, one command per line) true for a command that adds, removes or renames keys instead, since the
-/// sidebar lists keys there.
-pub fn changes_schema(sql: &str, console: bool) -> bool {
-    if console {
+/// True for a statement that may add, remove or change tables and other objects. On a Redis / Valkey command console
+/// (`lang` "CMD", one command per line) true for a command that adds, removes or renames keys instead, since the
+/// sidebar lists keys there; on an Elasticsearch / OpenSearch console ("REST") for any request that writes.
+pub fn changes_schema(sql: &str, lang: &str) -> bool {
+    if lang == "REST" {
+        return requests(sql).iter().any(|(_, r)| !matches!(rest_method(r), Some("GET" | "HEAD") | None));
+    }
+    if lang == "CMD" {
         return commands(sql).iter().any(|l| {
             let first = l.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
             matches!(
@@ -76,14 +79,63 @@ pub fn commands(text: &str) -> Vec<&str> {
 }
 
 /// Why a statement deserves a second look before it runs: one that wipes a whole Redis / Valkey database or
-/// server, or stops the server. None for everything else.
-pub fn destructive(sql: &str) -> Option<&'static str> {
+/// server, or stops the server; on an Elasticsearch / OpenSearch console (`lang` "REST") one that deletes whole
+/// indices or every document a query matches. None for everything else.
+pub fn destructive(sql: &str, lang: &str) -> Option<&'static str> {
+    if lang == "REST" {
+        return requests(sql).iter().find_map(|(_, r)| {
+            let mut words = r.split_whitespace();
+            let (m, path) = (words.next()?.to_ascii_uppercase(), words.next()?.split('?').next()?.trim_matches('/'));
+            let segs: Vec<&str> = path.split('/').collect();
+            match m.as_str() {
+                // `DELETE /logs`, `/a,b`, `/logs-*`, `/_all`: whole indices (documents are `/index/_doc/id`, and other
+                // `_` endpoints such as `/_search/scroll` delete no data).
+                "DELETE" if segs.len() == 1 && !path.is_empty() && (!path.starts_with('_') || path == "_all") => Some("This DELETE removes whole indices with all their documents."),
+                "DELETE" if segs.len() == 2 && segs[0] == "_data_stream" && !segs[1].is_empty() => Some("This DELETE removes data streams with all their documents."),
+                "POST" if path.ends_with("_delete_by_query") => Some("_delete_by_query deletes every document the query matches."),
+                _ => None,
+            }
+        });
+    }
     sql.lines().find_map(|l| match code_words(l).first().map(String::as_str) {
         Some("flushall") => Some("FLUSHALL deletes every key in every database of this server."),
         Some("flushdb") => Some("FLUSHDB deletes every key in this database."),
         Some("shutdown") => Some("SHUTDOWN stops the server."),
         _ => None,
     })
+}
+
+/// Method of a console request line (`GET /_search` -> GET); None for any other line.
+fn rest_method(line: &str) -> Option<&'static str> {
+    let mut w = line.split_whitespace();
+    let m = w.next()?;
+    w.next()?;
+    ["GET", "POST", "PUT", "DELETE", "HEAD", "PATCH"].into_iter().find(|x| m.eq_ignore_ascii_case(x))
+}
+
+/// The requests of an Elasticsearch / OpenSearch console with the line each starts on: a request line (`GET /x`)
+/// and its body, up to the next request line. `#` / `//` comment lines before a request are left out. Text with
+/// no request line at all is SQL and has no requests.
+pub fn requests(text: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = vec![];
+    for (n, l) in text.split('\n').enumerate() {
+        if rest_method(l).is_some() {
+            out.push((n, l.trim().to_string()));
+        } else if let Some((_, r)) = out.last_mut() {
+            r.push('\n');
+            r.push_str(l);
+        }
+    }
+    for (_, r) in &mut out {
+        r.truncate(r.trim_end().len());
+    }
+    out
+}
+
+/// The console request the cursor's line is in (before the first one: the first); None when there are none.
+pub fn request_at(text: &str, line: usize) -> Option<String> {
+    let all = requests(text);
+    all.iter().rev().find(|(n, _)| *n <= line).or(all.first()).map(|(_, r)| r.clone())
 }
 
 /// True for a statement that only reads, so re-running it (Refresh, after an edit or import) cannot
@@ -199,15 +251,15 @@ mod tests {
     fn only_ddl_triggers_a_metadata_refresh() {
         use super::changes_schema;
         for yes in ["CREATE TABLE t(a int)", "  alter table t add b int", "DROP VIEW v", "INSERT INTO t VALUES (1); DROP TABLE t"] {
-            assert!(changes_schema(yes, false), "{yes}");
+            assert!(changes_schema(yes, "SQL"), "{yes}");
         }
         assert!(changes_schema("-- new table
-CREATE TABLE t(a int)", false));
-        assert!(changes_schema("/* x */ DROP TABLE t", false));
+CREATE TABLE t(a int)", "SQL"));
+        assert!(changes_schema("/* x */ DROP TABLE t", "SQL"));
         assert!(!changes_schema("-- create table
-SELECT 1", false));
+SELECT 1", "SQL"));
         for no in ["INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t", "SELECT 1", "BEGIN", "COMMIT"] {
-            assert!(!changes_schema(no, false), "{no}");
+            assert!(!changes_schema(no, "SQL"), "{no}");
         }
     }
 
@@ -255,6 +307,17 @@ select \"x;\"", "/* ; */ select 1"]);
     }
 
     #[test]
+    fn console_request_under_the_cursor() {
+        let t = "# list\nGET /_cat/indices\n\nPOST /logs/_search\n{\n  \"size\": 1\n}\n";
+        assert_eq!(requests(t), [(1, "GET /_cat/indices".to_string()), (3, "POST /logs/_search\n{\n  \"size\": 1\n}".to_string())]);
+        assert_eq!(request_at(t, 0).as_deref(), Some("GET /_cat/indices"), "above the first request");
+        assert_eq!(request_at(t, 2).as_deref(), Some("GET /_cat/indices"));
+        assert_eq!(request_at(t, 5).unwrap().lines().next(), Some("POST /logs/_search"));
+        assert_eq!(request_at("SELECT * FROM logs", 0), None, "SQL");
+        assert!(requests("GET").is_empty(), "a method alone is not a request line");
+    }
+
+    #[test]
     fn offsets_count_chars_not_bytes() {
         assert_eq!(offset("a\u{e9}b\nxy", 0, 2), 3);
         assert_eq!(offset("ab\ncd", 1, 1), 4);
@@ -262,12 +325,19 @@ select \"x;\"", "/* ; */ select 1"]);
 
     #[test]
     fn wiping_commands_are_flagged_and_key_writes_refresh_the_sidebar() {
-        assert!(destructive("GET a\nflushall").is_some() && destructive("FLUSHDB ASYNC").is_some());
-        assert!(destructive("SELECT 1").is_none() && destructive("GET flushall").is_none());
-        assert!(changes_schema("SET a 1", true) && changes_schema("GET x\nDEL a", true) && changes_schema("CREATE TABLE t(a int)", false));
-        assert!(!changes_schema("GET a", true) && !changes_schema("SELECT * FROM t", false));
+        assert!(destructive("GET a\nflushall", "CMD").is_some() && destructive("FLUSHDB ASYNC", "CMD").is_some());
+        assert!(destructive("SELECT 1", "CMD").is_none() && destructive("GET flushall", "CMD").is_none());
+        assert!(changes_schema("SET a 1", "CMD") && changes_schema("GET x\nDEL a", "CMD") && changes_schema("CREATE TABLE t(a int)", "SQL"));
+        assert!(!changes_schema("GET a", "CMD") && !changes_schema("SELECT * FROM t", "SQL"));
         // SQL keeps looking at each statement's first word: a SET clause on its own line is no schema change.
-        assert!(!changes_schema("UPDATE t\nSET a = 1\nWHERE id = 2", false) && !changes_schema("SET search_path = x", false));
+        assert!(!changes_schema("UPDATE t\nSET a = 1\nWHERE id = 2", "SQL") && !changes_schema("SET search_path = x", "SQL"));
+        // Elasticsearch / OpenSearch console: whole-index deletes ask, document deletes do not; writes refresh.
+        assert!(destructive("GET /a\nDELETE /logs-*", "REST").is_some() && destructive("POST /a/_delete_by_query\n{}", "REST").is_some());
+        assert!(destructive("DELETE /logs/_doc/1", "REST").is_none() && destructive("DELETE /_search/scroll", "REST").is_none());
+        assert!(destructive("DELETE /_all", "REST").is_some() && destructive("delete /_data_stream/logs-app", "REST").is_some() && destructive("DELETE /*?expand_wildcards=all", "REST").is_some());
+        assert!(destructive("DELETE /_index_template/t", "REST").is_none());
+        assert!(destructive("DELETE FROM t", "SQL").is_none() && destructive("DELETE /x", "SQL").is_none());
+        assert!(changes_schema("PUT /logs", "REST") && !changes_schema("GET /logs/_search\n{\"query\": {}}", "REST") && !changes_schema("SELECT 1", "REST"));
         assert_eq!(commands("GET a\n\n# note\n  SET k \"a\\\"; b\"  \n-- x"), ["GET a", "SET k \"a\\\"; b\""]);
     }
 }

@@ -640,14 +640,17 @@ impl App {
             Msg::Run | Msg::Explain => {
                 let id = self.active;
                 let explain = matches!(msg, Msg::Explain);
-                let console = self.lang(self.active_tab().session.as_deref()) == "CMD";
+                let lang = self.lang(self.active_tab().session.as_deref());
                 let Some(t) = self.tab(id) else { return Task::none() };
-                // The selection if there is one, else the statement under the cursor (its line, on a command console).
+                // The selection if there is one, else the statement under the cursor (its line, on a command console;
+                // its request, on a REST console, where text without request lines is SQL).
                 let text = t.editor.text();
                 let cur = t.editor.cursor().position;
+                let rest = if lang == "REST" { sqlsplit::request_at(&text, cur.line) } else { None };
                 let mut sql = match t.editor.selection().filter(|s| !s.trim().is_empty()) {
                     Some(sel) => sel,
-                    None if console => text.split('\n').nth(cur.line).unwrap_or_default().trim().to_string(),
+                    None if rest.is_some() => rest.unwrap_or_default(),
+                    None if lang == "CMD" => text.split('\n').nth(cur.line).unwrap_or_default().trim().to_string(),
                     None => sqlsplit::at(&text, sqlsplit::offset(&text, cur.line, cur.column)).unwrap_or_default().to_string(),
                 };
                 if sql.trim().is_empty() {
@@ -661,26 +664,29 @@ impl App {
                     sql = format!("{prefix}{}", sql.trim());
                 }
                 // Asked before the tab changes, so Cancel leaves it as it was.
-                if let Some(what) = sqlsplit::destructive(&sql) {
+                if let Some(what) = sqlsplit::destructive(&sql, lang) {
                     return self.update(Msg::Ask(format!("{what} Run it?"), "Run", Box::new(Msg::RunConfirmed(id, sql))));
                 }
                 self.update(Msg::RunConfirmed(id, sql))
             }
             Msg::RunScript => {
                 let id = self.active;
-                let console = self.lang(self.active_tab().session.as_deref()) == "CMD";
+                let lang = self.lang(self.active_tab().session.as_deref());
                 let confirmed = std::mem::take(&mut self.script_confirmed);
                 let Some(t) = self.tab(id) else { return Task::none() };
                 let text = t.editor.selection().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.editor.text());
-                if let Some(what) = sqlsplit::destructive(&text)
+                if let Some(what) = sqlsplit::destructive(&text, lang)
                     && !confirmed
                 {
                     return self.update(Msg::Ask(format!("{what} Run the script?"), "Run", Box::new(Msg::RunScriptConfirmed)));
                 }
                 let Some(t) = self.tab(id) else { return Task::none() };
-                // A command console runs line by line; SQL statement by statement.
-                let mut list: std::collections::VecDeque<String> = if console {
+                let rest = if lang == "REST" { sqlsplit::requests(&text) } else { vec![] };
+                // A command console runs line by line, a REST console request by request; SQL statement by statement.
+                let mut list: std::collections::VecDeque<String> = if lang == "CMD" {
                     sqlsplit::commands(&text).into_iter().map(str::to_string).collect()
+                } else if !rest.is_empty() {
+                    rest.into_iter().map(|(_, r)| r).collect()
                 } else {
                     sqlsplit::statements(&text).into_iter().map(|(a, b)| text[a..b].to_string()).collect()
                 };
@@ -725,7 +731,7 @@ impl App {
                 self.update(Msg::CloseTab(id))
             }
             Msg::Stream(id, run, ev) => {
-                let console = self.tabs.iter().find(|t| t.id == id).is_some_and(|t| self.lang(t.session.as_deref()) == "CMD");
+                let lang = self.tabs.iter().find(|t| t.id == id).map_or("SQL", |t| self.lang(t.session.as_deref()));
                 let Some(t) = self.tab(id) else { return Task::none() };
                 if t.run != run {
                     return Task::none();
@@ -769,9 +775,9 @@ impl App {
                                     let rs = Arc::make_mut(rs);
                                     (rs.affected, rs.elapsed_ms, rs.truncated) = (end.affected, end.elapsed_ms, truncated);
                                 }
-                                t.can_more = truncated && !cancelled && n < MAX_ROWS && fetch_more::pageable(&t.sql);
+                                t.can_more = truncated && !cancelled && n < MAX_ROWS && lang == "SQL" && fetch_more::pageable(&t.sql);
                                 // Only a schema change needs the (expensive) metadata crawl; plain DML does not.
-                                if end.affected.is_some() && sqlsplit::changes_schema(&t.sql, console) {
+                                if end.affected.is_some() && sqlsplit::changes_schema(&t.sql, lang) {
                                     refresh = t.session.clone();
                                 }
                                 if let Some((done, total)) = t.script {
@@ -1003,6 +1009,7 @@ impl App {
                 match r {
                     Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
                         let (n, what) = tree::summary(&tables, &objects, self.show_system);
+                        let what = if n == 1 { what.strip_suffix("ices").map_or_else(|| what.trim_end_matches('s').to_string(), |w| format!("{w}ex")) } else { what.to_string() };
                         self.status = format!("Connected to {name} · {n} {what}");
                         if let Some(n) = objects_note {
                             self.status.push_str(&format!(" · {n}"));
@@ -1123,7 +1130,7 @@ impl App {
                 let id = self.add_tab(o.name.clone(), &o.ddl, Some(sess));
                 self.active = id;
                 // Tools and catalog entries are queries: show their result straight away.
-                if matches!(o.kind.as_str(), "tool" | "job" | "key" | "keypage" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace") {
+                if matches!(o.kind.as_str(), "tool" | "job" | "key" | "keypage" | "docindex" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace") {
                     return self.run_in_tab(id, o.ddl.clone());
                 }
                 Task::none()

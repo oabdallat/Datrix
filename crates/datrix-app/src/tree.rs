@@ -39,6 +39,8 @@ pub enum Kind {
     Job,
     /// Redis / Valkey keys.
     Key,
+    /// Elasticsearch / OpenSearch indices and data streams.
+    DocIndex,
     /// Connection-level "Administer" heading (sessions, locks, jobs).
     Admin,
     /// Connection-level "System Info" heading, and the groups inside it.
@@ -79,6 +81,7 @@ impl Kind {
             Kind::Storage => "Storage",
             Kind::Job => "Jobs",
             Kind::Key => "Keys",
+            Kind::DocIndex => "Indices",
             Kind::Admin => "Administer",
             Kind::SysInfo => "System Info",
             Kind::Sys => "",
@@ -114,6 +117,7 @@ impl Kind {
             "tablespace" => Kind::Storage,
             "job" => Kind::Job,
             "key" => Kind::Key,
+            "docindex" => Kind::DocIndex,
             "sys" => Kind::Sys,
             _ => return None,
         })
@@ -183,7 +187,7 @@ fn schema_of(name: &str) -> &str {
 /// Kinds listed inside a schema, in display order.
 const IN_SCHEMA: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Kinds listed at the top of a schema-less database, after tables and views.
-const PLAIN: [Kind; 14] = [Kind::Key, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const PLAIN: [Kind; 15] = [Kind::Key, Kind::DocIndex, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Groups of a database that sit beside its schemas, in display order.
 const DB_LEVEL: [Kind; 9] = [Kind::DbTrigger, Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 
@@ -246,6 +250,9 @@ pub fn summary(tables: &[TableInfo], objects: &[DbObject], system: bool) -> (usi
             .and_then(|o| o.detail.split(" keys").next()?.rsplit(' ').next()?.parse().ok())
             .unwrap_or_else(|| objects.iter().filter(|o| o.kind == "key").count());
         return (n, "keys");
+    }
+    if tables.is_empty() && objects.iter().any(|o| o.kind == "docindex") {
+        return (objects.iter().filter(|o| o.kind == "docindex").count(), "indices");
     }
     (visible_tables(tables, objects, system), "tables")
 }
@@ -371,8 +378,8 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
     if schema_list.is_empty() {
         // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
         let tabs: Vec<usize> = (0..tables.len()).filter(|&i| !tables[i].is_view && vis(i)).collect();
-        // A key-value store (keys, no tables) gets no empty Tables folder.
-        let kv = tabs.is_empty() && objects.iter().any(|o| o.kind == "key");
+        // A key-value store or search server (keys or indices, no tables) gets no empty Tables folder.
+        let kv = tabs.is_empty() && objects.iter().any(|o| matches!(o.kind.as_str(), "key" | "docindex"));
         if !kv && group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
             out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
         }
@@ -492,6 +499,13 @@ mod tests {
     }
 
     #[test]
+    fn search_servers_list_indices_without_an_empty_tables_folder() {
+        let objs = [o("docindex", "", "logs"), o("docindex", "", "users")];
+        let open: BTreeSet<String> = ["k:DocIndex".to_string()].into();
+        assert_eq!(labels(&rows(&[], &objs, &open, true, false)), ["Indices", "  o0", "  o1"]);
+    }
+
+    #[test]
     fn key_value_stores_list_keys_without_an_empty_tables_folder() {
         let objs = [o("key", "", "user:2"), o("key", "", "user:1:name"), o("key", "", "plain"), o("key", "", "user:1:age"), o("key", "", "solo:x"), o("keypage", "", "More keys...")];
         let mut open: BTreeSet<String> = ["k:Key".to_string()].into();
@@ -543,6 +557,7 @@ mod tests {
         db.detail = "current · 1509 keys".into();
         assert_eq!(summary(&[], &[db, o("key", "", "a")], false), (1509, "keys"));
         assert_eq!(summary(&[], &[o("key", "", "a"), o("key", "", "b")], false), (2, "keys"));
+        assert_eq!(summary(&[], &[o("docindex", "", "logs"), o("tool", "", "Nodes")], false), (1, "indices"));
         assert_eq!(visible_tables(&tables, &[], true), 4);
         let objs = [o("database", "", "master"), o("database", "", "app"), o("schema", "", "sys"), o("schema", "", "dbo"), o("tablesize", "", "dbo.a")];
         assert!(has_tree(&objs) && !has_tree(&[o("tablesize", "", "x")]));

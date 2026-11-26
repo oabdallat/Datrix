@@ -5,7 +5,7 @@
 //!
 //! Ports and logins match the containers the live tests use (datrix-pg 55432, datrix-my 53306, dx-maria 53307,
 //! dx-mssql 51433, dx-ora 51521, dx-ch 58123, dx-db2 50000,
-//! datrix-redis 56379, datrix-valkey 56380). ODBC rows use the user DSNs `datrix-test-*`.
+//! datrix-redis 56379, datrix-valkey 56380, dx-es 59200, dx-os 59201). ODBC rows use the user DSNs `datrix-test-*`.
 use datrix_core::{ConnectionConfig, FieldKind, FieldSpec};
 use datrix_store::Store;
 
@@ -23,6 +23,8 @@ fn main() {
         ("MySQL native", "mysql", vec![("host", "127.0.0.1"), ("port", "53306"), ("database", "datrix"), ("user", "root"), ("password", "datrix"), ("tls", "off")]),
         ("Redis native", "redis", vec![("host", "127.0.0.1"), ("port", "56379"), ("tls", "off")]),
         ("Valkey native", "redis", vec![("host", "127.0.0.1"), ("port", "56380"), ("tls", "off")]),
+        ("Elasticsearch native", "elastic", vec![("host", "127.0.0.1"), ("port", "59200"), ("tls", "off")]),
+        ("OpenSearch native", "elastic", vec![("host", "127.0.0.1"), ("port", "59201"), ("tls", "off")]),
         ("PostgreSQL JDBC", "jdbc", jdbc("postgresql", "55432", "datrix", "postgres", "datrix")),
         ("MariaDB JDBC", "jdbc", jdbc("mariadb", "53307", "datrix", "root", "datrix")),
         ("SQL Server JDBC", "jdbc", jdbc("sqlserver", "51433", "master", "sa", "Datrix_pass1")),
