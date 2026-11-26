@@ -12,6 +12,11 @@ pub struct ElasticDriver;
 
 /// Rows a sidebar click on an index asks for.
 const PEEK: usize = 100;
+/// Where plain SQL goes: Elasticsearch, OpenSearch.
+const ES_SQL: &str = "/_sql?format=json";
+const OS_SQL: &str = "/_plugins/_sql?format=jdbc";
+/// SQL rows per page (Elasticsearch's own default).
+const SQL_PAGE: usize = 1000;
 /// Largest response read into memory.
 const BODY_LIMIT: u64 = 256 << 20;
 
@@ -47,6 +52,11 @@ impl Driver for ElasticDriver {
             return Err(Error::Connect("Authentication failed: check the user and password, or the API key".into()));
         }
         let root: J = serde_json::from_str(&body).unwrap_or(J::Null);
+        // Signed in, but `GET /` needs the cluster `monitor` privilege, which keys limited to some indices lack. Connect
+        // anyway, as Elasticsearch; plain SQL switches to OpenSearch's endpoint if `_sql` turns out not to exist.
+        if status == 403 && root["error"]["type"] == "security_exception" {
+            return Ok(Box::new(c));
+        }
         if status >= 400 {
             return Err(Error::Connect(error_text(status, &root, &body)));
         }
@@ -88,7 +98,7 @@ fn requests(text: &str, opensearch: bool) -> Result<Vec<Req>> {
         if sql.is_empty() {
             return Ok(vec![]);
         }
-        let path = if opensearch { "/_plugins/_sql?format=jdbc" } else { "/_sql?format=json" };
+        let path = if opensearch { OS_SQL } else { ES_SQL };
         return Ok(vec![Req { method: "POST".into(), path: path.into(), body: Some(json!({ "query": sql }).to_string()) }]);
     }
     let mut out: Vec<Req> = vec![];
@@ -97,7 +107,7 @@ fn requests(text: &str, opensearch: bool) -> Result<Vec<Req>> {
         let text = body.join("\n");
         if let Some(last) = out.last_mut() {
             let t = text.trim();
-            last.body = (!t.is_empty()).then(|| if is_ndjson(&last.path) { format!("{t}\n") } else { t.to_string() });
+            last.body = (!t.is_empty()).then(|| if is_ndjson(&last.path) { ndjson(t) } else { t.to_string() });
         }
         body.clear();
     };
@@ -122,10 +132,25 @@ fn requests(text: &str, opensearch: bool) -> Result<Vec<Req>> {
     Ok(out)
 }
 
+/// The SQL endpoints (Elasticsearch `_sql`, OpenSearch `_plugins/_sql`).
+fn is_sql(path: &str) -> bool {
+    matches!(path.split('?').next(), Some("/_sql" | "/_plugins/_sql"))
+}
+
 /// Bulk-style endpoints take one JSON document per line, ending in a newline.
 fn is_ndjson(path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);
     p.split('/').any(|s| matches!(s, "_bulk" | "_msearch" | "_mget_ndjson"))
+}
+
+/// One compact JSON document per line, like Kibana sends, so pretty-printed documents work too. Text that isn't a
+/// stream of JSON documents goes as typed, for the server to report.
+fn ndjson(t: &str) -> String {
+    let docs: std::result::Result<Vec<J>, _> = serde_json::Deserializer::from_str(t).into_iter::<J>().collect();
+    match docs {
+        Ok(d) => d.iter().map(|x| format!("{x}\n")).collect(),
+        Err(_) => format!("{t}\n"),
+    }
 }
 
 /// A leading `/`, and `format=json` for the `_cat` APIs so their tables come back as rows.
@@ -154,7 +179,12 @@ fn cell(v: &J) -> Value {
     match v {
         J::Null => Value::Null,
         J::Bool(b) => Value::Text(b.to_string()),
-        J::Number(n) => n.as_i64().map(Value::Int).unwrap_or_else(|| Value::Float(n.as_f64().unwrap_or(f64::NAN))),
+        // `unsigned_long` values above i64 stay exact as text; a float would round them.
+        J::Number(n) => match (n.as_i64(), n.as_u64()) {
+            (Some(i), _) => Value::Int(i),
+            (None, Some(u)) => Value::Text(u.to_string()),
+            _ => Value::Float(n.as_f64().unwrap_or(f64::NAN)),
+        },
         J::String(s) => Value::Text(s.clone()),
         other => Value::Text(other.to_string()),
     }
@@ -172,8 +202,18 @@ fn flatten(prefix: &str, v: &J, out: &mut Vec<(String, J)>) {
     }
 }
 
-/// Rows of named values as a grid; columns in first-seen order, missing values NULL.
-fn grid(rows: Vec<Vec<(String, J)>>) -> ResultSet {
+/// Rows of named values as a grid; columns in first-seen order, missing values NULL. A name that repeats within a row
+/// (a literal `"a.b"` field beside a nested `a.b`) gets its own column, `a.b (2)`, instead of hiding a value.
+fn grid(mut rows: Vec<Vec<(String, J)>>) -> ResultSet {
+    for r in &mut rows {
+        for i in 1..r.len() {
+            let (base, mut n) = (r[i].0.clone(), 1);
+            while r[..i].iter().any(|(k, _)| *k == r[i].0) {
+                n += 1;
+                r[i].0 = format!("{base} ({n})");
+            }
+        }
+    }
     let mut columns: Vec<String> = vec![];
     for r in &rows {
         for (k, _) in r {
@@ -194,24 +234,25 @@ fn grid(rows: Vec<Vec<(String, J)>>) -> ResultSet {
 /// object one row per (dotted) field.
 fn to_result(v: J) -> ResultSet {
     let hits = v["hits"]["hits"].as_array();
-    if let Some(aggs) = v["aggregations"].as_object().filter(|_| hits.is_none_or(|h| h.is_empty())) {
-        let mut rows = vec![];
-        for (name, a) in aggs {
-            let mut one = |x: &J| {
-                let mut r = vec![("aggregation".to_string(), J::String(name.clone()))];
-                flatten("", x, &mut r);
-                rows.push(r);
-            };
-            match a["buckets"].as_array() {
-                Some(bs) => bs.iter().for_each(&mut one),
-                None => one(a),
-            }
+    // Aggregation rows: one per bucket (or one per metric), after any hits, so a search with both shows both.
+    let mut agg_rows = vec![];
+    for (name, a) in v["aggregations"].as_object().into_iter().flatten() {
+        let mut one = |x: &J| {
+            let mut r = vec![("aggregation".to_string(), J::String(name.clone()))];
+            flatten("", x, &mut r);
+            agg_rows.push(r);
+        };
+        match a["buckets"].as_array() {
+            Some(bs) => bs.iter().for_each(&mut one),
+            None => one(a),
         }
-        return grid(rows);
+    }
+    if hits.is_none_or(|h| h.is_empty()) && !agg_rows.is_empty() {
+        return grid(agg_rows);
     }
     if let Some(hits) = hits {
         let indices: std::collections::BTreeSet<&str> = hits.iter().filter_map(|h| h["_index"].as_str()).collect();
-        let rows = hits
+        let mut rows: Vec<Vec<(String, J)>> = hits
             .iter()
             .map(|h| {
                 let mut r = vec![];
@@ -224,6 +265,7 @@ fn to_result(v: J) -> ResultSet {
                 r
             })
             .collect();
+        rows.extend(agg_rows);
         let mut rs = grid(rows);
         if rs.columns.is_empty() {
             rs.columns.push("_id".into());
@@ -232,6 +274,21 @@ fn to_result(v: J) -> ResultSet {
         let total = v["hits"]["total"]["value"].as_u64().or(v["hits"]["total"].as_u64()).unwrap_or(0);
         rs.truncated = total > hits.len() as u64;
         return rs;
+    }
+    // A bulk request with failed items still answers 200: show the failures (one row per failed item) instead of a
+    // count that would claim every item was written.
+    if let (Some(items), true) = (v["items"].as_array(), v["errors"] == true) {
+        let failed = items.iter().enumerate().filter_map(|(i, it)| {
+            let (action, res) = it.as_object()?.iter().next()?;
+            res.get("error")?;
+            let mut r = vec![(format!("failed item (of {})", items.len()), J::from(i + 1)), ("action".to_string(), J::String(action.clone()))];
+            for k in ["_index", "_id", "status"] {
+                r.push((k.to_string(), res[k].clone()));
+            }
+            flatten("error", &res["error"], &mut r);
+            Some(r)
+        });
+        return grid(failed.collect());
     }
     // Elasticsearch SQL: `columns` [{name, type}] and `rows`; a `cursor` when more pages exist.
     // OpenSearch SQL (jdbc format): `schema` and `datarows`.
@@ -313,6 +370,23 @@ impl ElasticConn {
     fn get(&self, path: &str) -> Result<J> {
         Ok(self.call(&Req { method: "GET".into(), path: path.into(), body: None })?.1)
     }
+
+    /// Fetches further SQL pages until more than `limit` rows are in, then closes the cursor if one is still open, so
+    /// the server frees it at once. Returns whether rows were left on the server.
+    fn sql_pages(&self, path: &str, mut cursor: Option<String>, rows_key: &str, rs: &mut ResultSet, limit: usize) -> Result<bool> {
+        while let Some(c) = cursor.take() {
+            if rs.rows.len() > limit {
+                let close = format!("{}/close", path.split('?').next().unwrap_or(path));
+                // Best effort: an unclosed cursor still expires on its own.
+                let _ = self.call(&Req { method: "POST".into(), path: close, body: Some(json!({ "cursor": c }).to_string()) });
+                return Ok(true);
+            }
+            let next = self.call(&Req { method: "POST".into(), path: path.into(), body: Some(json!({ "cursor": c }).to_string()) })?.1;
+            rs.rows.extend(next[rows_key].as_array().into_iter().flatten().map(|r| r.as_array().map(|r| r.iter().map(cell).collect()).unwrap_or_default()));
+            cursor = next["cursor"].as_str().map(str::to_string);
+        }
+        Ok(rs.rows.len() > limit)
+    }
 }
 
 impl Connection for ElasticConn {
@@ -320,14 +394,36 @@ impl Connection for ElasticConn {
     fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
         let start = Instant::now();
         let mut rs = ResultSet::default();
-        for r in requests(sql, self.opensearch)? {
-            let (status, v, text) = self.call(&r)?;
+        for mut r in requests(sql, self.opensearch)? {
+            let sql = is_sql(&r.path);
+            // SQL pages through a cursor; without a page size OpenSearch returns at most its size limit (200) and no cursor.
+            let unpaged = r.body.as_deref().and_then(|b| serde_json::from_str::<J>(b).ok()).filter(|b| sql && b["query"].is_string() && b.get("fetch_size").is_none());
+            if let Some(mut b) = unpaged {
+                b["fetch_size"] = json!(SQL_PAGE);
+                r.body = Some(b.to_string());
+            }
+            let (status, v, text) = match self.call(&r) {
+                // Plain SQL sent to the other server's endpoint (the server could not be told at connect): switch, keep.
+                // Elasticsearch has no `_plugins/_sql` ("no handler found", 7.x "Invalid index name [_plugins]"); OpenSearch reads `_sql` as an index name
+                // ("Incorrect HTTP method").
+                Err(e) if (r.path == ES_SQL || r.path == OS_SQL) && ["no handler found", "Invalid index name [_plugins]", "Incorrect HTTP method"].iter().any(|m| e.to_string().contains(m)) => {
+                    self.opensearch = r.path == ES_SQL;
+                    r.path = if self.opensearch { OS_SQL } else { ES_SQL }.into();
+                    self.call(&r)?
+                }
+                other => other?,
+            };
+            let cursor = v["cursor"].as_str().map(str::to_string);
+            let rows_key = if v["datarows"].is_array() { "datarows" } else { "rows" };
             rs = match &v {
                 _ if r.method == "HEAD" => ResultSet { columns: vec!["status".into()], rows: vec![vec![Value::Int(status.into())]], ..Default::default() },
                 // Not JSON (`?format=txt`, `_cat` asked for `v`): one row per line.
                 J::Null => ResultSet { columns: vec!["value".into()], rows: text.lines().filter(|l| !l.trim().is_empty()).map(|l| vec![Value::Text(l.into())]).collect(), ..Default::default() },
                 _ => to_result(v),
             };
+            if sql {
+                rs.truncated = self.sql_pages(&r.path, cursor, rows_key, &mut rs, limit)?;
+            }
         }
         rs.truncated |= rs.rows.len() > limit;
         rs.rows.truncate(limit);
@@ -346,19 +442,27 @@ impl Connection for ElasticConn {
     fn objects(&mut self) -> Result<Vec<DbObject>> {
         let mut out = vec![];
         // Hidden and system indices (`.kibana`, data stream backing indices `.ds-*`) stay out; their data streams are listed.
-        let cat = self.get("/_cat/indices?format=json&h=index,health,docs.count,store.size&s=index")?;
+        // A key limited to some indices may not list them (`monitor` privilege): the console still works, so the sidebar
+        // goes on with what it can show.
+        let cat = match self.get("/_cat/indices?format=json&h=index,status,health,docs.count,store.size&s=index") {
+            Err(e) if e.to_string().contains("security_exception") => J::Null,
+            r => r?,
+        };
         for i in cat.as_array().into_iter().flatten() {
             let name = i["index"].as_str().unwrap_or_default();
             if name.is_empty() || name.starts_with('.') {
                 continue;
             }
-            let docs = i["docs.count"].as_str().unwrap_or("0");
-            // The sidebar keeps the last part when the row is narrow: the document count.
-            let detail = [i["health"].as_str().unwrap_or_default().to_string(), i["store.size"].as_str().unwrap_or_default().to_string(), format!("{docs} docs")]
-                .into_iter()
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(" \u{b7} ");
+            // A closed index reports no counts. The sidebar keeps the last part when the row is narrow: the doc count.
+            let detail = if i["status"] == "close" {
+                "closed".to_string()
+            } else {
+                [i["health"].as_str().unwrap_or_default().to_string(), i["store.size"].as_str().unwrap_or_default().to_string(), format!("{} docs", i["docs.count"].as_str().unwrap_or("0"))]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" \u{b7} ")
+            };
             out.push(DbObject::new("docindex", "", name, &detail, &peek(name)));
         }
         // Best effort: older servers and some managed services have no data stream API.
@@ -445,6 +549,28 @@ mod tests {
         assert_eq!(error_text(502, &J::Null, ""), "HTTP 502");
     }
 
+    #[test]
+    fn nothing_the_server_sent_is_hidden() {
+        // Bulk with a failed item: the failures, not a count claiming both were written.
+        let rs = to_result(json!({"errors": true, "items": [
+            {"index": {"_index": "a", "_id": "1", "status": 201, "result": "created"}},
+            {"index": {"_index": "a", "_id": "2", "status": 400, "error": {"type": "document_parsing_exception", "reason": "bad age"}}}
+        ]}));
+        assert_eq!((rs.affected, rs.columns[0].as_str(), rs.rows.len()), (None, "failed item (of 2)", 1));
+        assert!(rs.rows[0].contains(&Value::Text("bad age".into())), "{rs:?}");
+        // Hits and aggregations together: both.
+        let rs = to_result(json!({"hits": {"total": 1, "hits": [{"_id": "1", "_source": {"n": 1}}]}, "aggregations": {"avg": {"value": 1.0}}}));
+        assert_eq!((rs.columns, rs.rows.len()), (vec!["_id".to_string(), "n".into(), "aggregation".into(), "value".into()], 2));
+        // A literal dotted field beside a nested one of the same path: two columns.
+        let rs = to_result(json!({"hits": {"hits": [{"_id": "1", "_source": {"a.b": 1, "a": {"b": 2}}}]}}));
+        assert_eq!((rs.columns, &rs.rows[0][1..]), (vec!["_id".to_string(), "a.b".into(), "a.b (2)".into()], &[Value::Int(1), Value::Int(2)][..]));
+        assert_eq!(cell(&json!(u64::MAX)), Value::Text(u64::MAX.to_string()), "unsigned_long stays exact");
+        // Pretty-printed bulk documents are sent one per line.
+        let bulk = requests("POST /_bulk\n{ \"index\": {} }\n{\n  \"x\": 1\n}", false).unwrap();
+        assert_eq!(bulk[0].body.as_deref(), Some("{\"index\":{}}\n{\"x\":1}\n"));
+        assert!(is_sql("/_sql?format=json") && is_sql("/_plugins/_sql") && !is_sql("/logs/_search"));
+    }
+
     /// Needs an Elasticsearch 8 with its default security: DATRIX_TEST_ELASTIC_TLS="host:port" (HTTPS with the
     /// self-signed certificate it makes, user `elastic`, password `datrix`).
     #[test]
@@ -461,6 +587,20 @@ mod tests {
         assert!(e.contains("Authentication failed"), "{e}");
         let mut c = ElasticDriver.connect(&cfg("off", "datrix")).unwrap();
         assert!(c.execute("GET /_cluster/health", 100).unwrap().rows.iter().any(|r| r[0] == Value::Text("status".into())));
+        // An API key that may only read one index (no cluster `monitor`, so `GET /` is forbidden) still connects,
+        // searches its index, and gets a sidebar.
+        c.execute("PUT /dx_limited/_doc/1?refresh=true\n{\"a\": 1}", 1).unwrap();
+        let key = c.execute("POST /_security/api_key\n{\"name\": \"dx-limited\", \"role_descriptors\": {\"r\": {\"indices\": [{\"names\": [\"dx_limited\"], \"privileges\": [\"read\"]}]}}}", 100).unwrap();
+        let encoded = key.rows.iter().find(|r| r[0] == Value::Text("encoded".into())).map(|r| r[1].to_string()).unwrap();
+        let mut opts = cfg("off", "").options;
+        opts.remove("user");
+        opts.insert("api_key".into(), encoded);
+        let mut k = ElasticDriver.connect(&ConnectionConfig { options: opts, ..cfg("off", "") }).unwrap();
+        assert_eq!(k.execute("GET /dx_limited/_search", 10).unwrap().rows.len(), 1);
+        assert!(k.objects().unwrap().iter().any(|o| o.kind == "tool"));
+        let sql = k.execute("SELECT a FROM dx_limited", 10);
+        assert!(sql.is_ok(), "plain SQL reaches _sql: {sql:?}");
+        c.execute("DELETE /dx_limited", 1).unwrap();
     }
 
     /// Needs a server: DATRIX_TEST_ELASTIC="host:port" (security off, plain HTTP). Works with Elasticsearch and OpenSearch.
@@ -474,6 +614,7 @@ mod tests {
             options: [("host", h), ("port", p), ("tls", "off")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect(),
         };
         let mut c = ElasticDriver.connect(&cfg).unwrap();
+        let os = c.execute("GET /", 100).unwrap().rows.iter().any(|r| r[1] == Value::Text("opensearch".into()));
         let _ = c.execute("DELETE /dx_test", 1);
         assert_eq!(c.execute("PUT /dx_test", 1).unwrap().affected, Some(1));
         let bulk = "POST /dx_test/_bulk?refresh=true\n{\"index\":{\"_id\":\"1\"}}\n{\"name\":\"ann\",\"age\":30,\"tags\":[\"a\"]}\n{\"index\":{\"_id\":\"2\"}}\n{\"name\":\"bob\",\"age\":41}";
@@ -493,6 +634,27 @@ mod tests {
         // Text without a request line is SQL (Elasticsearch's own; OpenSearch's SQL plugin, in its default image).
         let rs = c.execute("SELECT name FROM dx_test ORDER BY age DESC", 100).unwrap();
         assert_eq!(rs.rows.first(), Some(&vec![Value::Text("bob".into())]), "{rs:?}");
+        // Plain SQL recovers from a wrong guess of the server (a key that may not read `GET /`): it switches endpoint.
+        let agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+        let mut wrong = ElasticConn { agent, base: format!("http://{h}:{p}"), auth: None, opensearch: !os };
+        assert_eq!(wrong.execute("SELECT name FROM dx_test ORDER BY age DESC", 100).unwrap().rows.first(), Some(&vec![Value::Text("bob".into())]));
+        assert_eq!(wrong.opensearch, os, "the right endpoint is kept");
+        // A real SQL error is shown as it is, without a switch.
+        let e = wrong.execute("SELECT FROM WHERE", 1).unwrap_err().to_string();
+        assert!(!["no handler found", "Invalid index name", "Incorrect HTTP method"].iter().any(|m| e.contains(m)) && wrong.opensearch == os, "{e}");
+        // SQL pages through the cursor: page size 1, so every row after the first comes from a further page.
+        let mut paged = |limit| c.execute(&format!("POST {}\n{{\"query\": \"SELECT name FROM dx_test\", \"fetch_size\": 1}}", if os { "/_plugins/_sql?format=jdbc" } else { "/_sql?format=json" }), limit).unwrap();
+        let all = paged(100);
+        assert_eq!((all.rows.len(), all.truncated), (2, false), "{all:?}");
+        let cut = paged(1);
+        assert_eq!((cut.rows.len(), cut.truncated), (1, true), "{cut:?}");
+        // A bulk request with a failed item shows the failure.
+        let rs = c.execute("POST /dx_test/_bulk\n{\"index\":{\"_id\":\"3\"}}\n{\"age\": 5}\n{\"index\":{\"_id\":\"4\"}}\n{\"age\": \"not a number\"}", 10).unwrap();
+        assert_eq!((rs.affected, rs.rows.len(), rs.columns[0].as_str()), (None, 1, "failed item (of 2)"), "{rs:?}");
+        c.execute("DELETE /dx_test/_doc/3?refresh=true", 1).unwrap();
+        c.execute("POST /dx_test/_close", 1).unwrap();
+        assert_eq!(c.objects().unwrap().iter().find(|o| o.name == "dx_test").map(|o| o.detail.as_str()), Some("closed"));
+        c.execute("POST /dx_test/_open?wait_for_active_shards=1", 1).unwrap();
         let objs = c.objects().unwrap();
         let i = objs.iter().find(|o| o.kind == "docindex" && o.name == "dx_test").unwrap_or_else(|| panic!("{objs:?}"));
         assert!(i.detail.ends_with("2 docs"), "{}", i.detail);

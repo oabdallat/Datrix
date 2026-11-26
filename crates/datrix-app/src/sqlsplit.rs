@@ -86,9 +86,12 @@ pub fn destructive(sql: &str, lang: &str) -> Option<&'static str> {
         return requests(sql).iter().find_map(|(_, r)| {
             let mut words = r.split_whitespace();
             let (m, path) = (words.next()?.to_ascii_uppercase(), words.next()?.split('?').next()?.trim_matches('/'));
+            let segs: Vec<&str> = path.split('/').collect();
             match m.as_str() {
-                // `DELETE /logs`, `DELETE /a,b`, `DELETE /logs-*`: whole indices (documents are `/index/_doc/id`).
-                "DELETE" if !path.is_empty() && !path.contains('/') && !path.starts_with('_') => Some("This DELETE removes whole indices with all their documents."),
+                // `DELETE /logs`, `/a,b`, `/logs-*`, `/_all`: whole indices (documents are `/index/_doc/id`, and other
+                // `_` endpoints such as `/_search/scroll` delete no data).
+                "DELETE" if segs.len() == 1 && !path.is_empty() && (!path.starts_with('_') || path == "_all") => Some("This DELETE removes whole indices with all their documents."),
+                "DELETE" if segs.len() == 2 && segs[0] == "_data_stream" && !segs[1].is_empty() => Some("This DELETE removes data streams with all their documents."),
                 "POST" if path.ends_with("_delete_by_query") => Some("_delete_by_query deletes every document the query matches."),
                 _ => None,
             }
@@ -331,6 +334,8 @@ select \"x;\"", "/* ; */ select 1"]);
         // Elasticsearch / OpenSearch console: whole-index deletes ask, document deletes do not; writes refresh.
         assert!(destructive("GET /a\nDELETE /logs-*", "REST").is_some() && destructive("POST /a/_delete_by_query\n{}", "REST").is_some());
         assert!(destructive("DELETE /logs/_doc/1", "REST").is_none() && destructive("DELETE /_search/scroll", "REST").is_none());
+        assert!(destructive("DELETE /_all", "REST").is_some() && destructive("delete /_data_stream/logs-app", "REST").is_some() && destructive("DELETE /*?expand_wildcards=all", "REST").is_some());
+        assert!(destructive("DELETE /_index_template/t", "REST").is_none());
         assert!(destructive("DELETE FROM t", "SQL").is_none() && destructive("DELETE /x", "SQL").is_none());
         assert!(changes_schema("PUT /logs", "REST") && !changes_schema("GET /logs/_search\n{\"query\": {}}", "REST") && !changes_schema("SELECT 1", "REST"));
         assert_eq!(commands("GET a\n\n# note\n  SET k \"a\\\"; b\"  \n-- x"), ["GET a", "SET k \"a\\\"; b\""]);

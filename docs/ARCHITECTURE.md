@@ -106,8 +106,8 @@ a request line (`GET /_cat/indices`) with an optional JSON body below it; text w
 one row per document (`_id` plus flattened `_source`), aggregations one row per bucket, SQL its own columns, `_cat`
 (always asked for as JSON) one row per entry, other objects one row per dotted field; writes report an affected
 count. `tables()` is empty; `objects()` lists indices and data streams (kind `docindex`, a click runs a search)
-and cluster tools. The app's REST console runs the request under the cursor and asks before whole-index deletes
-and `_delete_by_query`.
+and cluster tools. The app's REST console runs the request under the cursor and asks before deleting whole indices
+or data streams, and before `_delete_by_query`. SQL follows its cursor up to the row limit and closes it.
 
 ## Driver install on demand
 
