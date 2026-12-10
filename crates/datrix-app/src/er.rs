@@ -152,12 +152,13 @@ impl<M> canvas::Program<M> for View<'_> {
                     position: Point::new(x, y),
                     color,
                     size: Pixels(size),
+                    font: crate::theme::ui(),
                     ..Text::default()
                 };
                 f.fill_text(t(n.name.clone(), n.pos.x + 10.0, n.pos.y + 7.0, 15.0, text_c));
                 for (i, c) in n.cols.iter().enumerate() {
                     let y = n.pos.y + HEAD_H + i as f32 * ROW_H + 3.0;
-                    let name = if c.primary_key { format!("🔑 {}", c.name) } else { c.name.clone() };
+                    let name = if c.primary_key { format!("{}  PK", c.name) } else { c.name.clone() };
                     f.fill_text(t(name, n.pos.x + 10.0, y, 13.0, if c.primary_key { accent } else { text_c }));
                     let w = c.data_type.chars().count() as f32 * 6.4;
                     f.fill_text(t(c.data_type.clone(), n.pos.x + n.size.width - w - 10.0, y + 1.0, 11.0, text_c.scale_alpha(0.6)));
