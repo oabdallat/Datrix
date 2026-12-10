@@ -106,11 +106,13 @@ Do these once, in order.
 - [ ] Actions > `release`: `version`, `public-release`, `plugins` (3 OSes), `publish`, `app` (3 OSes) and `finalize` are green. If one fails, fix it and re-run the failed jobs: the draft is reused and uploads use `--clobber`. The public release stays a draft (invisible) until `finalize` passes.
 
 **6. Verify the release**
-- [ ] https://github.com/<owner>/datrix-releases/releases shows `v0.0.1`, not a draft, with: `catalog.json`, `catalog.json.sig`, plugin files per OS, `datrix-0.0.1-windows-x64.zip`, `-linux-x64.tar.gz`, `-macos-arm64.tar.gz`, `-windows-x64-setup.exe`, `-macos-arm64.dmg`, `-linux-x86_64.AppImage`.
+- [ ] https://github.com/<owner>/datrix-releases/releases shows `v0.0.1`, not a draft, with: `catalog.json`, `catalog.json.sig`, plugin files per OS, `datrix-0.0.1-windows-x64.zip`, `-linux-x64.tar.gz`, `-macos-arm64.tar.gz`, `-windows-x64-setup.exe`, `-macos-arm64.dmg`, `-linux-x86_64.AppImage`, `-linux-amd64.deb`, `-linux-x86_64.rpm`.
 - [ ] Open that URL in a private browser window (not logged in): the files download.
 - [ ] Windows: install the setup `.exe` (SmartScreen will warn: unsigned), launch, uninstall.
 - [ ] macOS: open the `.dmg`, drag to Applications, right-click > Open the first time.
 - [ ] Linux: `chmod +x` the AppImage and run it (needs FUSE, or `--appimage-extract-and-run`).
+- [ ] Debian/Ubuntu: `sudo apt install ./datrix-0.0.1-linux-amd64.deb`, launch from the app menu, `sudo apt remove datrix`.
+- [ ] Fedora: `sudo dnf install ./datrix-0.0.1-linux-x86_64.rpm`, launch Datrix from the app menu (the taskbar shows its icon, not a generic one), `sudo dnf remove datrix`.
 - [ ] In the installed app: New connection > PostgreSQL > install the driver. This proves the compiled-in key and catalog URL work end to end.
 
 **7. Afterwards**
@@ -122,7 +124,9 @@ Do these once, in order.
 Versions start at **0.0.1** and live in one place: `[workspace.package] version` in `Cargo.toml` (every crate
 inherits it). Nothing is released by pushing a tag. You do it by hand:
 
-1. Bump `version` in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), commit, push to `main`.
+1. Bump `version` in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), add the version to `<releases>` and
+   the screenshot URL's tag in `packaging/linux/*.metainfo.xml` (`release.yml` refuses a version that is missing there),
+   commit, push to `main`. Update the README and `screenshots/` in `datrix-releases` first: the release tags that repo.
 2. On GitHub create a release: a tag that contains the Cargo.toml version as a whole token (`v0.0.1`, `Datrix-v0.0.1`, `v0.0.1-alpha`; not `v0.0.10`) on that
    commit, write the notes, **Publish release**.
 3. Publishing triggers `release.yml`, which first fails if the tag does not contain the `Cargo.toml` version
@@ -133,7 +137,10 @@ inherits it). Nothing is released by pushing a tag. You do it by hand:
    * the app per OS: a portable archive (`datrix-<version>-<platform>.zip|tar.gz`) **and an installer**,
      built by the scripts in `packaging/`: Windows `datrix-<v>-windows-x64-setup.exe` (Inno Setup, per-user
      by default, Start-menu entry, uninstaller), macOS `datrix-<v>-macos-arm64.dmg` (drag to Applications),
-     Linux `datrix-<v>-linux-x86_64.AppImage` (appimagetool pinned by SHA-256). The app is built with the
+     Linux `datrix-<v>-linux-x86_64.AppImage` (appimagetool pinned by SHA-256), `datrix-<v>-linux-amd64.deb`
+     (Debian 13+, Ubuntu 24.04+) and `datrix-<v>-linux-x86_64.rpm`
+     (Fedora/RHEL; `rpmbuild` runs in a `fedora:latest` container so the package requires Fedora's library names;
+     a `-` in the version becomes `~`, so `0.0.1-alpha` installs as `0.0.1~alpha`, older than `0.0.1`). The app is built with the
      two compile-time settings a release needs: `DATRIX_PUBLISHER_KEY` (repo variable) and
      `DATRIX_CATALOG_URL` (set by the workflow to the public repo's `.../releases/latest/download/catalog.json`).
 4. Installers are **not code-signed yet**: Windows SmartScreen and macOS Gatekeeper will warn (macOS:
@@ -161,7 +168,6 @@ DATRIX_CATALOG=out/catalog.json datrix-app
 * One trusted public key is compiled in. Rotating it needs an app update; a later step can accept a
   list of keys so an old and a new key overlap.
 * macOS is built for Apple silicon only; add an Intel runner to the matrix if needed.
-* The workflows have not been run yet (no remote), and the Linux/macOS builds are untested.
 * A newer release replaces the catalog for everyone; there is no per-driver version pinning or
   rollback beyond re-tagging.
 * The downloaded Java runtime is not re-hashed file by file on every connect (jars are); its archive
