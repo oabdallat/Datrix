@@ -29,7 +29,7 @@ impl Driver for PostgresDriver {
         c.host(o("host")).dbname(o("database")).user(o("user")).password(o("password"));
         c.port(datrix_core::parse_port(o("port"), 5432)?);
         c.connect_timeout(std::time::Duration::from_secs(10));
-        let err = |e: &dyn std::fmt::Display| Error::Connect(e.to_string());
+        let err = |e: &dyn std::error::Error| Error::Connect(chain(e));
         let (client, cancel): (Client, Canceller) = if o("tls") == "off" {
             let client = c.connect(NoTls).map_err(|e| err(&e))?;
             let t = client.cancel_token();
@@ -40,7 +40,7 @@ impl Driver for PostgresDriver {
             // in between, answers the TLS request with "no". With TLS on, refuse instead.
             c.ssl_mode(postgres::config::SslMode::Require);
             let client = c.connect(MakeTlsConnector::new(tls.clone())).map_err(|e| {
-                let m = e.to_string();
+                let m = chain(&e);
                 if m.contains("does not support TLS") {
                     Error::Connect(format!("{m}. The server has no TLS: turn off \"Use TLS\" in this connection if it is a trusted local server, or enable ssl on the server."))
                 } else {
@@ -57,14 +57,18 @@ impl Driver for PostgresDriver {
 struct PgConn(Client, Canceller);
 
 fn q(e: impl std::error::Error) -> Error {
-    // `postgres::Error` prints just "db error"; the server's message is in its source chain.
+    Error::Query(chain(&e))
+}
+
+/// `postgres::Error` prints just "db error"; the server's message is in its source chain.
+fn chain(e: &dyn std::error::Error) -> String {
     let mut m = e.to_string();
     let mut src = e.source();
     while let Some(x) = src {
         m.push_str(&format!(": {x}"));
         src = x.source();
     }
-    Error::Query(m)
+    m
 }
 
 /// A SQL string literal.
