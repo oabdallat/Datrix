@@ -5,8 +5,8 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-datrix-core = { version = "0.0.1", path = "../datrix-core" }
-datrix-plugin-api = { version = "0.0.1", path = "../datrix-plugin-api" }
+datrix-core = { path = "../datrix-core" }
+datrix-plugin-api = { path = "../datrix-plugin-api" }
 mysql = "28.0.4"
 [[bin]]
 name = "datrix-plugin-mysql"

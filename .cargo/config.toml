@@ -1,0 +1,4 @@
+# Link the C runtime into the Windows executables (app and plugins). Otherwise they need VCRUNTIME140.dll, which a
+# clean Windows does not have, and fail to start until the user installs Microsoft's VC++ redistributable.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

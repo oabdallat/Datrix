@@ -5,9 +5,10 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-datrix-core = { version = "0.0.1", path = "../datrix-core" }
-datrix-plugin-api = { version = "0.0.1", path = "../datrix-plugin-api" }
-native-tls = "0.2.18"
+datrix-core = { path = "../datrix-core" }
+datrix-plugin-api = { path = "../datrix-plugin-api" }
+# vendored: Linux only. The driver is one downloaded file for every distro, and some no longer ship OpenSSL 3 (Fedora 45).
+native-tls = { version = "0.2.18", features = ["vendored"] }
 postgres = "0.19.14"
 postgres-native-tls = "0.5.3"
 [[bin]]

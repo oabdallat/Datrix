@@ -6,8 +6,8 @@ version.workspace = true
 
 [dependencies]
 base64 = "0.22.1"
-datrix-core = { version = "0.0.1", path = "../datrix-core" }
-datrix-plugin-api = { version = "0.0.1", path = "../datrix-plugin-api" }
+datrix-core = { path = "../datrix-core" }
+datrix-plugin-api = { path = "../datrix-plugin-api" }
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
 ureq = "3.5.2"
 
