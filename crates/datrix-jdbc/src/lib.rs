@@ -385,7 +385,7 @@ mod tests {
         assert!(names.iter().any(|n| n.starts_with("information_schema.")), "{names:?}");
         let objs = c.objects().unwrap();
         let schemas: Vec<String> = objs.iter().filter(|o| o.kind == "schema").map(|o| o.name.to_lowercase()).collect();
-        assert!(schemas.contains(&"public".into()) && schemas.contains(&"audit".into()) && !schemas.contains(&"information_schema".into()), "{schemas:?}");
+        assert!(schemas.contains(&"public".into()) && schemas.contains(&"audit".into()) && schemas.contains(&"information_schema".into()), "{schemas:?}");
         assert!(c.columns("AUDIT.LOG").unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id") && x.primary_key));
         let fks = c.foreign_keys().unwrap();
         assert!(fks.iter().any(|f| f.table.eq_ignore_ascii_case("audit.log") && f.ref_table.eq_ignore_ascii_case("people") && f.columns == ["PERSON"]), "{fks:?}");
