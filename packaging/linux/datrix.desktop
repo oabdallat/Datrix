@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Datrix
+GenericName=Database Client
+Comment=A database client
+Exec=datrix
+Icon=datrix
+Categories=Development;Database;
+Keywords=sql;database;postgres;mysql;sqlite;mariadb;redis;elasticsearch;
+StartupWMClass=datrix
+Terminal=false

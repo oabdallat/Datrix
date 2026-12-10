@@ -9,16 +9,7 @@ mkdir -p "$dir/usr/bin" "$dir/usr/share/doc/datrix" "$out"
 cp "$bin" "$dir/usr/bin/datrix"; chmod +x "$dir/usr/bin/datrix"
 cp "$root/LICENSE" "$root/THIRD_PARTY.md" "$dir/usr/share/doc/datrix/"
 cp "$root/crates/datrix-app/assets/brand/kit/png/icon-256.png" "$dir/datrix.png"
-cat > "$dir/datrix.desktop" <<D
-[Desktop Entry]
-Type=Application
-Name=Datrix
-Comment=A database client
-Exec=datrix
-Icon=datrix
-Categories=Development;Database;
-Terminal=false
-D
+cp "$here/datrix.desktop" "$dir/datrix.desktop"
 printf '#!/bin/sh\nexec "$(dirname "$(readlink -f "$0")")/usr/bin/datrix" "$@"\n' > "$dir/AppRun"; chmod +x "$dir/AppRun"
 
 # appimagetool is pinned by hash: a changed download is refused.
