@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- What GNOME Software, KDE Discover and (later) Flathub show. Add a <release> for every version: release.yml
+     refuses a version that is missing here. Screenshots live in the public repo, linked by tag. -->
+<component type="desktop-application">
+  <id>io.github.oabdallat.Datrix</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>PolyForm-Noncommercial-1.0.0</project_license>
+  <name>Datrix</name>
+  <summary>Browse, query and edit your databases</summary>
+  <developer id="io.github.oabdallat">
+    <name>Osama Abdallat</name>
+  </developer>
+  <description>
+    <p>Datrix is a native desktop database client. One window to browse schemas, run SQL and edit data across relational databases, key-value stores and search engines.</p>
+    <ul>
+      <li>SQLite built in; PostgreSQL, MySQL, MariaDB, Redis, Valkey, Elasticsearch and OpenSearch through native drivers</li>
+      <li>SQL Server, Oracle, ClickHouse and IBM Db2 through JDBC or ODBC, and any other database that has such a driver</li>
+      <li>Data grid with staged edits: review the changes, then save or cancel them together</li>
+      <li>Drivers are installed from inside the app and checked against a signed catalog</li>
+      <li>Passwords are kept in the system keyring, and connections can go through an SSH tunnel</li>
+    </ul>
+    <p>Datrix is free for noncommercial use.</p>
+  </description>
+  <launchable type="desktop-id">datrix.desktop</launchable>
+  <icon type="stock">datrix</icon>
+  <categories>
+    <category>Development</category>
+    <category>Database</category>
+  </categories>
+  <url type="homepage">https://github.com/oabdallat/datrix-releases</url>
+  <url type="bugtracker">https://github.com/oabdallat/datrix-releases/issues</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Browsing and editing a table</caption>
+      <image>https://raw.githubusercontent.com/oabdallat/datrix-releases/v0.1.0/screenshots/grid.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="0.1.0" date="2026-12-11">
+      <url type="details">https://github.com/oabdallat/datrix-releases/releases/tag/v0.1.0</url>
+    </release>
+    <release version="0.0.1" date="2026-11-23">
+      <url type="details">https://github.com/oabdallat/datrix-releases/releases/tag/v0.0.1</url>
+    </release>
+  </releases>
+</component>

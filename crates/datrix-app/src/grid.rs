@@ -188,7 +188,7 @@ pub fn view<'a, M: Clone + 'static>(
                 let t = container(t).width(Fill).align_x(if num { iced::alignment::Horizontal::Right } else { iced::alignment::Horizontal::Left });
                 let cell: Element<'a, M> = match on_cell {
                     None => container(t).width(*w).height(ROW_H - 1.0).padding([0, 10]).align_y(iced::Center).clip(true).into(),
-                    Some(f) => button(container(t).clip(true))
+                    Some(f) => button(container(t).clip(true).height(Fill).align_y(iced::Center))
                         .width(*w)
                         .height(ROW_H - 1.0)
                         .padding([0, 10])

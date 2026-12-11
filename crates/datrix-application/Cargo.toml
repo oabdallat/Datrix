@@ -6,7 +6,7 @@ edition = "2024"
 description = "Use cases (commands and queries). Depends only on the domain; knows nothing of any UI or driver."
 
 [dependencies]
-datrix-core = { version = "0.0.1", path = "../datrix-core" }
+datrix-core = { path = "../datrix-core" }
 thiserror = "2.0.21"
 tracing = "0.1"
 

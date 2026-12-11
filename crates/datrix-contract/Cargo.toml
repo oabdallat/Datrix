@@ -6,7 +6,7 @@ edition = "2024"
 description = "Contract tests every driver must pass. Run it against any Driver, in-process or plugin."
 
 [dependencies]
-datrix-core = { version = "0.0.1", path = "../datrix-core" }
+datrix-core = { path = "../datrix-core" }
 
 [dev-dependencies]
 datrix-sqlite = { path = "../datrix-sqlite" }

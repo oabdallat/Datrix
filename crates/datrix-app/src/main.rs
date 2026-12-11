@@ -120,6 +120,14 @@ fn main() -> iced::Result {
             // The OS title bar: resize borders, Snap Layouts, Win+arrows. Close goes through `Msg::WinClose`.
             exit_on_close_request: false,
             icon: iced::window::icon::from_rgba(include_bytes!("../assets/brand/icon-64.rgba").to_vec(), 64, 64).ok(),
+            // Wayland has no window icons: the desktop finds the icon through the .desktop file whose basename
+            // is this id (packaging/linux installs `datrix.desktop`). Without it the taskbar shows a generic icon.
+            // Flatpak names the .desktop file after the app id and sets FLATPAK_ID to it inside the sandbox.
+            #[cfg(target_os = "linux")]
+            platform_specific: iced::window::settings::PlatformSpecific {
+                application_id: std::env::var("FLATPAK_ID").unwrap_or_else(|_| "datrix".into()),
+                ..Default::default()
+            },
             ..Default::default()
         });
     for f in theme::FONT_FILES {
