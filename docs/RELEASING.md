@@ -102,6 +102,7 @@ Do these once, in order.
 - [ ] `version` in `Cargo.toml` `[workspace.package]` is the number you are releasing (first: `0.0.1`); `cargo check --locked` is clean; committed and pushed.
 
 **5. Release (by hand)**
+- [ ] `ci` passed on this code. The release itself runs no tests (it costs about 150 billed minutes as it is). For a change that is risky on Windows or macOS, first run Actions > `ci` > Run workflow: about 210 more.
 - [ ] In the private `Datrix` repo: Releases > Draft a new release > a tag that contains the version (`v0.0.1`) on `main` > notes > **Publish release**. The notes are copied to the public release. (A draft triggers nothing; the pre-release flag is ignored, the public release is always a normal one so `latest` works.)
 - [ ] Actions > `release`: `version`, `public-release`, `plugins` (3 OSes), `publish`, `app` (3 OSes) and `finalize` are green. If one fails, fix it and re-run the failed jobs: the draft is reused and uploads use `--clobber`. The public release stays a draft (invisible) until `finalize` passes.
 

@@ -1,7 +1,7 @@
 name: ci
 
 # Private repo: minutes are billed (Windows x2, macOS x10). Pull requests and pushes to main run on Linux only;
-# Windows + macOS run on every release (release.yml calls this) or by hand (Actions > ci > Run workflow).
+# Windows + macOS run by hand (Actions > ci > Run workflow); release.yml builds for them but runs no tests.
 on:
   push:
     branches: [main]
@@ -9,12 +9,6 @@ on:
   pull_request:
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
-  # The release workflow calls this with full: true, so every release is gated by the whole matrix.
-  workflow_call:
-    inputs:
-      full:
-        type: boolean
-        default: false
 
 # A newer push to the same branch makes the older run pointless.
 concurrency:
@@ -29,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((github.event_name == 'workflow_dispatch' || inputs.full) && '["ubuntu-24.04","windows-latest","macos-latest"]' || '["ubuntu-24.04"]') }}
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-24.04","windows-latest","macos-latest"]' || '["ubuntu-24.04"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
