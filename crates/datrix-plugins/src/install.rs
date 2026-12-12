@@ -127,11 +127,12 @@ pub fn fetch_with(src: &str, max: usize, p: &Progress) -> Result<Vec<u8>, String
         return Err(CANCELLED.into());
     }
     if src.starts_with("https://") {
-        // Connect and per-read deadlines: a stalled server must not hold the installer (and its cancel button) for ever.
+        // Connect and per-read deadlines: a stalled server must not hold the installer (and its cancel button) for ever,
+        // but a slow, steady download has no total limit (timeout_recv_body would cap the whole body).
         let agent: ureq::Agent = ureq::Agent::config_builder()
             .timeout_connect(Some(std::time::Duration::from_secs(15)))
             .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
-            .timeout_recv_body(Some(std::time::Duration::from_secs(60)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(30)))
             .build()
             .into();
         let resp = agent.get(src).call().map_err(|e| format!("download failed: {e}"))?;
