@@ -67,8 +67,9 @@ pub fn changes_schema(sql: &str, lang: &str) -> bool {
     }
     // A script batched in one editor run can hold DDL anywhere, so look at every statement.
     statements(sql).iter().any(|(a, b)| {
-        let first = code_words(&sql[*a..*b]).into_iter().next().unwrap_or_default();
-        matches!(first.as_str(), "create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke")
+        let words = code_words(&sql[*a..*b]);
+        matches!(words.first().map(String::as_str), Some("create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke"))
+            || words.iter().any(|w| w == "sp_rename") // SQL Server renames through a procedure
     })
 }
 
@@ -332,7 +333,7 @@ select \"x;\"", "/* ; */ select 1"]);
     fn wiping_commands_are_flagged_and_key_writes_refresh_the_sidebar() {
         assert!(destructive("GET a\nflushall", "CMD").is_some() && destructive("FLUSHDB ASYNC", "CMD").is_some());
         assert!(destructive("SELECT 1", "CMD").is_none() && destructive("GET flushall", "CMD").is_none());
-        assert!(changes_schema("SET a 1", "CMD") && changes_schema("GET x\nDEL a", "CMD") && changes_schema("CREATE TABLE t(a int)", "SQL"));
+        assert!(changes_schema("SET a 1", "CMD") && changes_schema("GET x\nDEL a", "CMD") && changes_schema("CREATE TABLE t(a int)", "SQL") && changes_schema("EXEC sp_rename 'a', 'b';", "SQL"));
         assert!(!changes_schema("GET a", "CMD") && !changes_schema("SELECT * FROM t", "SQL"));
         // SQL keeps looking at each statement's first word: a SET clause on its own line is no schema change.
         assert!(!changes_schema("UPDATE t\nSET a = 1\nWHERE id = 2", "SQL") && !changes_schema("SET search_path = x", "SQL"));

@@ -386,6 +386,11 @@ fn begin_sql(d: Dialect) -> Option<&'static str> {
     }
 }
 
+/// Objects whose stored text is a query or command: opening one runs it straight away.
+fn runs_on_open(kind: &str) -> bool {
+    matches!(kind, "tool" | "job" | "key" | "keypage" | "docindex" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace")
+}
+
 fn with_conn<T>(c: &Conn, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Result<T>) -> Result<T, String> {
     // A driver panic poisons the mutex; the connection is still usable (or errors normally), so recover.
     let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
@@ -702,6 +707,14 @@ enum Target {
     Conn(String),
     Folder(String),
     Table(String, String),
+    /// A column under an unfolded table of the sidebar: (session, table, column).
+    TreeColumn(String, String, String),
+    /// A schema node: (session, schema).
+    Schema(String, String),
+    /// A heading of the tree (Tables, Views, Roles...): (session, what it holds, its schema or empty).
+    Group(String, tree::Kind, String),
+    /// Any other object of the tree, databases included.
+    Object(String, DbObject),
     /// A Redis / Valkey key: (session, key name). By name, so a sidebar refresh under an open menu cannot point it
     /// at another key.
     Key(String, String),
@@ -721,6 +734,8 @@ struct Menu {
     at: Point,
     /// Index of the submenu item currently open.
     sub: Option<usize>,
+    /// Sidebar row it was opened on, kept lit while the menu is up.
+    row: Option<String>,
 }
 
 /// A sidebar drag in progress. `key` is the row ("c:name" / "f:path"); it only becomes `live`
@@ -866,13 +881,14 @@ enum Msg {
     ClickTable(String, String),
     GenSql(String, String, generate_sql::Kind),
     ToggleSystem,
-    /// Create / Tools submenu: opens the statement in a new tab (session, table or empty, what).
-    AdminSql(String, String, admin_sql::Admin),
+    /// Opens the stored definition of a table or view in a new tab: (session, name, is a view).
+    ShowDdl(String, String, bool),
+    DdlReady(String, String, Result<String, String>),
     SqlReady(String, String, generate_sql::Kind, Result<Vec<ColumnInfo>, String>),
     NewScript(String),
     RefreshConn(String),
-    /// Opens a key command in a new tab for review: (session, tab title, command).
-    KeyCmd(String, String, String),
+    /// Opens a statement or command in a new tab for review, without running it: (session, tab title, text).
+    Script(String, String, String),
     /// Runs a key command now, then reloads the key list: (session, command).
     KeyRun(String, String),
     KeyDone(String, Result<String, String>),
@@ -946,6 +962,8 @@ enum Msg {
     ToggleTable(String, String),
     ColumnsLoaded(String, String, Result<Vec<ColumnInfo>, String>),
     OpenTable(String, String),
+    /// A table tab on its Structure page.
+    OpenStructure(String, String),
     NewConn,
     NewConnIn(String),
     NewFolder(String),
@@ -979,6 +997,8 @@ enum Msg {
     ErLoaded(String, Result<ErBox, String>),
     CloseEr,
     StartImport,
+    /// Sidebar: opens the table, then asks for the file.
+    ImportTable(String, String),
     ImportParsed(u64, Result<Option<Arc<import_csv::Parsed>>, String>),
     DoImport,
     CancelImport,
@@ -998,6 +1018,8 @@ enum Msg {
     Export(Fmt),
     /// Export every row the table's filter selects, not just the page on screen.
     ExportAll(Fmt),
+    /// Sidebar: export every row of a table without opening it.
+    ExportTable(String, String, Fmt),
     /// Shift / Ctrl state, for clicks that extend a selection.
     Mods(keyboard::Modifiers),
     /// Click on a row number: select the whole row (Shift extends).
@@ -1143,6 +1165,9 @@ impl App {
     }
 
     fn add_tab(&mut self, title: String, sql: &str, session: Option<String>) -> u64 {
+        // A new tab is meant to be seen: leave the pages drawn in its place.
+        self.er = None;
+        self.plugins.open = false;
         if self.home {
             // Leaving the empty state: drop the hidden placeholder tab.
             self.tabs.clear();
@@ -1304,6 +1329,8 @@ impl App {
                 DRAGGING.load(Ordering::Relaxed).then_some(Msg::Cursor(position))
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => Some(Msg::GlobalUp),
+            // No row or cell took the right click: it only closes an open menu.
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) if status == event::Status::Ignored => Some(Msg::MenuPick(Box::new(Msg::Noop))),
             Event::Window(window::Event::Resized(s)) | Event::Window(window::Event::Opened { size: s, .. }) => Some(Msg::Resized(s)),
             Event::Window(window::Event::Moved(_)) => Some(Msg::WinMoved),
             Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. }) => Some(Msg::Escape),
@@ -1348,21 +1375,28 @@ impl App {
     fn export(&mut self, fmt: Fmt, all: bool) -> Task<Msg> {
         let t = self.active_tab();
         let Some(Ok(shown)) = t.result.clone() else { return Task::none() };
-        let (ext, name) = match fmt {
-            Fmt::Csv => ("csv", "results.csv"),
-            Fmt::Json => ("json", "results.json"),
-            Fmt::Tsv => ("tsv", "results.tsv"),
-            Fmt::Sql => ("sql", "results.sql"),
-            Fmt::Markdown => ("md", "results.md"),
-        };
         let d = t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
-        let table = t.table.clone().unwrap_or_else(|| "results".to_string());
         // The whole table, in the sort the user chose: asked of the database again, in the background.
         let source = match (all, &t.table, t.session.as_deref().and_then(|s| self.session(s))) {
-            (true, Some(tb), Some(s)) => Some((s.conn.clone(), browse_table::sql_all(tb, d, &t.browse.filter, t.order.as_slice()))),
-            _ => None,
+            (true, Some(tb), Some(s)) => Err((s.conn.clone(), browse_table::sql_all(tb, d, &t.browse.filter, t.order.as_slice()))),
+            _ => Ok(shown),
         };
-        self.status = if source.is_some() { "Exporting every row...".into() } else { "Exporting...".into() };
+        let table = t.table.clone().unwrap_or_else(|| "results".to_string());
+        self.save_rows(fmt, table, "results".into(), d, source)
+    }
+
+    /// Asks where, then writes rows to a file: a loaded result, or what a query returns (run only after the file
+    /// is chosen). `table` names the target of INSERT statements, `stem` the suggested file.
+    fn save_rows(&mut self, fmt: Fmt, table: String, stem: String, d: Dialect, source: Result<Arc<ResultSet>, (Conn, String)>) -> Task<Msg> {
+        let ext = match fmt {
+            Fmt::Csv => "csv",
+            Fmt::Json => "json",
+            Fmt::Tsv => "tsv",
+            Fmt::Sql => "sql",
+            Fmt::Markdown => "md",
+        };
+        let name = format!("{}.{ext}", stem.replace(['/', '\\', ':'], "_"));
+        self.status = if source.is_err() { "Exporting every row...".into() } else { "Exporting...".into() };
         Task::perform(
             async move {
                 let Some(f) = rfd::AsyncFileDialog::new().set_file_name(name).add_filter(ext, &[ext]).save_file().await else {
@@ -1371,12 +1405,12 @@ impl App {
                 let path = f.path().to_path_buf();
                 blocking(move || {
                     let (rs, capped) = match source {
-                        Some((conn, sql)) => {
+                        Err((conn, sql)) => {
                             let rs = with_conn(&conn, |c| c.execute(&sql, MAX_ROWS))?;
                             let capped = rs.truncated;
                             (rs, capped)
                         }
-                        None => ((*shown).clone(), false),
+                        Ok(shown) => ((*shown).clone(), false),
                     };
                     let text = |f: CopyFmt| {
                         let (rows, cols): (Vec<usize>, Vec<usize>) = ((0..rs.rows.len()).collect(), (0..rs.columns.len()).collect());

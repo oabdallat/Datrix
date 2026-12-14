@@ -402,10 +402,15 @@ impl App {
         row![side, handle].into()
     }
 
+    /// The highlighted row: the one an open menu belongs to, else the one under the mouse.
+    fn lit_row(&self) -> Option<&str> {
+        self.menu.as_ref().map_or(self.hover.as_deref(), |m| m.row.as_deref())
+    }
+
     /// One row of the tree wired for hover, click, right-click and drag.
     fn rowbox<'a>(&'a self, key: String, target: Target, body: El<'a>, active: bool, droppable: bool) -> El<'a> {
         let live = self.drag.as_ref().is_some_and(|d| d.live);
-        let over = self.hover.as_deref();
+        let over = self.lit_row();
         let hot = over == Some(key.as_str()) && !live;
         let drop = live && droppable && over == Some(key.as_str());
         mouse_area(tree_row(body, active, hot, drop))
@@ -464,19 +469,19 @@ impl App {
     /// nested under a database row, and `body` leaves out the Databases list.
     fn session_rows<'a>(&'a self, mut col: Column<'a, Msg>, s: &'a Session, base: &str, extra: u8, body: bool) -> Column<'a, Msg> {
         let live = self.drag.as_ref().is_some_and(|d| d.live);
-        let over = self.hover.as_deref();
+        let over = self.lit_row();
         let needle = self.filter.trim().to_lowercase();
         let ind = |d: u8| 8.0 + f32::from(d + extra + 1) * 14.0;
-        // `menu`: what a right-click on the row opens (none for most tree rows).
-        let click_menu = |m: Msg, key: String, b: El<'a>, active: bool, menu: Option<Target>| -> El<'a> {
+        let click_menu = |m: Msg, key: String, b: El<'a>, active: bool, menu: Target| -> El<'a> {
             let hot = over == Some(key.as_str()) && !live;
-            let mut a = mouse_area(tree_row(b, active, hot, false)).on_press(m).on_enter(Msg::Hover(key.clone())).on_exit(Msg::HoverOff(key));
-            if let Some(t) = menu {
-                a = a.on_right_press(Msg::MenuOpen(t));
-            }
-            a.interaction(iced::mouse::Interaction::Pointer).into()
+            mouse_area(tree_row(b, active, hot, false))
+                .on_press(m)
+                .on_right_press(Msg::MenuOpen(menu))
+                .on_enter(Msg::Hover(key.clone()))
+                .on_exit(Msg::HoverOff(key))
+                .interaction(iced::mouse::Interaction::Pointer)
+                .into()
         };
-        let click = |m: Msg, key: String, b: El<'a>, active: bool| -> El<'a> { click_menu(m, key, b, active, None) };
         // Table sizes the driver reported (kind "tablesize"), drawn as a bar relative to the biggest table.
         let sizes: std::collections::HashMap<&str, u64> =
             s.objects.iter().filter(|o| o.kind == "tablesize").filter_map(|o| Some((o.name.as_str(), o.detail.parse::<u64>().ok()?))).collect();
@@ -525,10 +530,14 @@ impl App {
                         ind(depth),
                         Some(open),
                         icon(ico, 14.0, Tone::Dim).into(),
-                        text(label).size(12.5).font(if is_schema { th::medium() } else { th::ui() }).style(if is_schema { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
+                        text(label.clone()).size(12.5).font(if is_schema { th::medium() } else { th::ui() }).style(if is_schema { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
                         (count > 0).then(|| meta(count.to_string())),
                     );
-                    let menu = tree::key_prefix(&key).map(|p| Target::KeyGroup(s.name.clone(), p.to_string(), count));
+                    let menu = match tree::key_prefix(&key) {
+                        Some(p) => Target::KeyGroup(s.name.clone(), p.to_string(), count),
+                        None if is_schema => Target::Schema(s.name.clone(), label),
+                        None => Target::Group(s.name.clone(), kind, tree::group_schema(&key).to_string()),
+                    };
                     col = col.push(click_menu(Msg::ToggleNode(s.name.clone(), key.clone()), format!("g:{}/{key}", s.name), b, false, menu));
                     continue;
                 }
@@ -546,7 +555,7 @@ impl App {
                         text(o.name.clone()).size(12.5).font(if cur { th::medium() } else { th::ui() }).wrapping(text::Wrapping::None).into(),
                         Some(if self.connecting.contains(&derived) { spinner(12.0, self.spin).into() } else { meta(o.detail.clone()) }),
                     );
-                    col = col.push(click(Msg::OpenObject(s.name.clone(), idx), key, b, false));
+                    col = col.push(click_menu(Msg::OpenObject(s.name.clone(), idx), key, b, false, Target::Object(s.name.clone(), o.clone())));
                     if unfolded && let Some(n) = nested {
                         // Schemas, sequences, roles... of that database, under its row.
                         col = self.session_rows(col, n, base, extra + 2, true);
@@ -600,7 +609,7 @@ impl App {
                         (!detail.is_empty()).then(|| meta(detail)),
                     );
                     let active = self.picked.as_deref() == Some(key.as_str());
-                    let menu = (o.kind == "key").then(|| Target::Key(s.name.clone(), o.name.clone()));
+                    let menu = if o.kind == "key" { Target::Key(s.name.clone(), o.name.clone()) } else { Target::Object(s.name.clone(), o.clone()) };
                     col = col.push(click_menu(Msg::OpenObject(s.name.clone(), idx), key, b, active, menu));
                     continue;
                 }
@@ -643,18 +652,24 @@ impl App {
             if open {
                 for ci in s.cols.get(&t.name).into_iter().flatten() {
                     let lead: El = if ci.primary_key { icon(Ico::Key, 12.0, Tone::Warn).into() } else { Space::new().width(12).into() };
-                    col = col.push(container(
-                        row![
-                            Space::new().width(ind(d) + 16.0),
-                            lead,
-                            text(ci.name.clone()).size(12).style(if ci.primary_key { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None),
-                            Space::new().width(Fill),
-                            text(ci.data_type.clone()).size(10.5).font(th::mono()).style(th::t_faint).wrapping(text::Wrapping::None),
-                            Space::new().width(10),
-                        ]
-                        .spacing(6)
-                        .align_y(Center),
-                    ).height(th::ROW).align_y(Center));
+                    let key = format!("k:{}/{}/{}", s.name, t.name, ci.name);
+                    let hot = over == Some(key.as_str()) && !live;
+                    let b = row![
+                        Space::new().width(ind(d) + 16.0),
+                        lead,
+                        text(ci.name.clone()).size(12).style(if ci.primary_key { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None),
+                        Space::new().width(Fill),
+                        text(ci.data_type.clone()).size(10.5).font(th::mono()).style(th::t_faint).wrapping(text::Wrapping::None),
+                        Space::new().width(4),
+                    ]
+                    .spacing(6)
+                    .align_y(Center);
+                    col = col.push(
+                        mouse_area(tree_row(b.into(), false, hot, false))
+                            .on_right_press(Msg::MenuOpen(Target::TreeColumn(s.name.clone(), t.name.clone(), ci.name.clone())))
+                            .on_enter(Msg::Hover(key.clone()))
+                            .on_exit(Msg::HoverOff(key)),
+                    );
                 }
             }
         }

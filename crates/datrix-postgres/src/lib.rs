@@ -295,7 +295,7 @@ impl Connection for PgConn {
             &|r| DbObject::new(if s(r, 3) == "p" { "procedure" } else { "function" }, &s(r, 0), &format!("{}({})", s(r, 1), s(r, 2)), "", &s(r, 4)),
         );
         run(
-            format!("SELECT schemaname::text, indexname::text, tablename::text, indexdef FROM pg_indexes WHERE {PLAIN} ORDER BY 1, 3, 2 LIMIT 3000"),
+            format!("SELECT schemaname::text, indexname::text, tablename::text || CASE WHEN EXISTS (SELECT 1 FROM pg_constraint k JOIN pg_class x ON x.oid = k.conindid JOIN pg_namespace n ON n.oid = x.relnamespace WHERE k.contype IN ('p','u','x') AND x.relname = indexname AND n.nspname = schemaname) THEN ' - constraint' ELSE '' END, indexdef FROM pg_indexes WHERE {PLAIN} ORDER BY 1, 3, 2 LIMIT 3000"),
             &|r| DbObject::new("index", &s(r, 0), &s(r, 1), &s(r, 2), &s(r, 3)),
         );
         run(

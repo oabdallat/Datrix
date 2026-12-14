@@ -144,6 +144,11 @@ pub fn key_prefix(group_key: &str) -> Option<&str> {
     group_key.strip_prefix("kp:")
 }
 
+/// Schema a group key made by [`rows`] sits in (`s:audit/table` -> `audit`); empty outside schemas.
+pub fn group_schema(group_key: &str) -> &str {
+    group_key.strip_prefix("s:").and_then(|k| k.rsplit_once('/')).map_or("", |(s, _)| s)
+}
+
 /// Keys as folders split on `:`, like other Redis tools: keys sharing `prefix:` sit in a folder named by that
 /// segment, recursively; a segment holding a single key stays a plain key. Folders first, then keys.
 fn key_rows(out: &mut Vec<Row>, objects: &[DbObject], idxs: Vec<usize>, prefix: &str, depth: u8, group: GroupFn) {
@@ -515,6 +520,7 @@ mod tests {
         let objs = [o("key", "", "user:"), o("key", "", "user:1")];
         assert_eq!(labels(&rows(&[], &objs, &["k:Key".to_string(), "kp:user:".to_string()].into(), true, false)), ["Keys", "  user", "    user:", "    1"]);
         assert_eq!((key_prefix("kp:user:1:"), key_prefix("k:Key"), key_prefix("k:Index")), (Some("user:1:"), Some(""), None));
+        assert_eq!((group_schema("s:a/b/table"), group_schema("s:audit"), group_schema("k:Role")), ("a/b", "", ""));
     }
 
     #[test]
