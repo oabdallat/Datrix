@@ -88,6 +88,14 @@ UI thread            worker thread (one per run)           database
   or with an `ORDER BY` in the filter, separate pages could repeat or skip rows (or be slow to sort), so one query for twice the rows replaces the ones shown. Refresh and saved edits swap rows in
   place (`Load::Replace`) and keep the scroll position.
 
+## SQL suggestions
+
+`queries/autocomplete.rs` is pure: text, cursor and the known schema in, a ranked list out (vocabulary per dialect in
+`sql_words.rs`). It names the tables whose columns it lacks; the app (`hints.rs`) reads those and the foreign keys in the
+background, once each (a failed read is retried after 5 seconds), and refills the open list. iced's text editor does not expose its caret, so `hints::Watch` wraps it
+and reads the position it reports to the input method. Enter only takes a suggestion where no new name can stand, so it
+never swallows an alias; Tab always takes one.
+
 ## Next on this architecture
 
 * Mid-query cancel through the plugin process (today a plugin cancels at the next batch).

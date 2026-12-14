@@ -9,3 +9,4 @@ pub mod fetch_more;
 pub mod generate_sql;
 pub mod key_commands;
 pub mod schema_snapshot;
+mod sql_words;

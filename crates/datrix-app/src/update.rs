@@ -276,6 +276,10 @@ impl App {
                 Some(m) if self.win.width > m.width || self.win.height > m.height - 48.0 => iced::window::oldest().and_then(|id| iced::window::maximize(id, true)),
                 _ => Task::none(),
             },
+            Msg::Escape if self.hints_open() => {
+                self.hints = None;
+                Task::none()
+            }
             Msg::Escape => {
                 if self.menu.is_none() && self.confirm.is_none() {
                     // Esc closes the topmost dialog.
@@ -667,14 +671,9 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::Edit(a) => {
-                let id = self.active;
-                if let Some(t) = self.tab(id) {
-                    t.editor.perform(a);
-                }
-                Task::none()
-            }
+            Msg::Edit(a) => self.edit_sql(a),
             Msg::Run | Msg::Explain => {
+                self.hints = None;
                 let id = self.active;
                 let explain = matches!(msg, Msg::Explain);
                 let lang = self.lang(self.active_tab().session.as_deref());
@@ -707,6 +706,7 @@ impl App {
                 self.update(Msg::RunConfirmed(id, sql))
             }
             Msg::RunScript => {
+                self.hints = None;
                 let id = self.active;
                 let lang = self.lang(self.active_tab().session.as_deref());
                 let confirmed = std::mem::take(&mut self.script_confirmed);
@@ -1111,7 +1111,9 @@ impl App {
                             objects,
                             open: Default::default(),
                             cols: Default::default(),
+                            cols_asked: Default::default(),
                             fks: None,
+                            fks_failed: None,
                             manual: false,
                             pending: false,
                         });
@@ -1164,15 +1166,22 @@ impl App {
                     s.tables = tables;
                     s.objects = objects;
                     s.cols.clear();
+                    s.cols_asked.clear();
+                    s.fks_failed = None;
+                    let had_fks = s.fks.take().is_some();
                     // Unfolded tables show their columns: read those again, and forget tables that are gone.
                     let tables = &s.tables;
                     s.open.retain(|t| tables.iter().any(|x| &x.name == t));
                     let open = s.open.clone();
                     let conn = s.conn.clone();
-                    return Task::batch(open.into_iter().map(|table| {
+                    // Open table tabs use the foreign keys (go to referenced row); a JOIN asks for them itself.
+                    let in_use = had_fks && self.tabs.iter().any(|t| t.table.is_some() && t.session.as_deref() == Some(&name));
+                    let fks = if in_use { self.ask_fks(&name) } else { Task::none() };
+                    let cols = open.into_iter().map(|table| {
                         let (conn, t, sess) = (conn.clone(), table.clone(), name.clone());
                         Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t))), move |r| Msg::ColumnsLoaded(sess.clone(), table.clone(), r))
-                    }));
+                    });
+                    return Task::batch(cols.chain([fks]));
                 }
                 Task::none()
             }
@@ -1967,16 +1976,23 @@ impl App {
                 Task::none()
             }
             Msg::Accept(i) => self.accept(i),
-            Msg::AcceptFirst => {
-                if self.suggestions().1.is_empty() {
-                    let id = self.active;
-                    if let Some(t) = self.tab(id) {
-                        t.editor.perform(text_editor::Action::Edit(text_editor::Edit::Indent));
+            Msg::HintKey(k) => self.hint_key(k),
+            Msg::Suggest => self.suggest(true),
+            Msg::HintCols(sess, table, r) => {
+                let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
+                // A table that cannot be read only has no suggestions: no reason to interrupt with an error.
+                match r {
+                    Ok(c) => drop(s.cols.entry(table).or_insert(c)),
+                    Err(_) => {
+                        s.cols_asked.insert(table, Some(Instant::now()));
+                        return Task::none();
                     }
-                    Task::none()
-                } else {
-                    self.accept(0)
                 }
+                self.hints_loaded(&sess)
+            }
+            Msg::Caret(p) => {
+                self.caret_moved(p);
+                Task::none()
             }
             Msg::Browse(key) => Task::perform(
                 async { rfd::AsyncFileDialog::new().pick_file().await.map(|f| f.path().to_string_lossy().to_string()) },
@@ -2247,10 +2263,10 @@ impl App {
                 }
             }
             Msg::FksLoaded(sess, r) => {
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
-                    s.fks = Some(r.unwrap_or_default());
-                }
-                Task::none()
+                let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
+                s.fks_failed = r.is_err().then(Instant::now);
+                s.fks = r.ok();
+                self.hints_loaded(&sess)
             }
             Msg::FollowFk(r, c) => {
                 let t = self.active_tab();

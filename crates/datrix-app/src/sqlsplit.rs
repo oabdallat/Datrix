@@ -239,12 +239,12 @@ pub fn at(sql: &str, offset: usize) -> Option<&str> {
     hit.map(|&(s, e)| &sql[s..e])
 }
 
-/// Byte offset of a (line, char column) editor position.
+/// Byte offset of an editor position, whose column counts bytes.
 pub fn offset(sql: &str, line: usize, column: usize) -> usize {
     let mut off = 0;
     for (n, l) in sql.split('\n').enumerate() {
         if n == line {
-            return off + l.char_indices().nth(column).map_or(l.len(), |(i, _)| i);
+            return off + column.min(l.len());
         }
         off += l.len() + 1;
     }
@@ -324,8 +324,8 @@ select \"x;\"", "/* ; */ select 1"]);
     }
 
     #[test]
-    fn offsets_count_chars_not_bytes() {
-        assert_eq!(offset("a\u{e9}b\nxy", 0, 2), 3);
+    fn offsets_count_bytes_like_the_editor() {
+        assert_eq!(offset("a\u{e9}b\nxy", 0, 3), 3);
         assert_eq!(offset("ab\ncd", 1, 1), 4);
     }
 
