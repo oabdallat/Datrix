@@ -11,7 +11,7 @@ datrix-tunnel = { path = "../datrix-tunnel" }
 datrix-plugins = { path = "../datrix-plugins" }
 datrix-sqlite = { path = "../datrix-sqlite" }
 datrix-store = { path = "../datrix-store" }
-iced = { version = "0.14.0", features = ["highlighter", "tokio", "canvas", "svg"] }
+iced = { version = "0.14.0", features = ["advanced", "highlighter", "tokio", "canvas", "svg"] }
 rfd = "0.18.0"
 tokio = { version = "1.54.1", features = ["rt", "sync"] }
 tracing = "0.1"

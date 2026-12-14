@@ -10,7 +10,7 @@ use iced::{Center, Length, Padding};
 type El<'a> = Element<'a, Msg>;
 
 /// Editor line height in px (design: 20px for the 12px editor font).
-const EDITOR_LH: f32 = 20.0;
+pub(crate) const EDITOR_LH: f32 = 20.0;
 
 fn tipbox<'a>(s: &'static str) -> El<'a> {
     container(text(s).size(11)).padding([3, 8]).style(th::tip_box).into()
@@ -80,6 +80,27 @@ pub(crate) const INSERT_FIRST: &str = "datrix-insert-first";
 
 /// The SQL editor, focused when a query tab opens.
 pub(crate) const EDITOR_ID: &str = "datrix-sql-editor";
+
+fn focused(kp: &text_editor::KeyPress) -> bool {
+    matches!(kp.status, text_editor::Status::Focused { .. })
+}
+
+/// Keys the suggestion list takes from the editor while it is open (`listing`).
+fn hint_key(k: Named, listing: bool) -> Option<Msg> {
+    use crate::hints::HintKey as H;
+    let key = match k {
+        Named::Tab => H::Tab, // an indent without a list
+        _ if !listing => return None,
+        Named::Enter => H::Enter,
+        Named::ArrowUp => H::Up,
+        Named::ArrowDown => H::Down,
+        Named::PageUp => H::PageUp,
+        Named::PageDown => H::PageDown,
+        Named::Escape => return Some(Msg::Noop), // the app's Escape closes the list; the editor keeps its focus
+        _ => return None,
+    };
+    Some(Msg::HintKey(key))
+}
 
 pub(crate) fn input<'a>(placeholder: &str, value: &str) -> text_input::TextInput<'a, Msg> {
     text_input(placeholder, value).padding([4, 8]).size(12).font(th::ui()).style(th::input)
@@ -1475,6 +1496,9 @@ impl App {
         let main = column![self.tab_strip(), page].width(Fill).height(Fill);
         let base: El = column![self.toolbar(), row![self.sidebar(), main].height(Fill), self.statusbar()].into();
         let mut layers = vec![base];
+        if self.er.is_none() && !self.plugins.open && let Some(h) = self.hints_layer() {
+            layers.push(h);
+        }
         if let Some(d) = self.drag.as_ref().filter(|d| d.live) {
             layers.push(self.ghost_layer(d));
         }
@@ -1532,7 +1556,6 @@ impl App {
             let t = t.push(Space::new().width(Fill)).push(sql_toggle);
             column![container(t).height(36).padding([0, 10]).width(Fill).align_y(Center).style(th::chrome), th::hline()].into()
         } else {
-            let (_, sugg) = self.suggestions();
             let mut t = row![].spacing(6).align_y(Center);
             if tab.running {
                 t = t.push(tip(sbtn(Ico::Stop, Tone::OnAccent, "Stop", Some(Msg::CancelRun), th::danger), "Stop the running statement"));
@@ -1553,12 +1576,6 @@ impl App {
                 None => text("Not connected").size(12).style(th::t_faint).into(),
             };
             t = t.push(container(Space::new()).width(1).height(16).style(th::divider)).push(who);
-            if tab.show_sql && !sugg.is_empty() {
-                t = t.push(text("Tab to complete").size(11).style(th::t_faint));
-                for (i, w) in sugg.into_iter().enumerate() {
-                    t = t.push(button(text(w).size(11.5).font(th::mono())).on_press(Msg::Accept(i)).padding([2, 8]).style(th::subtle));
-                }
-            }
             t = t.push(Space::new().width(Fill)).push(sql_toggle);
             column![container(t).height(36).padding([0, 10]).width(Fill).align_y(Center).style(th::chrome), th::hline()].into()
         };
@@ -1728,6 +1745,7 @@ impl App {
                 );
             }
             let hl = column![Space::new().height(8.0 + cur as f32 * EDITOR_LH), container(Space::new()).width(Fill).height(EDITOR_LH).style(th::cur_line)];
+            let listing = self.hints_open();
             let editor = text_editor(&tab.editor)
                 .id(EDITOR_ID)
                 .on_action(Msg::Edit)
@@ -1737,14 +1755,15 @@ impl App {
                 .padding(Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 0.0 })
                 .style(th::editor)
                 .highlight("sql", if self.dark { iced::highlighter::Theme::Base16Ocean } else { iced::highlighter::Theme::InspiredGitHub })
-                .key_binding(|kp| match kp.key.as_ref() {
+                .key_binding(move |kp| match kp.key.as_ref() {
                     keyboard::Key::Named(Named::Enter) if kp.modifiers.command() => Some(text_editor::Binding::Custom(Msg::Run)),
                     keyboard::Key::Character(c) if kp.modifiers.alt() && c == "x" => Some(text_editor::Binding::Custom(Msg::RunScript)),
-                    keyboard::Key::Named(Named::Tab) if !kp.modifiers.shift() => Some(text_editor::Binding::Custom(Msg::AcceptFirst)),
+                    keyboard::Key::Named(Named::Space) | keyboard::Key::Character(" ") if focused(&kp) && kp.modifiers.control() => Some(text_editor::Binding::Custom(Msg::Suggest)),
+                    keyboard::Key::Named(k) if focused(&kp) && kp.modifiers.is_empty() && hint_key(k, listing).is_some() => hint_key(k, listing).map(text_editor::Binding::Custom),
                     _ => text_editor::Binding::from_key_press(kp),
                 })
                 .height(Fill);
-            let stack = iced::widget::stack![row![nums, editor], hl];
+            let stack = iced::widget::stack![row![nums, self.watch_caret(editor)], hl];
             body = body.push(container(stack).height(self.editor_h).width(Fill).clip(true).style(th::canvas));
             // 4px splitter: drag it to resize the editor.
             body = body.push(

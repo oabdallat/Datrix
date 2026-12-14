@@ -6,6 +6,7 @@ mod providers;
 mod view;
 mod er;
 mod grid;
+mod hints;
 mod sqlsplit;
 mod tree;
 mod icons;
@@ -23,6 +24,7 @@ use iced::widget::{
     button, container, mouse_area, pick_list, row, scrollable, text, text_editor, text_input, Column, Space,
 };
 use iced::{Element, Fill, Point, Size, Subscription, Task, Theme};
+use std::time::{Duration, Instant};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -397,6 +399,9 @@ fn with_conn<T>(c: &Conn, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Re
     f(g.as_mut()).map_err(|e| e.to_string())
 }
 
+/// How long a failed read of columns or foreign keys is left alone.
+const RETRY: Duration = Duration::from_secs(5);
+
 struct Session {
     name: String,
     conn: Conn,
@@ -410,8 +415,13 @@ struct Session {
     nodes: BTreeSet<String>,
     open: BTreeSet<String>,
     cols: BTreeMap<String, Vec<ColumnInfo>>,
-    /// Foreign keys of the whole database, loaded the first time a table opens (for "go to referenced row").
+    /// Tables whose columns autocomplete asked for, and when that failed, so one that cannot be read is not asked
+    /// for at every letter.
+    cols_asked: BTreeMap<String, Option<Instant>>,
+    /// Foreign keys of the whole database, loaded the first time a table opens (for "go to referenced row") or a JOIN is typed.
     fks: Option<Vec<ForeignKey>>,
+    /// When reading them last failed.
+    fks_failed: Option<Instant>,
     /// Interrupts the running statement from another thread, when the driver supports it.
     cancel: Option<Canceller>,
     /// Manual commit mode (toolbar): statements run inside a transaction until Commit or Rollback.
@@ -836,6 +846,9 @@ struct App {
     home: bool,
     er: Option<ErState>,
     status: String,
+    /// The SQL editor's open suggestion list, and where its caret was last drawn (None without focus).
+    hints: Option<hints::Hints>,
+    caret: Option<Point>,
 }
 
 #[derive(Debug, Clone)]
@@ -1004,7 +1017,12 @@ enum Msg {
     CancelImport,
     ImportDone(u64, Result<(usize, bool), String>),
     Accept(usize),
-    AcceptFirst,
+    /// Ctrl+Space: suggest here.
+    Suggest,
+    HintKey(hints::HintKey),
+    /// Columns read for autocomplete: (session, table, result).
+    HintCols(String, String, Result<Vec<ColumnInfo>, String>),
+    Caret(Option<Point>),
     SelectCell(usize, usize),
     EditText(String),
     Apply(bool),
@@ -1144,6 +1162,8 @@ impl App {
             plugins: PluginsView { jdbc: plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default(), system_java: plugins::java::system_java().is_some(), java: plugins::java::java_dir().and_then(|d| plugins::java::installed_java(&d)).map(|(d, _)| d), ..Default::default() },
             home: false,
             er: None,
+            hints: None,
+            caret: None,
             store,
             saved,
             sessions: vec![],
@@ -1459,7 +1479,12 @@ impl App {
     fn load_fks(&mut self, id: u64) -> Task<Msg> {
         let Some(t) = self.tabs.iter().find(|t| t.id == id && t.table.is_some() && !t.running) else { return Task::none() };
         let Some(sess) = t.session.clone() else { return Task::none() };
-        let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess && s.fks.is_none()) else { return Task::none() };
+        self.ask_fks(&sess)
+    }
+
+    fn ask_fks(&mut self, sess: &str) -> Task<Msg> {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess && s.fks.is_none() && s.fks_failed.is_none_or(|t| t.elapsed() >= RETRY)) else { return Task::none() };
+        let sess = sess.to_string();
         s.fks = Some(vec![]); // set now so a second tab does not ask again while this one is loading
         let conn = s.conn.clone();
         Task::perform(blocking(move || with_conn(&conn, |c| c.foreign_keys())), move |r| Msg::FksLoaded(sess.clone(), r))
@@ -1646,40 +1671,6 @@ impl App {
         });
         let events = iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) });
         Task::run(events, move |ev| Msg::Stream(tab_id, run, ev))
-    }
-
-    /// (chars to replace, completions) for the word before the cursor in the active tab.
-    fn suggestions(&self) -> (usize, Vec<String>) {
-        let t = self.active_tab();
-        let cur = t.editor.cursor();
-        if cur.selection.is_some() {
-            return (0, vec![]);
-        }
-        let Some(line) = t.editor.line(cur.position.line) else { return (0, vec![]) };
-        let (pre, dot) = autocomplete::prefix(&line.text, cur.position.column);
-        let idents: Vec<String> = t
-            .session
-            .as_deref()
-            .and_then(|n| self.session(n))
-            .map(|s| {
-                // Columns of tables already expanded, then every table name.
-                s.cols.values().flatten().map(|c| c.name.clone()).chain(tree::user_tables(&s.tables, &s.objects).map(|t| t.name.clone())).collect()
-            })
-            .unwrap_or_default();
-        (pre.chars().count(), autocomplete::suggest(pre, dot, &idents))
-    }
-
-    fn accept(&mut self, i: usize) -> Task<Msg> {
-        let (n, list) = self.suggestions();
-        let Some(word) = list.get(i).cloned() else { return Task::none() };
-        let id = self.active;
-        if let Some(t) = self.tab(id) {
-            for _ in 0..n {
-                t.editor.perform(text_editor::Action::Edit(text_editor::Edit::Backspace));
-            }
-            t.editor.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(word))));
-        }
-        Task::none()
     }
 
     /// The saved connection behind a session. A database opened from a connection's list is a
@@ -1962,21 +1953,6 @@ mod tests {
         assert_eq!(jdbc_preset("postgres", &with("jdbc_driver", "oracle")), None);
     }
 
-    #[test]
-    fn accepting_replaces_the_prefix() {
-        use text_editor::{Action, Edit, Motion};
-        let mut c: text_editor::Content = text_editor::Content::with_text("select * from us");
-        c.perform(Action::Move(Motion::DocumentEnd));
-        let cur = c.cursor();
-        let line = c.line(cur.position.line).unwrap();
-        let (pre, _) = autocomplete::prefix(&line.text, cur.position.column);
-        for _ in 0..pre.chars().count() {
-            c.perform(Action::Edit(Edit::Backspace));
-        }
-        c.perform(Action::Edit(Edit::Paste(Arc::new("users".into()))));
-        assert_eq!(c.text().trim_end(), "select * from users");
-    }
-
     /// An app with one open table tab over an in-memory SQLite database set up by `sql`. No store: nothing of the user's is touched.
     fn browsing(sql: &[&str], table: &str) -> App {
         let cfg = datrix_core::ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
@@ -1995,7 +1971,9 @@ mod tests {
             nodes: Default::default(),
             open: Default::default(),
             cols: Default::default(),
+            cols_asked: Default::default(),
             fks: Some(vec![]),
+            fks_failed: None,
             cancel: None,
             manual: false,
             pending: false,
@@ -2031,19 +2009,36 @@ mod tests {
     struct Window {
         cache: iced_runtime::user_interface::Cache,
         renderer: iced::Renderer,
+        mouse: Point,
     }
 
     impl Window {
         fn open() -> Self {
             use iced_runtime::core::renderer::Headless;
             let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Default::default(), 14.0.into(), Some("tiny-skia"))).unwrap();
-            Self { cache: Default::default(), renderer }
+            Self { cache: Default::default(), renderer, mouse: Point::new(700.0, 400.0) } // over the grid
         }
 
         /// Draws frames until nothing happens any more, the first one with the wheel turned by `lines`.
-        fn frames(&mut self, app: &mut App, lines: f32, mut ops: Ops) {
+        fn frames(&mut self, app: &mut App, lines: f32, ops: Ops) {
+            use iced::{mouse, Event};
+            self.run(app, vec![Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: -lines } })], ops);
+        }
+
+        /// Like [`Self::frames`], with these events in the first one. Escape also reaches the app, as its subscription does.
+        fn run(&mut self, app: &mut App, mut events: Vec<iced::Event>, mut ops: Ops) {
+            use iced::Event;
+            let escape = events.iter().any(|e| matches!(e, Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Named(Named::Escape), .. })));
+            if escape {
+                // The widgets see the key first.
+                self.run_frames(app, &mut events, &mut ops);
+                ops.extend(send(app, Msg::Escape));
+            }
+            self.run_frames(app, &mut events, &mut ops);
+        }
+
+        fn run_frames(&mut self, app: &mut App, events: &mut Vec<iced::Event>, ops: &mut Ops) {
             use iced::{mouse, window, Event};
-            let mut events = vec![Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: -lines } })];
             for _ in 0..50 {
                 events.push(Event::Window(window::Event::RedrawRequested(std::time::Instant::now())));
                 let mut msgs = vec![];
@@ -2051,8 +2046,8 @@ mod tests {
                 for mut op in ops.drain(..) {
                     ui.operate(&self.renderer, op.as_mut());
                 }
-                let at = mouse::Cursor::Available(Point::new(700.0, 400.0)); // over the grid
-                let _ = ui.update(&events, at, &mut self.renderer, &mut iced_runtime::core::clipboard::Null, &mut msgs);
+                let at = mouse::Cursor::Available(self.mouse);
+                let _ = ui.update(events, at, &mut self.renderer, &mut iced_runtime::core::clipboard::Null, &mut msgs);
                 self.cache = ui.into_cache();
                 events.clear();
                 if msgs.is_empty() {
@@ -2064,6 +2059,172 @@ mod tests {
             }
             panic!("the view never came to rest: {} rows", rows(app).len());
         }
+    }
+
+    /// A query tab on a small shop database, its editor focused, with everything typed by key events.
+    struct Typist {
+        app: App,
+        w: Window,
+    }
+
+    impl Typist {
+        fn new() -> Self {
+            let mut app = browsing(
+                &[
+                    "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT, email TEXT)",
+                    "CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INTEGER REFERENCES users(id), total NUMERIC)",
+                    "CREATE TABLE order_items(order_id INTEGER REFERENCES orders(id), qty INTEGER)",
+                ],
+                "users",
+            );
+            let tables = with_conn(&app.sessions[0].conn.clone(), |c| c.tables()).unwrap();
+            let s = &mut app.sessions[0];
+            (s.tables, s.fks) = (tables, None);
+            s.cols.clear();
+            app.win = Size::new(1180.0, 720.0);
+            app.wanted = Some("m".into());
+            let mut t = Typist { app, w: Window::open() };
+            let ops = send(&mut t.app, Msg::NewTab);
+            t.w.run(&mut t.app, vec![], ops);
+            t
+        }
+        fn key(&mut self, key: keyboard::Key, text: Option<&str>, modifiers: keyboard::Modifiers) {
+            let e = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                modified_key: key.clone(),
+                key,
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers,
+                text: text.map(Into::into),
+                repeat: false,
+            });
+            self.w.run(&mut self.app, vec![e], vec![]);
+        }
+        fn named(&mut self, k: Named) {
+            self.key(keyboard::Key::Named(k), None, Default::default());
+        }
+        fn types(&mut self, s: &str) {
+            for c in s.chars() {
+                let c = c.to_string();
+                self.key(if c == " " { keyboard::Key::Named(Named::Space) } else { keyboard::Key::Character(c.as_str().into()) }, Some(&c), Default::default());
+            }
+        }
+        fn click(&mut self, at: Point) {
+            use iced::mouse::{Button::Left, Event::*};
+            self.w.mouse = at;
+            for e in [CursorMoved { position: at }, ButtonPressed(Left), ButtonReleased(Left)] {
+                self.w.run(&mut self.app, vec![iced::Event::Mouse(e)], vec![]);
+            }
+        }
+        fn sql(&self) -> String {
+            self.app.active_tab().editor.text().trim_end().to_string()
+        }
+    }
+
+    #[test]
+    fn suggestions_are_accepted_with_the_keyboard() {
+        let mut t = Typist::new();
+        t.types("sel");
+        assert!(t.app.hints_open() && t.app.hints_layer().is_some(), "the list is drawn at the caret");
+        t.named(Named::Tab);
+        assert_eq!(t.sql(), "select");
+        assert!(!t.app.hints_open());
+        t.types(" * from us");
+        t.named(Named::Enter);
+        assert_eq!(t.sql(), "select * from users");
+        // Enter leaves a new alias alone and starts a line; the columns were read in the background.
+        t.types(" u");
+        t.named(Named::Enter);
+        t.types("where u.em");
+        t.named(Named::Tab);
+        assert_eq!(t.sql(), "select * from users u\nwhere u.email");
+        assert!(t.app.sessions[0].cols.contains_key("users"));
+        // Without a list Tab indents.
+        t.types(" = 'us");
+        assert!(!t.app.hints_open(), "nothing inside a string");
+        t.types("'");
+        t.named(Named::Enter);
+        t.named(Named::Tab);
+        assert!(t.sql().starts_with("select * from users u\nwhere u.email = 'us'"));
+        assert!(t.app.active_tab().editor.text().contains("\n    "), "{:?}", t.app.active_tab().editor.text());
+    }
+
+    #[test]
+    fn suggestions_are_accepted_with_the_mouse() {
+        let mut t = Typist::new();
+        t.types("select * from ");
+        let caret = t.app.caret.expect("the editor has the focus");
+        t.click(Point::new(caret.x + 60.0, caret.y + 20.0 + 6.0 + 24.0 * 2.5)); // third row
+        assert_eq!(t.sql(), "select * from users");
+        t.types(" wh");
+        assert!(t.app.hints_open(), "the editor kept the focus");
+        t.click(Point::new(700.0, 500.0));
+        assert!(!t.app.hints_open(), "a click elsewhere closes the list");
+    }
+
+    #[test]
+    fn the_list_is_walked_and_closed_with_keys() {
+        let mut t = Typist::new();
+        t.types("select * from orders o join ");
+        assert!(t.app.hints_open(), "a list of tables needs no letter");
+        assert!(t.app.sessions[0].fks.is_some(), "foreign keys are read when a JOIN is typed");
+        t.named(Named::ArrowDown);
+        t.named(Named::ArrowDown);
+        t.named(Named::ArrowUp);
+        t.named(Named::Enter);
+        assert_eq!(t.sql(), "select * from orders o join order_items oi on oi.order_id = o.id");
+        t.types(" wh");
+        t.named(Named::Escape);
+        assert!(!t.app.hints_open());
+        t.types("ere ");
+        t.named(Named::Escape);
+        // The editor still has the focus, and Ctrl+Space brings the list back.
+        t.key(keyboard::Key::Named(Named::Space), None, keyboard::Modifiers::CTRL);
+        assert!(t.app.hints_open() && t.app.hints_layer().is_some());
+        t.named(Named::ArrowLeft);
+        assert!(!t.app.hints_open(), "moving away closes it");
+        // Accepting in the middle of a word replaces all of it.
+        let mut t = Typist::new();
+        t.types("é users");
+        t.named(Named::Escape);
+        t.named(Named::ArrowLeft);
+        t.named(Named::ArrowLeft);
+        t.key(keyboard::Key::Named(Named::Space), None, keyboard::Modifiers::CTRL);
+        assert!(!t.sql().contains("usersrs"));
+    }
+
+    #[test]
+    fn suggestions_survive_failed_reads_and_schema_changes() {
+        let mut t = Typist::new();
+        // A failed read is tried again, but not at every letter.
+        t.types("select * from orders o join ");
+        let failed = |t: &Typist| t.app.sessions[0].cols_asked.get("users").copied().flatten();
+        t.app.sessions[0].cols.clear();
+        let _ = t.app.update(Msg::HintCols("m".into(), "users".into(), Err("aborted".into())));
+        let _ = t.app.update(Msg::FksLoaded("m".into(), Err("aborted".into())));
+        assert!(failed(&t).is_some() && t.app.sessions[0].fks.is_none());
+        t.types("users u on u.");
+        assert!(failed(&t).is_some() && t.app.sessions[0].fks.is_none(), "too soon");
+        let past = Instant::now().checked_sub(RETRY);
+        t.app.sessions[0].cols_asked.insert("users".into(), past);
+        t.app.sessions[0].fks_failed = past;
+        t.types("i");
+        assert!(t.app.sessions[0].cols.contains_key("users"));
+
+        // Down to the first row is a choice that late answers leave alone.
+        let mut t = Typist::new();
+        t.types("select * from orders o join ");
+        t.named(Named::ArrowDown);
+        let _ = t.app.update(Msg::HintCols("m".into(), "users".into(), Ok(vec![])));
+        t.named(Named::Enter);
+        assert_ne!(t.sql(), "select * from orders o join");
+        assert!(!t.app.active_tab().editor.text().trim_end().ends_with("join"));
+
+        // A refresh forgets the foreign keys.
+        assert!(t.app.sessions[0].fks.as_ref().is_some_and(|f| !f.is_empty()));
+        let tables = t.app.sessions[0].tables.clone();
+        let _ = t.app.update(Msg::Refreshed("m".into(), Ok((tables, vec![], None))));
+        assert!(t.app.sessions[0].fks.as_ref().is_none_or(|f| f.is_empty()));
     }
 
     #[test]
