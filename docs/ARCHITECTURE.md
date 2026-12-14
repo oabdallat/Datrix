@@ -82,6 +82,11 @@ UI thread            worker thread (one per run)           database
   because the shared connection can't hold a cursor open. Only a single plain SELECT/WITH is
   pageable; unordered queries may page inconsistently; MySQL rejects duplicate column names in the
   wrapper. Hard stop at `MAX_ROWS` (1 000 000) to bound memory.
+* Table tabs load lazily: `PAGE_ROWS` (200) rows, and more when less than a screen of rows is left below
+  (`App::load_more`, SQL in `queries/browse_table.rs`). Pages are appended in the user's sort plus the primary key, so
+  the first load waits for the column list. Without a single-column unique key (composite keys, views, ODBC, ClickHouse)
+  or with an `ORDER BY` in the filter, separate pages could repeat or skip rows (or be slow to sort), so one query for twice the rows replaces the ones shown. Refresh and saved edits swap rows in
+  place (`Load::Replace`) and keep the scroll position.
 
 ## Next on this architecture
 

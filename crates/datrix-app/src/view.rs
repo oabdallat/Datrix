@@ -1509,7 +1509,7 @@ impl App {
                 t = t
                     // Portion 4 against the spacer's 1, so the filter takes the room before the spacer does.
                     .push(container(filter).max_width(420).width(iced::Length::FillPortion(4)))
-                    .push(small(Ico::Refresh, "Refresh", Msg::Refresh, false));
+                    .push(if tab.running { small(Ico::Stop, "Stop loading", Msg::CancelRun, false) } else { small(Ico::Refresh, "Refresh", Msg::Refresh, false) });
                 if !narrow {
                     t = t.push(tip(container(input("Find in rows", &tab.find).on_input(Msg::FindText).on_submit(Msg::FindNext)).width(150), "Enter jumps to the next cell containing this text (loaded rows)"));
                 }
@@ -1576,7 +1576,6 @@ impl App {
                     on_ctx: Some(ctx),
                     on_sort: tab.table.is_some().then_some(sort),
                     order: tab.order.as_ref().map(|(c, d)| (c.as_str(), *d)),
-                    row_base: tab.page * browse_table::PREVIEW_ROWS,
                 };
                 // Reading cells (select, copy, record view, value panel) works on any result; editing needs a table.
                 let cb: &dyn Fn(usize, usize) -> Msg = &Msg::SelectCell;
@@ -1617,34 +1616,19 @@ impl App {
         };
         let mut strip = row![rtab(ResTab::Results, "Results"), rtab(ResTab::Messages, "Messages"), Space::new().width(Fill)].spacing(0).align_y(Center);
         if has_rows && !structure && let Some(Ok(rs)) = &tab.result {
-            let base = tab.page * browse_table::PREVIEW_ROWS;
             let rows_txt = match tab.total {
-                Some(n) if n as usize > rs.rows.len() => format!("{}-{} of {n} rows in {} ms", base + 1, base + rs.rows.len(), rs.elapsed_ms),
-                _ if tab.page > 0 => format!("rows {}-{} in {} ms", base + 1, base + rs.rows.len(), rs.elapsed_ms),
+                Some(n) if n as usize > rs.rows.len() => format!("{} of {n} rows in {} ms", rs.rows.len(), rs.elapsed_ms),
+                _ if tab.table.is_some() && tab.can_more => format!("{}+ rows in {} ms", rs.rows.len(), rs.elapsed_ms),
                 _ => format!("{} {} in {} ms", rs.rows.len(), if rs.rows.len() == 1 { "row" } else { "rows" }, rs.elapsed_ms),
             };
-            // A full page may be followed by more: page buttons for table tabs.
-            let more_after = tab.total.map_or(rs.rows.len() >= browse_table::PREVIEW_ROWS, |n| (base + rs.rows.len()) < n as usize);
-            if tab.table.is_some() && (tab.page > 0 || more_after) {
-                if tab.page > 0 {
-                    strip = strip.push(small(Ico::Left, "Previous page", Msg::Page(-1), false));
-                } else {
-                    strip = strip.push(Space::new().width(22));
-                }
-                strip = strip.push(Space::new().width(2));
-                if more_after {
-                    strip = strip.push(small(Ico::Right, "Next page", Msg::Page(1), false));
-                } else {
-                    strip = strip.push(Space::new().width(22));
-                }
-                strip = strip.push(Space::new().width(8));
-            }
             strip = strip.push(container(Space::new()).width(7).height(7).style(th::dot(true))).push(Space::new().width(6)).push(text(rows_txt).size(11.5).style(th::t_dim)).push(Space::new().width(10));
-            if tab.table.is_some() && tab.total.is_none() && !tab.running && rs.rows.len() >= browse_table::PREVIEW_ROWS {
+            if tab.table.is_some() && tab.total.is_none() && tab.can_more {
                 strip = strip.push(tip(sbtn(Ico::Hash, Tone::Ink, "Count", Some(Msg::CountRows), th::subtle), "Count every row the table (with its filter) holds")).push(Space::new().width(6));
             }
-            if tab.can_more && !tab.running {
-                strip = strip.push(sbtn(Ico::Download, Tone::Ink, format!("Fetch more (+{ROW_LIMIT})"), Some(Msg::FetchMore), th::subtle)).push(Space::new().width(6));
+            // A table tab loads on scroll; it only needs the button after that failed or was stopped.
+            if tab.can_more && !tab.running && (tab.table.is_none() || tab.hold) {
+                let label = if tab.table.is_some() { "Load more".to_string() } else { format!("Fetch more (+{ROW_LIMIT})") };
+                strip = strip.push(sbtn(Ico::Download, Tone::Ink, label, Some(Msg::FetchMore), th::subtle)).push(Space::new().width(6));
             }
             strip = if narrow {
                 // 22px icon buttons: a snapped half-screen window has no room for the labelled ones.

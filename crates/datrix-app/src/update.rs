@@ -16,12 +16,30 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, msg: Msg) -> Task<Msg> {
-        let t = self.update_inner(msg);
+        let before = self.active;
+        let streamed = if let Msg::Stream(id, ..) = &msg { Some(*id) } else { None };
+        let mut t = self.update_inner(msg);
+        if let Some(id) = streamed {
+            // The end may have been reached while rows were loading; iced sends no second scroll event for that.
+            let due = self.active == id && self.tab(id).is_some_and(|t| t.near_end() && !t.hold);
+            let more = if due { self.load_more(id) } else { Task::none() };
+            t = Task::batch([t, more, self.load_fks(id)]);
+        }
+        if self.active != before {
+            // Every tab's grid is the same widget to iced: without this a tab takes over the last one's scroll
+            // offset, and a table tab would load rows until it got there.
+            let y = self.active_tab().scroll_y;
+            t = Task::batch([t, iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(y) })]);
+        }
         crate::set_dragging(self.split.is_some() || self.side_drag.is_some() || self.col_drag.is_some() || self.drag.is_some());
         t
     }
 
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
+        if matches!(msg, Msg::EditKey | Msg::StartEdit | Msg::Apply(true) | Msg::NullSel | Msg::Paste) && self.active_tab().refreshing() {
+            self.status = "Refreshing the rows; edit them in a moment".into();
+            return Task::none();
+        }
         if matches!(
             msg,
             Msg::ShowPlugins | Msg::NewConn | Msg::EditConn(_) | Msg::Connect(_) | Msg::OpenTable(..) | Msg::SelectTab(_) | Msg::NewTab
@@ -53,20 +71,14 @@ impl App {
             }
             Msg::ApplyFilter => {
                 let id = self.active;
-                let (sess, table, f, order) = {
-                    let t = self.active_tab();
-                    (t.session.clone(), t.table.clone(), t.filter.clone(), t.order.clone())
-                };
-                let (Some(sess), Some(table)) = (sess, table) else { return Task::none() };
-                let sql = browse_table::sql_filtered(&table, self.dialect(&sess), &f, order.as_ref().map(|(c, d)| (c.as_str(), *d)));
-                if let Some(t) = self.tab(id) {
-                    t.editor = text_editor::Content::with_text(&sql);
-                    t.total = None;
-                    t.count_gen += 1;
-                    t.anchor = None;
-                    t.page = 0;
+                let Some(t) = self.tab(id).filter(|t| t.table.is_some() && t.session.is_some()) else { return Task::none() };
+                t.total = None;
+                t.count_gen += 1;
+                if t.awaits_columns() {
+                    t.result = None;
+                    return Task::none(); // the first load picks the filter up
                 }
-                self.run_in_tab(id, sql)
+                self.load_table(id, false)
             }
             Msg::Refresh => {
                 let id = self.active;
@@ -433,8 +445,7 @@ impl App {
                     t.table = None;
                     t.editing = None;
                     t.inserting = None;
-                    // Typed SQL is not the table's pages: row numbers and Previous/Next must not carry over.
-                    t.page = 0;
+                    // Typed SQL is not the table's pages: its row count must not carry over.
                     t.total = None;
                     t.count_gen += 1;
                 }
@@ -694,7 +705,6 @@ impl App {
                 t.table = None;
                 t.editing = None;
                 t.inserting = None;
-                t.page = 0;
                 t.total = None;
                 t.count_gen += 1;
                 t.script = (!list.is_empty()).then_some((0, list.len() + 1));
@@ -742,7 +752,15 @@ impl App {
                 let mut next: Option<String> = None;
                 let mut script_done: Option<usize> = None;
                 match ev {
-                    StreamEvent::Batch(b) => {
+                    StreamEvent::Batch(mut b) => {
+                        if let Load::Replace { rows, .. } = &mut t.load {
+                            if rows.columns.is_empty() {
+                                rows.columns = b.columns;
+                            }
+                            rows.rows.append(&mut b.rows);
+                            self.status = format!("Loading... {} rows", rows.rows.len());
+                            return Task::none();
+                        }
                         if !matches!(t.result, Some(Ok(_))) {
                             t.result = Some(Ok(Arc::new(ResultSet { columns: b.columns, ..Default::default() })));
                             t.scroll_y = 0.0;
@@ -750,7 +768,8 @@ impl App {
                         if let Some(Ok(rs)) = t.result.as_mut() {
                             let rs = Arc::make_mut(rs);
                             rs.rows.extend(b.rows);
-                            if rs.rows.len() <= 600 {
+                            // Not while appending: the columns would jump under the user, or lose a width they set.
+                            if rs.rows.len() <= 600 && matches!(t.load, Load::Fresh) {
                                 t.widths = grid::widths(rs);
                             }
                             status = Some(format!("Loading... {} rows", rs.rows.len()));
@@ -759,23 +778,41 @@ impl App {
                     StreamEvent::End(r) => {
                         t.running = false;
                         t.stop = None;
-                        let appended = t.append_from.take();
+                        t.hold = cancelled || r.is_err();
+                        let start = match std::mem::take(&mut t.load) {
+                            Load::Fresh => None,
+                            Load::Append(start) => Some(start),
+                            Load::Replace { rows, keep_selection } => {
+                                let kept = match &r {
+                                    _ if cancelled => Some("Cancelled".to_string()),
+                                    Err(e) => Some(format!("Could not load the rows: {e}")),
+                                    // Edits made meanwhile belong to the rows on screen, by position.
+                                    Ok(_) if !t.pending.is_empty() || t.editing.is_some() => Some("Kept the rows on screen: they have unsaved changes".to_string()),
+                                    Ok(_) => None,
+                                };
+                                if let Some(why) = kept {
+                                    self.status = why;
+                                    return Task::none();
+                                }
+                                t.swap_rows(rows, keep_selection);
+                                Some(0)
+                            }
+                        };
                         let n = match &t.result {
                             Some(Ok(rs)) => rs.rows.len(),
                             _ => 0,
                         };
                         match r {
                             Ok(end) => {
-                                // A fetched page is cut by the wrapper's LIMIT, so a full page means "maybe more".
-                                let truncated = match appended {
-                                    Some(start) => n.saturating_sub(start) >= ROW_LIMIT,
-                                    None => end.truncated,
-                                };
+                                // A page is cut by the LIMIT in its SQL, so a full page means "maybe more".
+                                let paged = t.table.is_some() || start.is_some();
+                                let truncated = end.truncated || (paged && n.saturating_sub(start.unwrap_or(0)) >= t.asked);
                                 if let Some(Ok(rs)) = t.result.as_mut() {
                                     let rs = Arc::make_mut(rs);
                                     (rs.affected, rs.elapsed_ms, rs.truncated) = (end.affected, end.elapsed_ms, truncated);
                                 }
-                                t.can_more = truncated && !cancelled && n < MAX_ROWS && lang == "SQL" && fetch_more::pageable(&t.sql);
+                                t.can_more = n < MAX_ROWS
+                                    && if t.table.is_some() { truncated || cancelled } else { truncated && !cancelled && lang == "SQL" && fetch_more::pageable(&t.sql) };
                                 // Only a schema change needs the (expensive) metadata crawl; plain DML does not.
                                 if end.affected.is_some() && sqlsplit::changes_schema(&t.sql, lang) {
                                     refresh = t.session.clone();
@@ -858,13 +895,23 @@ impl App {
             Msg::FetchMore => {
                 let id = self.active;
                 let t = self.active_tab();
+                if t.table.is_some() {
+                    return self.load_more(id);
+                }
                 let Some(Ok(rs)) = &t.result else { return Task::none() };
                 let (have, base, sess) = (rs.rows.len(), t.sql.clone(), t.session.clone());
                 let d = sess.as_deref().map_or_else(Default::default, |s| self.dialect(s));
                 let Some(page) = fetch_more::sql(&base, have, ROW_LIMIT, d) else { return Task::none() };
-                self.start_stream(id, base, page, true)
+                self.start_stream(id, base, page, Load::Append(have), ROW_LIMIT)
             }
             Msg::CancelRun => {
+                let id = self.active;
+                if let Some(t) = self.tab(id).filter(|t| t.awaits_columns()) {
+                    t.running = false; // ColumnsLoaded then leaves the tab alone
+                    if t.result.is_none() {
+                        t.result = Some(Err("Cancelled".into()));
+                    }
+                }
                 let t = self.active_tab();
                 if let Some(f) = &t.stop {
                     f.store(true, Ordering::Relaxed);
@@ -951,7 +998,9 @@ impl App {
                     t.scroll_y = vp.absolute_offset().y;
                     t.view_h = vp.bounds().height;
                 }
-                iced::widget::operation::scroll_to(grid::HEADER_ID, scrollable::AbsoluteOffset { x: Some(vp.absolute_offset().x), y: None })
+                let header = iced::widget::operation::scroll_to(grid::HEADER_ID, scrollable::AbsoluteOffset { x: Some(vp.absolute_offset().x), y: None });
+                let t = self.active_tab();
+                if t.near_end() && !t.hold { Task::batch([header, self.load_more(id)]) } else { header }
             }
             Msg::Connect(name) => {
                 if self.session(&name).is_some() {
@@ -1062,6 +1111,7 @@ impl App {
                 self.sessions.retain(|s| !gone.contains(&s.name));
                 for t in &mut self.tabs {
                     if t.session.as_ref().is_some_and(|x| gone.contains(x)) {
+                        t.running &= !t.awaits_columns(); // the column list will not come any more
                         t.session = None;
                     }
                 }
@@ -1150,15 +1200,17 @@ impl App {
                 Task::none()
             }
             Msg::ColumnsLoaded(sess, table, r) => {
-                if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
-                    match r {
-                        Ok(c) => {
-                            s.cols.insert(table, c);
-                        }
-                        Err(e) => self.status = format!("Could not read columns: {e}"),
+                let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
+                let waits = |t: &&Tab| t.awaits_columns() && t.session.as_deref() == Some(&sess) && t.table.as_deref() == Some(&table);
+                let waiting: Vec<(u64, bool)> = self.tabs.iter().filter(waits).map(|t| (t.id, matches!(t.result, Some(Ok(_))))).collect();
+                match r {
+                    Ok(c) => {
+                        s.cols.insert(table, c);
                     }
+                    Err(e) => self.status = format!("Could not read columns: {e}"),
                 }
-                Task::none()
+                // Without the columns (an error) a table still loads, as one without a key.
+                Task::batch(waiting.into_iter().map(|(id, keep)| self.read_table(id, keep)).collect::<Vec<_>>())
             }
             Msg::OpenTable(sess, table) => self.open_table(&sess, &table, ""),
             Msg::NewConn => {
@@ -1543,7 +1595,7 @@ impl App {
                 if t.editing != Some((r, c)) {
                     t.edit = t.current(r, c);
                 }
-                if double && t.table.is_some() {
+                if double && t.table.is_some() && !t.refreshing() {
                     t.editing = Some((r, c));
                     return Task::batch([iced::widget::operation::focus(grid::EDIT_ID), iced::widget::operation::select_all(grid::EDIT_ID)]);
                 }
@@ -1970,10 +2022,12 @@ impl App {
                 } else {
                     None
                 };
-                match y {
+                let scroll = match y {
                     Some(y) => iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(y.max(0.0)) }),
                     None => Task::none(),
-                }
+                };
+                // The record view has no grid to scroll, so the cursor nearing the last row loads more too.
+                if r2 + 20 >= nr && dr > 0 && !t.hold { Task::batch([scroll, self.load_more(id)]) } else { scroll }
             }
             Msg::CopySel(fmt, headers) => {
                 if !self.grid_ready() {
@@ -2056,40 +2110,12 @@ impl App {
                 }
                 Task::none()
             }
-            Msg::Page(dir) => {
-                let id = self.active;
-                let t = self.active_tab();
-                let (Some(sess), Some(table)) = (t.session.clone(), t.table.clone()) else { return Task::none() };
-                if !t.pending.is_empty() {
-                    self.status = "Save or cancel the unsaved changes before changing page".into();
-                    return Task::none();
-                }
-                let page = (t.page as i64 + i64::from(dir)).max(0) as usize;
-                // Stable pages need a stable order: the user's sort, else the primary key.
-                // No key either: the first column, so SQL Server (which has no implicit order) still pages consistently.
-                let cols = self.session(&sess).and_then(|s| s.cols.get(&table));
-                let pk = cols.and_then(|c| c.iter().find(|c| c.primary_key).or(c.first())).map(|c| c.name.clone());
-                // The first page was read without an ORDER BY, so the fallback becomes the tab's sort (the header
-                // arrow shows it): every page, page 0 included, then comes from the same order.
-                let order = t.order.clone().or(pk.map(|p| (p, false)));
-                let n = browse_table::PREVIEW_ROWS;
-                let sql = browse_table::sql_page(&table, self.dialect(&sess), &t.filter, order.as_ref().map(|(c, d)| (c.as_str(), *d)), page * n, n);
-                if let Some(t) = self.tab(id) {
-                    t.editor = text_editor::Content::with_text(&sql);
-                    t.order = order;
-                    t.page = page;
-                    t.anchor = None;
-                    t.selected = None;
-                    t.scroll_y = 0.0;
-                }
-                Task::batch([self.run_in_tab(id, sql), iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(0.0) })])
-            }
             Msg::CountRows => {
                 let id = self.active;
                 let t = self.active_tab();
                 let (Some(sess), Some(table)) = (&t.session, &t.table) else { return Task::none() };
                 let Some(s) = self.session(sess) else { return Task::none() };
-                let sql = browse_table::count_sql(table, self.dialect(sess), &t.filter);
+                let sql = browse_table::count_sql(table, self.dialect(sess), &t.browse.filter);
                 let conn = s.conn.clone();
                 let cg = t.count_gen;
                 self.status = "Counting rows...".into();
