@@ -430,7 +430,7 @@ impl App {
         }
         // A click anywhere outside closes the menu. A right click passes through, so the row under it opens its own
         // menu at once; where nothing takes it, the subscription closes this one.
-        mouse_area(iced::widget::Stack::with_children(layers)).on_press(Msg::MenuPick(Box::new(Msg::Noop))).into()
+        mouse_area(iced::widget::Stack::with_children(layers)).on_press(Msg::MenuPick(Box::new(Msg::Noop))).on_middle_press(Msg::MenuPick(Box::new(Msg::Noop))).into()
     }
 
     pub(crate) fn confirm_layer<'a>(&'a self, c: &'a Confirm) -> El<'a> {
@@ -451,7 +451,7 @@ impl App {
         .padding(22)
         .width(400)
         .style(th::menu_box);
-        mouse_area(container(dialog).center(Fill).style(th::scrim)).on_press(Msg::ConfirmNo).into()
+        mouse_area(container(dialog).center(Fill).style(th::scrim)).on_press(Msg::ConfirmNo).on_middle_press(Msg::Noop).into()
     }
 
     /// The pill that follows the cursor while a sidebar row is being dragged.

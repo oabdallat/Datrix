@@ -1,6 +1,42 @@
 //! Update half of the Elm loop: every message becomes state changes plus background tasks.
 
 use crate::*;
+use iced::advanced::widget::{operation::{self, Operation, Outcome}, Id};
+use iced::{Rectangle, Vector};
+
+/// Scrolls the tab strip just far enough to show the highlighted tab.
+#[derive(Default)]
+struct RevealTab {
+    /// The strip's bounds, content width and current offset.
+    strip: Option<(Rectangle, f32, f32)>,
+    tab: Option<Rectangle>,
+}
+
+impl Operation for RevealTab {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn scrollable(&mut self, id: Option<&Id>, bounds: Rectangle, content: Rectangle, offset: Vector, _: &mut dyn operation::Scrollable) {
+        if id == Some(&Id::new(crate::view::TABS_ID)) {
+            self.strip = Some((bounds, content.width, offset.x));
+        }
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&Id::new(crate::view::TAB_ON_ID)) {
+            self.tab = Some(bounds);
+        }
+    }
+
+    fn finish(&self) -> Outcome<()> {
+        const ROOM: f32 = 37.0; // keeps the "+" after the last tab, or a bit of the neighbour, in view
+        let (Some((strip, content, x)), Some(tab)) = (self.strip, self.tab) else { return Outcome::None };
+        let left = tab.x - strip.x;
+        let x = x.max(left + tab.width + ROOM - strip.width).min(left - ROOM).min(content - strip.width).max(0.0);
+        Outcome::Chain(Box::new(operation::scrollable::scroll_to(Id::new(crate::view::TABS_ID), scrollable::AbsoluteOffset { x: Some(x), y: None })))
+    }
+}
 
 impl App {
     fn save_ui(&mut self) {
@@ -15,8 +51,15 @@ impl App {
         theme::set_fonts(dark);
     }
 
+    /// What decides where the highlighted tab is: the page or tab shown, and the strip's width.
+    fn strip_key(&self) -> (bool, bool, Option<u64>, f32, f32) {
+        let (er, plugins) = (self.er.is_some(), self.plugins.open);
+        (er, plugins, (!er && !plugins).then_some(self.active), self.win.width, self.side_w)
+    }
+
     pub(crate) fn update(&mut self, msg: Msg) -> Task<Msg> {
         let before = self.active;
+        let strip_before = self.strip_key();
         let streamed = if let Msg::Stream(id, ..) = &msg { Some(*id) } else { None };
         let mut t = self.update_inner(msg);
         if let Some(id) = streamed {
@@ -30,6 +73,9 @@ impl App {
             // offset, and a table tab would load rows until it got there.
             let y = self.active_tab().scroll_y;
             t = Task::batch([t, iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(y) })]);
+        }
+        if self.strip_key() != strip_before {
+            t = Task::batch([t, iced_runtime::task::effect(iced_runtime::Action::widget(RevealTab::default()))]);
         }
         crate::set_dragging(self.split.is_some() || self.side_drag.is_some() || self.col_drag.is_some() || self.drag.is_some());
         t
@@ -1019,6 +1065,13 @@ impl App {
             Msg::SelectTab(id) => {
                 self.active = id;
                 Task::none()
+            }
+            Msg::TabWheel(delta) => {
+                let x = match delta {
+                    iced::mouse::ScrollDelta::Lines { x, y } => (x + y) * 60.0, // iced's own wheel step
+                    iced::mouse::ScrollDelta::Pixels { x, y } => x + y,
+                };
+                iced::widget::operation::scroll_by(crate::view::TABS_ID, scrollable::AbsoluteOffset { x: -x, y: 0.0 })
             }
             Msg::Scrolled(vp) => {
                 let id = self.active;
