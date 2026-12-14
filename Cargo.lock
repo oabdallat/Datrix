@@ -984,6 +984,7 @@ dependencies = [
  "datrix-store",
  "datrix-tunnel",
  "iced",
+ "iced_runtime",
  "rfd",
  "tokio",
  "tracing",

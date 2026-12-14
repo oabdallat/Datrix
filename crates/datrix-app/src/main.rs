@@ -27,15 +27,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Rows fetched per query; the grid itself is virtualized so this only bounds memory.
 pub(crate) const SIDEBAR_W: f32 = 260.0;
 pub(crate) const SIDEBAR_MIN: f32 = 220.0;
 pub(crate) const SIDEBAR_MAX: f32 = 420.0;
 pub(crate) const CONN_NAME: &str = "conn-name";
 pub(crate) const FOLDER_INPUT: &str = "folder-name";
 
+/// Rows one query run reads before it offers "Fetch more".
 const ROW_LIMIT: usize = 100_000;
-/// "Fetch more" stops here so a runaway click-through cannot exhaust memory.
+/// "Fetch more" and scrolling through a table stop here so they cannot exhaust memory.
 const MAX_ROWS: usize = 1_000_000;
 
 type Conn = Arc<Mutex<Box<dyn Connection>>>;
@@ -415,6 +415,27 @@ struct Session {
     pending: bool,
 }
 
+/// Where the rows of a run go.
+#[derive(Default)]
+enum Load {
+    /// A new result.
+    #[default]
+    Fresh,
+    /// Behind the rows already there (their count when the run started).
+    Append(usize),
+    /// Collected here and swapped in at the end, so the grid keeps its rows and its place meanwhile.
+    Replace { rows: ResultSet, keep_selection: bool },
+}
+
+/// What a table tab's rows were read with. Later pages must use the same, not a filter typed since.
+#[derive(Default)]
+struct Browse {
+    filter: String,
+    order: Vec<(String, bool)>,
+    /// `order` ends in a unique key, so a separately read page fits behind the rows already there.
+    keyed: bool,
+}
+
 struct Tab {
     id: u64,
     title: String,
@@ -446,8 +467,11 @@ struct Tab {
     stop: Option<Arc<AtomicBool>>,
     /// More rows can be fetched with [`Msg::FetchMore`].
     can_more: bool,
-    /// Row count before an in-flight fetch-more page started appending.
-    append_from: Option<usize>,
+    /// What the run in flight does with its rows, and how many its SQL asks for.
+    load: Load,
+    asked: usize,
+    /// The last load of more rows failed or was stopped: scrolling does not try again, the button does.
+    hold: bool,
     /// The SQL editor is visible. Tabs opened from the schema tree start with it hidden.
     show_sql: bool,
     /// The cell being edited in place.
@@ -464,8 +488,7 @@ struct Tab {
     record: bool,
     /// Exact number of rows the table (with its filter) holds, once asked for.
     total: Option<u64>,
-    /// Page of the table preview (0 = first PREVIEW_ROWS rows).
-    page: usize,
+    browse: Browse,
     /// Bumped whenever the rows a count would describe change, so a count still in flight is dropped.
     count_gen: u32,
     /// What the last write did, for the status line ("3 rows deleted"); the generic message is used when empty.
@@ -478,11 +501,40 @@ struct Tab {
 }
 
 impl Tab {
+    /// A table tab that still waits for the column list before its first rows are read.
+    fn awaits_columns(&self) -> bool {
+        self.table.is_some() && self.running && self.stop.is_none()
+    }
+
+    /// The rows on screen are about to be replaced by fresh ones, so an edit started now would be on old values.
+    fn refreshing(&self) -> bool {
+        self.awaits_columns() || (self.running && matches!(self.load, Load::Replace { keep_selection: false, .. }))
+    }
+
+    /// Less than one screen of loaded rows is left below the visible ones.
+    fn near_end(&self) -> bool {
+        matches!(&self.result, Some(Ok(rs)) if rs.rows.len() as f32 * grid::ROW_H - (self.scroll_y + self.view_h) < self.view_h)
+    }
+
     /// The selected block as (first row, first col, last row, last col).
     fn span(&self) -> Option<(usize, usize, usize, usize)> {
         let (r, c) = self.selected?;
         let (ar, ac) = self.anchor.unwrap_or((r, c));
         Some((r.min(ar), c.min(ac), r.max(ar), c.max(ac)))
+    }
+
+    /// Puts newly read rows in place of the ones shown, keeping the scroll position as far as they reach.
+    fn swap_rows(&mut self, rows: ResultSet, keep_selection: bool) {
+        if !matches!(&self.result, Some(Ok(old)) if old.columns == rows.columns) {
+            self.widths = grid::widths(&rows);
+        }
+        if !keep_selection || self.span().is_some_and(|(_, _, r, _)| r >= rows.rows.len()) {
+            self.selected = None;
+            self.anchor = None;
+        }
+        self.confirm_delete = false; // the armed "click again" was about the old rows
+        self.scroll_y = self.scroll_y.min((rows.rows.len() as f32 * grid::ROW_H - self.view_h).max(0.0));
+        self.result = Some(Ok(Arc::new(rows)));
     }
 
     /// Text of a cell as loaded (NULL shows as empty).
@@ -970,7 +1022,6 @@ enum Msg {
     ToggleRecord,
     CountRows,
     /// Previous (-1) / next (+1) page of the table preview.
-    Page(i32),
     Counted(u64, u32, Result<u64, String>),
     /// Enter / F2 in the grid: edit the selected cell unless a dialog or page is on top.
     EditKey,
@@ -1008,7 +1059,11 @@ enum Fmt {
 
 impl App {
     fn new() -> Self {
-        let (store, saved, mut status) = match Store::open_default() {
+        Self::with_store(Store::open_default())
+    }
+
+    fn with_store(store: Result<Store, datrix_store::StoreError>) -> Self {
+        let (store, saved, mut status) = match store {
             Ok(s) => match s.migrate_embedded().and_then(|_| s.list()) {
                 Ok(l) => (Some(s), l, "Ready".to_string()),
                 Err(e) => (Some(s), vec![], format!("Could not read saved connections: {e}")),
@@ -1118,7 +1173,9 @@ impl App {
             run: 0,
             stop: None,
             can_more: false,
-            append_from: None,
+            load: Load::Fresh,
+            asked: 0,
+            hold: false,
             show_sql: true,
             editing: None,
             pending: BTreeMap::new(),
@@ -1128,7 +1185,7 @@ impl App {
             record: false,
             total: None,
             find: String::new(),
-            page: 0,
+            browse: Browse::default(),
             count_gen: 0,
             changed: None,
             queue: Default::default(),
@@ -1302,7 +1359,7 @@ impl App {
         let table = t.table.clone().unwrap_or_else(|| "results".to_string());
         // The whole table, in the sort the user chose: asked of the database again, in the background.
         let source = match (all, &t.table, t.session.as_deref().and_then(|s| self.session(s))) {
-            (true, Some(tb), Some(s)) => Some((s.conn.clone(), browse_table::sql_all(tb, d, &t.filter, t.order.as_ref().map(|(c, desc)| (c.as_str(), *desc))))),
+            (true, Some(tb), Some(s)) => Some((s.conn.clone(), browse_table::sql_all(tb, d, &t.browse.filter, t.order.as_slice()))),
             _ => None,
         };
         self.status = if source.is_some() { "Exporting every row...".into() } else { "Exporting...".into() };
@@ -1353,39 +1410,131 @@ impl App {
         if self.session(sess).is_none() {
             return Task::none();
         }
-        let d = self.dialect(sess);
-        let sql = browse_table::sql_filtered(table, d, filter, None);
+        let sql = browse_table::sql_page(table, self.dialect(sess), filter, &[], 0, browse_table::PAGE_ROWS);
         let id = self.add_tab(table.to_string(), &sql, Some(sess.to_string()));
         if let Some(t) = self.tab(id) {
             t.table = Some(table.to_string());
             t.filter = filter.to_string();
             t.show_sql = false; // browsing a table: the grid gets the space, SQL is one click away
         }
-        let mut tasks = vec![];
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
-            if !s.cols.contains_key(table) {
-                let (conn, s2, t2, t3) = (s.conn.clone(), sess.to_string(), table.to_string(), table.to_string());
-                tasks.push(Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t2))), move |r| Msg::ColumnsLoaded(s2.clone(), t3.clone(), r)));
+        self.load_table(id, false)
+    }
+
+    /// Reads the database's foreign keys (go to referenced row) once, behind a table's first rows: that can take
+    /// long on a big schema, and the connection does one thing at a time.
+    fn load_fks(&mut self, id: u64) -> Task<Msg> {
+        let Some(t) = self.tabs.iter().find(|t| t.id == id && t.table.is_some() && !t.running) else { return Task::none() };
+        let Some(sess) = t.session.clone() else { return Task::none() };
+        let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess && s.fks.is_none()) else { return Task::none() };
+        s.fks = Some(vec![]); // set now so a second tab does not ask again while this one is loading
+        let conn = s.conn.clone();
+        Task::perform(blocking(move || with_conn(&conn, |c| c.foreign_keys())), move |r| Msg::FksLoaded(sess.clone(), r))
+    }
+
+    /// (Re)loads a table tab, after its column list if that is not known (or no longer, after a schema change).
+    /// See [`Self::read_table`] for `keep`.
+    fn load_table(&mut self, id: u64, keep: bool) -> Task<Msg> {
+        let Some(t) = self.tabs.iter().find(|t| t.id == id) else { return Task::none() };
+        let Some(table) = t.table.clone() else { return Task::none() };
+        let Some((sess, s)) = t.session.clone().and_then(|n| self.session(&n).map(|s| (n, s))) else {
+            self.status = "Not connected. Click a connection in the sidebar first.".into();
+            return Task::none();
+        };
+        if s.cols.contains_key(&table) {
+            return self.read_table(id, keep);
+        }
+        let conn = s.conn.clone();
+        if let Some(t) = self.tab(id) {
+            if let Some(f) = t.stop.take() {
+                f.store(true, Ordering::Relaxed); // whatever was still loading is replaced
             }
-            if s.fks.is_none() {
-                s.fks = Some(vec![]); // set now so a second tab does not ask again while this one is loading
-                let (conn, s2) = (s.conn.clone(), sess.to_string());
-                tasks.push(Task::perform(blocking(move || with_conn(&conn, |c| c.foreign_keys())), move |r| Msg::FksLoaded(s2.clone(), r)));
+            t.run += 1;
+            t.running = true;
+            if !keep {
+                t.result = None;
             }
         }
-        tasks.push(self.run_in_tab(id, sql));
-        Task::batch(tasks)
+        self.status = "Running...".into();
+        let t2 = table.clone();
+        Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t2))), move |r| Msg::ColumnsLoaded(sess.clone(), table.clone(), r))
+    }
+
+    /// Reads a table tab's rows from the start. With `keep` it reads as many as are shown, with the filter they
+    /// were read with, and swaps them in without losing the place; otherwise the first page with the typed filter.
+    fn read_table(&mut self, id: u64, keep: bool) -> Task<Msg> {
+        let Some(t) = self.tabs.iter().find(|t| t.id == id) else { return Task::none() };
+        let Some(table) = t.table.clone() else { return Task::none() };
+        let d = t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
+        let have = match &t.result {
+            Some(Ok(rs)) if keep && !rs.columns.is_empty() => Some(rs.rows.len()),
+            _ => None,
+        };
+        // With no rows to match, the filter box is what the user expects to see applied.
+        let filter = if have.is_some() { t.browse.filter.clone() } else { t.filter.clone() };
+        let cols = t.session.as_deref().and_then(|s| self.session(s)).and_then(|s| s.cols.get(&table));
+        // A filter that brings its own ORDER BY cannot take another one.
+        let key = cols.and_then(|c| browse_table::unique_key(c, d)).filter(|_| !sqlsplit::has_order_by(&filter));
+        let browse = Browse { filter, order: browse_table::stable_order(t.order.as_ref(), key.as_deref()), keyed: key.is_some() };
+        let page = browse_table::PAGE_ROWS;
+        let n = (have.unwrap_or(0).div_ceil(page).max(1) * page).min(MAX_ROWS);
+        let shown = browse_table::sql_page(&table, d, &browse.filter, &browse.order, 0, page);
+        let sql = browse_table::sql_page(&table, d, &browse.filter, &browse.order, 0, n);
+        let top = have.is_none() && id == self.active;
+        if let Some(t) = self.tab(id) {
+            t.browse = browse;
+            t.confirm_delete = false;
+            if keep {
+                t.pending.clear();
+                t.editing = None;
+            } else {
+                t.editor = text_editor::Content::with_text(&shown);
+            }
+            if have.is_none() {
+                t.anchor = None;
+                t.scroll_y = 0.0;
+            }
+        }
+        let load = if have.is_some() { Load::Replace { rows: ResultSet::default(), keep_selection: false } } else { Load::Fresh };
+        let run = self.start_stream(id, shown, sql, load, n);
+        if top { Task::batch([run, iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(0.0) })]) } else { run }
+    }
+
+    /// Reads the next rows of a table tab. Without a unique key separate pages could repeat or skip rows, so
+    /// there one larger query replaces the rows shown; doubling keeps the rows read in total linear.
+    fn load_more(&mut self, id: u64) -> Task<Msg> {
+        let Some(t) = self.tabs.iter().find(|t| t.id == id) else { return Task::none() };
+        let (Some(table), Some(sess), Some(Ok(rs))) = (&t.table, &t.session, &t.result) else { return Task::none() };
+        if t.running || !t.can_more {
+            return Task::none();
+        }
+        let (have, b, d, shown) = (rs.rows.len(), &t.browse, self.dialect(sess), t.sql.clone());
+        if !b.keyed && (!t.pending.is_empty() || t.editing.is_some()) {
+            self.status = "Save or cancel the unsaved changes to load more rows".into();
+            return Task::none();
+        }
+        let (offset, n, load) = if b.keyed {
+            (have, browse_table::PAGE_ROWS.min(MAX_ROWS - have), Load::Append(have))
+        } else {
+            (0, (have * 2).clamp(browse_table::PAGE_ROWS, MAX_ROWS), Load::Replace { rows: ResultSet::default(), keep_selection: true })
+        };
+        let sql = browse_table::sql_page(table, d, &b.filter, &b.order, offset, n);
+        self.start_stream(id, shown, sql, load, n)
     }
 
     /// Re-runs the tab's last SQL to show fresh data, but only when it is a read: a DML statement is
     /// never replayed (it would repeat its effect).
     fn rerun(&mut self, tab_id: u64) -> Task<Msg> {
-        let sql = self.tab(tab_id).map(|t| t.sql.clone()).unwrap_or_default();
-        if let Some(t) = self.tab(tab_id) {
-            // The rows may have changed: an exact count taken before is stale (it also drives the pager).
-            t.total = None;
-            t.count_gen += 1;
+        let Some(t) = self.tab(tab_id) else { return Task::none() };
+        // The rows may have changed: an exact count taken before is stale.
+        t.total = None;
+        t.count_gen += 1;
+        if t.awaits_columns() {
+            return Task::none(); // its rows are about to be read anyway
         }
+        if t.table.is_some() {
+            return self.load_table(tab_id, true);
+        }
+        let sql = t.sql.clone();
         if sqlsplit::replayable(&sql) {
             self.run_in_tab(tab_id, sql)
         } else {
@@ -1395,50 +1544,51 @@ impl App {
     }
 
     fn run_in_tab(&mut self, tab_id: u64, sql: String) -> Task<Msg> {
-        self.start_stream(tab_id, sql.clone(), sql, false)
+        self.start_stream(tab_id, sql.clone(), sql, Load::Fresh, ROW_LIMIT)
     }
 
-    /// Streams `run_sql` into the tab. `shown_sql` is what the user ran (kept for paging); with
-    /// `append` the rows are added to the current result instead of replacing it.
-    fn start_stream(&mut self, tab_id: u64, shown_sql: String, run_sql: String, append: bool) -> Task<Msg> {
+    /// Streams `run_sql`, which asks for up to `asked` rows, into the tab. `shown_sql` is what the user ran
+    /// (kept for paging); `load` says where the rows go.
+    fn start_stream(&mut self, tab_id: u64, shown_sql: String, run_sql: String, load: Load, asked: usize) -> Task<Msg> {
         let sql = run_sql;
         let Some(sess) = self.tab(tab_id).and_then(|t| t.session.clone()) else {
             if let Some(t) = self.tab(tab_id) {
+                t.running = false;
                 t.result = Some(Err("Not connected. Click a connection in the sidebar first.".into()));
             }
             return Task::none();
         };
         let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
         // Manual commit: open the transaction before the first statement after a Commit / Rollback.
+        // Not for rows read because the user scrolled: that must not leave a transaction open behind their back.
+        let scrolled = self.tab(tab_id).is_some_and(|t| t.table.is_some()) && matches!(load, Load::Append(_) | Load::Replace { keep_selection: true, .. });
         let begin = match self.session(&sess) {
+            _ if scrolled => None,
             Some(s) if s.manual && !s.pending => begin_sql(self.dialect(&sess)),
             _ => None,
         };
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess && !scrolled) {
             s.pending = s.manual;
         }
         let stop = Arc::new(AtomicBool::new(false));
         let mut run = 0;
+        self.status = if matches!(load, Load::Fresh) { "Running..." } else { "Loading rows..." }.into();
         if let Some(t) = self.tab(tab_id) {
             t.run += 1;
             run = t.run;
             t.running = true;
-            t.can_more = false;
-            if append {
-                t.append_from = match &t.result {
-                    Some(Ok(rs)) => Some(rs.rows.len()),
-                    _ => None,
-                };
-            } else {
+            if matches!(load, Load::Fresh) {
+                t.can_more = false;
                 t.result = None;
                 t.selected = None;
                 t.pending.clear();
-                t.append_from = None;
             }
+            t.load = load;
+            t.asked = asked;
+            t.hold = false;
             t.sql = shown_sql;
             t.stop = Some(stop.clone());
         }
-        self.status = "Running...".into();
         // Rows travel worker -> UI in batches over a small bounded channel: a slow UI slows the
         // driver down instead of buffering the whole result.
         let (tx, rx) = tokio::sync::mpsc::channel(4);
@@ -1448,7 +1598,7 @@ impl App {
                 if let Some(b) = begin {
                     g.execute(b, 1).map_err(|e| e.to_string())?;
                 }
-                g.stream(&sql, ROW_LIMIT, &mut |b| {
+                g.stream(&sql, asked, &mut |b| {
                     if stop.load(Ordering::Relaxed) || tx.blocking_send(StreamEvent::Batch(b)).is_err() {
                         std::ops::ControlFlow::Break(())
                     } else {
@@ -1791,5 +1941,359 @@ mod tests {
         }
         c.perform(Action::Edit(Edit::Paste(Arc::new("users".into()))));
         assert_eq!(c.text().trim_end(), "select * from users");
+    }
+
+    /// An app with one open table tab over an in-memory SQLite database set up by `sql`. No store: nothing of the user's is touched.
+    fn browsing(sql: &[&str], table: &str) -> App {
+        let cfg = datrix_core::ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+        let mut conn = datrix_core::Driver::connect(&datrix_sqlite::SqliteDriver, &cfg).unwrap();
+        for q in sql {
+            conn.execute(q, 1).unwrap();
+        }
+        let mut app = App::with_store(Err(datrix_store::StoreError::Io("test".into())));
+        app.sessions.push(Session {
+            name: "m".into(),
+            conn: Arc::new(Mutex::new(conn)),
+            dialect: Some(Dialect::Ansi),
+            _tunnel: Default::default(),
+            tables: vec![],
+            objects: vec![],
+            nodes: Default::default(),
+            open: Default::default(),
+            cols: Default::default(),
+            fks: Some(vec![]),
+            cancel: None,
+            manual: false,
+            pending: false,
+        });
+        send(&mut app, Msg::OpenTable("m".into(), table.into()));
+        app
+    }
+
+    type Ops = Vec<Box<dyn iced_runtime::core::widget::Operation>>;
+
+    /// Handles `msg` and everything that follows from it, as the runtime would; returns the widget operations asked for.
+    fn send(app: &mut App, msg: Msg) -> Ops {
+        let task = app.update(msg);
+        finish(app, task)
+    }
+
+    fn finish(app: &mut App, task: Task<Msg>) -> Ops {
+        use iced::futures::StreamExt;
+        let Some(stream) = iced_runtime::task::into_stream(task) else { return vec![] };
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut ops = vec![];
+        for a in rt.block_on(stream.collect::<Vec<_>>()) {
+            match a {
+                iced_runtime::Action::Output(m) => ops.extend(send(app, m)),
+                iced_runtime::Action::Widget(op) => ops.push(op),
+                _ => {}
+            }
+        }
+        ops
+    }
+
+    /// The real view in a window that is never shown.
+    struct Window {
+        cache: iced_runtime::user_interface::Cache,
+        renderer: iced::Renderer,
+    }
+
+    impl Window {
+        fn open() -> Self {
+            use iced_runtime::core::renderer::Headless;
+            let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(Default::default(), 14.0.into(), Some("tiny-skia"))).unwrap();
+            Self { cache: Default::default(), renderer }
+        }
+
+        /// Draws frames until nothing happens any more, the first one with the wheel turned by `lines`.
+        fn frames(&mut self, app: &mut App, lines: f32, mut ops: Ops) {
+            use iced::{mouse, window, Event};
+            let mut events = vec![Event::Mouse(mouse::Event::WheelScrolled { delta: mouse::ScrollDelta::Lines { x: 0.0, y: -lines } })];
+            for _ in 0..50 {
+                events.push(Event::Window(window::Event::RedrawRequested(std::time::Instant::now())));
+                let mut msgs = vec![];
+                let mut ui = iced_runtime::UserInterface::build(app.view(), Size::new(1180.0, 720.0), std::mem::take(&mut self.cache), &mut self.renderer);
+                for mut op in ops.drain(..) {
+                    ui.operate(&self.renderer, op.as_mut());
+                }
+                let at = mouse::Cursor::Available(Point::new(700.0, 400.0)); // over the grid
+                let _ = ui.update(&events, at, &mut self.renderer, &mut iced_runtime::core::clipboard::Null, &mut msgs);
+                self.cache = ui.into_cache();
+                events.clear();
+                if msgs.is_empty() {
+                    return;
+                }
+                for m in msgs {
+                    ops.extend(send(app, m));
+                }
+            }
+            panic!("the view never came to rest: {} rows", rows(app).len());
+        }
+    }
+
+    #[test]
+    fn the_wheel_loads_one_page_and_tabs_keep_their_place() {
+        let mut app = browsing(&BIG, "big");
+        let mut w = Window::open();
+        w.frames(&mut app, 0.0, vec![]);
+        assert_eq!(rows(&app).len(), 200, "opening loads one page and stops");
+        w.frames(&mut app, 1.0, vec![]);
+        assert!(app.active_tab().scroll_y > 0.0, "the wheel reaches the grid");
+        assert_eq!(rows(&app).len(), 200);
+        w.frames(&mut app, 1e6, vec![]);
+        assert_eq!(rows(&app).len(), 400, "reaching the end loads one page, not all");
+        w.frames(&mut app, 1e6, vec![]);
+        assert_eq!(rows(&app).len(), 450);
+        let (first, place) = (app.active, app.active_tab().scroll_y);
+
+        // A second tab starts at its own top, not at the first one's offset.
+        let ops = send(&mut app, Msg::OpenTable("m".into(), "big".into()));
+        w.frames(&mut app, 0.0, ops);
+        assert_eq!((rows(&app).len(), app.active_tab().scroll_y), (200, 0.0));
+        let ops = send(&mut app, Msg::SelectTab(first));
+        w.frames(&mut app, 0.0, ops);
+        assert_eq!((rows(&app).len(), app.active_tab().scroll_y), (450, place));
+        w.frames(&mut app, -1e6, vec![]);
+        assert_eq!((rows(&app).len(), app.active_tab().scroll_y), (450, 0.0));
+
+        // Reaching the end during a refresh is not forgotten: no further scroll event would come.
+        let ops = send(&mut app, Msg::TableFilter("id > 0".into()));
+        w.frames(&mut app, 0.0, ops);
+        let ops = send(&mut app, Msg::ApplyFilter);
+        w.frames(&mut app, 0.0, ops);
+        let refresh = app.update(Msg::Refresh);
+        w.frames(&mut app, 1e6, vec![]);
+        assert_eq!(rows(&app).len(), 200);
+        let ops = finish(&mut app, refresh);
+        w.frames(&mut app, 0.0, ops);
+        assert_eq!(rows(&app).len(), 400);
+        w.frames(&mut app, 1e6, vec![]);
+
+        // Refreshing keeps rows and place.
+        w.frames(&mut app, -1e6, vec![]);
+        w.frames(&mut app, 100.0, vec![]);
+        let place = app.active_tab().scroll_y;
+        let ops = send(&mut app, Msg::Refresh);
+        w.frames(&mut app, 0.0, ops);
+        assert_eq!((rows(&app).len(), app.active_tab().scroll_y), (450, place));
+    }
+
+    fn rows(app: &App) -> Vec<String> {
+        match &app.active_tab().result {
+            Some(Ok(rs)) => rs.rows.iter().map(|r| r[0].to_string()).collect(),
+            other => panic!("no rows: {other:?} ({})", app.status),
+        }
+    }
+
+    const BIG: [&str; 2] = [
+        "CREATE TABLE big(id INTEGER PRIMARY KEY, grp INT)",
+        "INSERT INTO big WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 450) SELECT i, i % 3 FROM n",
+    ];
+
+    /// Scrolls so that the last loaded row is visible, as the wheel would.
+    fn scroll_down(app: &mut App) {
+        let id = app.active;
+        let n = rows(app).len();
+        let t = app.tab(id).unwrap();
+        t.scroll_y = n as f32 * grid::ROW_H - t.view_h;
+        assert!(t.near_end());
+        let task = app.load_more(id);
+        finish(app, task);
+    }
+
+    #[test]
+    fn a_table_loads_as_it_is_scrolled() {
+        let mut app = browsing(&BIG, "big");
+        assert_eq!(rows(&app).len(), 200);
+        assert!(!app.active_tab().near_end(), "the first page alone must not trigger the next");
+        scroll_down(&mut app);
+        assert_eq!(rows(&app).len(), 400);
+        assert!(!app.active_tab().near_end(), "one scroll loads one page");
+        scroll_down(&mut app);
+        assert_eq!(rows(&app), (1..=450).map(|i| i.to_string()).collect::<Vec<_>>());
+        assert!(!app.active_tab().can_more);
+        scroll_down(&mut app); // the end: no further query
+        assert_eq!(rows(&app).len(), 450);
+    }
+
+    #[test]
+    fn a_sort_with_ties_neither_repeats_nor_skips_rows() {
+        let mut app = browsing(&BIG, "big");
+        send(&mut app, Msg::OrderBy("grp".into(), Some(true)));
+        assert_eq!(app.active_tab().scroll_y, 0.0);
+        scroll_down(&mut app);
+        scroll_down(&mut app);
+        let unique: BTreeSet<String> = rows(&app).into_iter().collect();
+        assert_eq!((rows(&app).len(), unique.len()), (450, 450));
+    }
+
+    #[test]
+    fn a_view_without_a_key_grows_in_one_query() {
+        let view = [BIG[0], BIG[1], "CREATE VIEW v AS SELECT * FROM big"];
+        let mut app = browsing(&view, "v");
+        assert!(!app.active_tab().browse.keyed);
+        let id = app.active;
+        app.tab(id).unwrap().selected = Some((199, 0));
+        scroll_down(&mut app);
+        assert_eq!(rows(&app).len(), 400);
+        assert_eq!(app.active_tab().selected, Some((199, 0)), "the keyboard cursor survives");
+        scroll_down(&mut app);
+        assert_eq!((rows(&app).len(), app.active_tab().can_more), (450, false));
+    }
+
+    #[test]
+    fn an_unapplied_filter_does_not_leak_into_the_next_page() {
+        let mut app = browsing(&BIG, "big");
+        send(&mut app, Msg::TableFilter("id > 440".into()));
+        scroll_down(&mut app);
+        assert_eq!(rows(&app)[200], "201");
+        send(&mut app, Msg::ApplyFilter);
+        assert_eq!((rows(&app).len(), app.active_tab().can_more), (10, false));
+    }
+
+    #[test]
+    fn saving_an_edit_keeps_the_loaded_rows_and_the_place() {
+        let mut app = browsing(&BIG, "big");
+        scroll_down(&mut app);
+        let id = app.active;
+        app.tab(id).unwrap().scroll_y = 7000.0;
+        app.tab(id).unwrap().pending.insert((300, 1), Some("99".into()));
+        send(&mut app, Msg::SaveEdits);
+        let t = app.active_tab();
+        assert_eq!((rows(&app).len(), t.scroll_y, t.pending.len(), t.can_more), (400, 7000.0, 0, true));
+        assert_eq!(t.original(300, 1), "99");
+        // Rows gone from the database: the place moves up to what is left.
+        with_conn(&app.sessions[0].conn, |c| c.execute("DELETE FROM big WHERE id > 210", 1)).unwrap();
+        send(&mut app, Msg::Refresh);
+        let t = app.active_tab();
+        assert_eq!((rows(&app).len(), t.can_more), (210, false));
+        assert!(t.scroll_y <= 210.0 * grid::ROW_H);
+    }
+
+    #[test]
+    fn edits_staged_during_a_load_survive_it() {
+        let mut app = browsing(&BIG, "big");
+        let id = app.active;
+        app.tab(id).unwrap().selected = Some((5, 1));
+        let refresh = app.update(Msg::Refresh);
+        send(&mut app, Msg::EditKey);
+        send(&mut app, Msg::NullSel);
+        assert!(app.active_tab().editing.is_none() && app.active_tab().pending.is_empty(), "no edits on rows about to be replaced");
+        app.tab(id).unwrap().pending.insert((5, 1), Some("7".into()));
+        finish(&mut app, refresh);
+        assert_eq!((rows(&app).len(), app.active_tab().pending.len()), (200, 1));
+        assert!(!app.active_tab().running);
+        // Loading more adds rows behind the edited one.
+        scroll_down(&mut app);
+        assert_eq!((rows(&app).len(), app.active_tab().pending.len()), (400, 1));
+    }
+
+    #[test]
+    fn a_failed_load_keeps_the_rows_and_waits_for_the_user() {
+        let mut app = browsing(&BIG, "big");
+        with_conn(&app.sessions[0].conn, |c| c.execute("ALTER TABLE big RENAME TO gone", 1)).unwrap();
+        scroll_down(&mut app);
+        let t = app.active_tab();
+        assert_eq!((rows(&app).len(), t.hold, t.can_more, t.running), (200, true, true, false));
+        send(&mut app, Msg::Refresh);
+        assert_eq!(rows(&app).len(), 200);
+        with_conn(&app.sessions[0].conn, |c| c.execute("ALTER TABLE gone RENAME TO big", 1)).unwrap();
+        send(&mut app, Msg::FetchMore);
+        assert_eq!((rows(&app).len(), app.active_tab().hold), (400, false));
+    }
+
+    #[test]
+    fn stopping_before_the_columns_arrive_leaves_a_usable_tab() {
+        let mut app = browsing(&BIG, "big");
+        app.sessions[0].cols.clear();
+        let open = app.update(Msg::OpenTable("m".into(), "big".into()));
+        assert!(app.active_tab().awaits_columns());
+        send(&mut app, Msg::CancelRun);
+        finish(&mut app, open);
+        assert!(matches!(app.active_tab().result, Some(Err(_))));
+        send(&mut app, Msg::Refresh);
+        assert_eq!(rows(&app).len(), 200);
+        assert!(app.active_tab().browse.keyed);
+    }
+
+    #[test]
+    fn stopping_keeps_the_filter_a_tab_was_opened_with() {
+        let mut app = browsing(&BIG, "big");
+        app.sessions[0].cols.clear();
+        let open = app.open_table("m", "big", "id = 5");
+        send(&mut app, Msg::CancelRun);
+        finish(&mut app, open);
+        send(&mut app, Msg::Refresh);
+        assert_eq!(rows(&app), ["5"]);
+    }
+
+    #[test]
+    fn filters_with_a_comment_or_their_own_order_still_page() {
+        let mut app = browsing(&BIG, "big");
+        for f in ["id > 0 -- all", "id > 0 ORDER BY id DESC"] {
+            send(&mut app, Msg::TableFilter(f.into()));
+            send(&mut app, Msg::ApplyFilter);
+            assert_eq!(rows(&app).len(), 200, "{f}");
+            scroll_down(&mut app);
+            scroll_down(&mut app);
+            let unique: BTreeSet<String> = rows(&app).into_iter().collect();
+            assert_eq!((rows(&app).len(), unique.len()), (450, 450), "{f}");
+        }
+        assert_eq!(rows(&app)[0], "450");
+    }
+
+    #[test]
+    fn a_disconnected_tab_keeps_its_rows() {
+        let mut app = browsing(&BIG, "big");
+        send(&mut app, Msg::DisconnectNow("m".into()));
+        send(&mut app, Msg::SortCycle(0));
+        send(&mut app, Msg::Refresh);
+        assert_eq!((rows(&app).len(), app.active_tab().running), (200, false));
+    }
+
+    #[test]
+    fn a_renamed_key_is_read_again_after_a_schema_refresh() {
+        let mut app = browsing(&BIG, "big");
+        with_conn(&app.sessions[0].conn, |c| c.execute("ALTER TABLE big RENAME COLUMN id TO big_id", 1)).unwrap();
+        send(&mut app, Msg::RefreshConn("m".into()));
+        send(&mut app, Msg::Refresh);
+        let t = app.active_tab();
+        assert_eq!((rows(&app).len(), t.hold, t.browse.order[0].0.as_str()), (200, false, "big_id"));
+        // A new filter given while the columns are read again wins over keeping the old rows.
+        app.sessions[0].cols.clear();
+        let refresh = app.update(Msg::Refresh);
+        send(&mut app, Msg::TableFilter("big_id = 7".into()));
+        send(&mut app, Msg::ApplyFilter);
+        finish(&mut app, refresh);
+        assert_eq!(rows(&app), ["7"]);
+    }
+
+    #[test]
+    fn scrolling_does_not_open_a_transaction() {
+        let mut app = browsing(&BIG, "big");
+        app.sessions[0].manual = true;
+        scroll_down(&mut app);
+        assert!(rows(&app).len() == 400 && !app.sessions[0].pending);
+        send(&mut app, Msg::Refresh); // asked for: opens one, as any statement does
+        assert!(app.sessions[0].pending);
+    }
+
+    #[test]
+    fn foreign_keys_are_read_after_the_first_rows() {
+        let mut app = browsing(&BIG, "big");
+        app.sessions[0].fks = None;
+        app.sessions[0].cols.clear();
+        let open = app.update(Msg::OpenTable("m".into(), "big".into()));
+        assert!(app.sessions[0].fks.is_none());
+        finish(&mut app, open);
+        assert!(rows(&app).len() == 200 && app.sessions[0].fks.is_some());
+    }
+
+    #[test]
+    fn a_missing_table_shows_its_error() {
+        let app = browsing(&[], "nope");
+        let t = app.active_tab();
+        assert!(matches!(t.result, Some(Err(_))) && !t.running);
     }
 }

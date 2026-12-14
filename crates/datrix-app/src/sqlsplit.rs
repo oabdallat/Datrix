@@ -153,6 +153,11 @@ pub fn replayable(sql: &str) -> bool {
     }
 }
 
+/// Whether `sql` has an `ORDER BY` (also one inside a subquery) outside strings and comments.
+pub fn has_order_by(sql: &str) -> bool {
+    code_words(sql).windows(2).any(|w| w[0] == "order" && w[1] == "by")
+}
+
 /// Byte ranges of the non-empty statements (no trailing `;`, no surrounding whitespace).
 pub fn statements(sql: &str) -> Vec<(usize, usize)> {
     let b = sql.as_bytes();

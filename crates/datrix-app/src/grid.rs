@@ -67,8 +67,6 @@ pub struct Hooks<'a, M> {
     pub on_sort: Option<&'a dyn Fn(usize) -> M>,
     /// Active sort (column, descending).
     pub order: Option<(&'a str, bool)>,
-    /// Rows before the first one shown (a later page of a table): row numbers continue from here.
-    pub row_base: usize,
 }
 
 /// A loaded value as the grid shows it: PostgreSQL sends booleans as t / f, which read as true / false.
@@ -156,7 +154,7 @@ pub fn view<'a, M: Clone + 'static>(
     for (n, r) in rs.rows[first.min(last)..last].iter().enumerate() {
         let idx = first + n;
         let in_span = |c: usize| hooks.span.is_some_and(|(r0, c0, r1, c1)| (r0..=r1).contains(&idx) && (c0..=c1).contains(&c));
-        let gutter = container(text((hooks.row_base + idx + 1).to_string()).size(11).font(th::mono()).style(th::t_faint))
+        let gutter = container(text((idx + 1).to_string()).size(11).font(th::mono()).style(th::t_faint))
             .width(GUTTER_W)
             .height(ROW_H - 1.0)
             .padding([0, 8])
