@@ -38,33 +38,7 @@ impl App {
                     Msg::Menu(MenuMsg::Ask(format!("Delete the folder '{p}'? Its connections and subfolders move up one level."), "Delete folder", Box::new(Msg::Sidebar(SidebarMsg::DeleteFolder(p.clone()))))),
                 ),
             ],
-            Target::Conn(n) => {
-                let mut v = Vec::new();
-                if self.session(n).is_some() {
-                    v.extend(self.work_items(n));
-                    if !self.console(n) {
-                        v.extend(self.create_menu(n, "", admin_sql::create_on_connection(self.flavor(n))));
-                    }
-                    v.push(Mi::Sep);
-                    v.push(self.refresh_item(n));
-                    if !self.console(n) {
-                        v.push(self.system_item());
-                    }
-                    v.push(Mi::Sep);
-                    v.push(item(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(n.clone()))));
-                } else {
-                    v.push(item(Ico::Plug, "Connect", Msg::Sessions(SessionsMsg::Connect(n.clone()))));
-                }
-                v.push(Mi::Sep);
-                v.push(item(Ico::Edit, "Edit connection", Msg::Connections(ConnectionsMsg::EditConn(n.clone()))));
-                v.push(Mi::Sep);
-                v.push(danger(
-                    Ico::Trash,
-                    "Delete connection",
-                    Msg::Menu(MenuMsg::Ask(format!("Delete the connection '{n}'? Its saved password is removed too."), "Delete connection", Box::new(Msg::Connections(ConnectionsMsg::DeleteConn(n.clone()))))),
-                ));
-                v
-            }
+            Target::Conn(n) => self.connection_menu(n),
             Target::Export => {
                 let mut v = exports(|v| Msg::Transfer(TransferMsg::Export(v)));
                 if self.active_tab().table.is_some() {
@@ -74,57 +48,8 @@ impl App {
                 v
             }
             Target::Cell(r, c) => self.cell_menu(*r, *c),
-            Target::Column(c) => {
-                let t = self.active_tab();
-                let info = t.table.as_ref().zip(t.session.as_deref().and_then(|s| self.session(s))).and_then(|(tb, s)| s.cols.get(tb)).and_then(|v| v.iter().find(|x| &x.name == c));
-                let mut v = vec![Mi::Info(format!("Column  {c}"))];
-                if let Some(i) = info {
-                    v.push(Mi::Info(format!("Type  {}", i.data_type)));
-                    v.push(Mi::Info(format!("Key  {}", if i.primary_key { "PK" } else { "-" })));
-                    v.push(Mi::Info(format!("Nullable  {}", if i.nullable { "yes" } else { "no" })));
-                }
-                v.push(Mi::Sep);
-                v.push(item(Ico::Copy, "Copy name", Msg::CopyText(c.clone())));
-                if t.table.is_some() {
-                    let cur = t.order.as_ref().filter(|(o, _)| o == c).map(|(_, d)| *d);
-                    v.push(Mi::Sep);
-                    v.push(item(Ico::Down, if cur == Some(false) { "Sort ascending (on)" } else { "Sort ascending" }, Msg::Results(ResultsMsg::OrderBy(c.clone(), Some(false)))));
-                    v.push(item(Ico::Down, if cur == Some(true) { "Sort descending (on)" } else { "Sort descending" }, Msg::Results(ResultsMsg::OrderBy(c.clone(), Some(true)))));
-                    if t.order.is_some() {
-                        v.push(item(Ico::Close, "Clear sort", Msg::Results(ResultsMsg::OrderBy(c.clone(), None))));
-                    }
-                }
-                v
-            }
-            Target::Key(s, key) => {
-                let Some((idx, o)) = self.session(s).and_then(|x| x.objects.iter().enumerate().find(|(_, o)| o.kind == "key" && &o.name == key)) else { return vec![] };
-                let (name, kind) = (o.name.clone(), key_commands::kind_of(&o.detail));
-                let k = key_commands::key_arg(&o.ddl).map_or_else(|| datrix_core::redis_quote(name.as_bytes()), str::to_string);
-                let cmd = |a: KeyAction| key_commands::command(a, &k, kind);
-                let open = |a: KeyAction| Msg::Objects(ObjectsMsg::Script(s.clone(), format!("{} {name}", a.label(kind)), cmd(a)));
-                let mut v = vec![
-                    item(Ico::Eye, "Show value", Msg::Objects(ObjectsMsg::OpenObject(s.clone(), idx))),
-                    item(Ico::Edit, KeyAction::Add.label(kind), open(KeyAction::Add)),
-                    Mi::Sep,
-                    item(Ico::Clock, KeyAction::SetTtl.label(kind), open(KeyAction::SetTtl)),
-                ];
-                // The driver adds "· <ttl>" only to keys that expire.
-                if o.detail.contains('\u{b7}') {
-                    v.push(item(Ico::Clock, KeyAction::RemoveTtl.label(kind), Msg::Objects(ObjectsMsg::KeyRun(s.clone(), cmd(KeyAction::RemoveTtl)))));
-                }
-                v.extend([
-                    item(Ico::Edit, KeyAction::Rename.label(kind), open(KeyAction::Rename)),
-                    Mi::Sep,
-                    item(Ico::Copy, "Copy name", Msg::CopyText(name.clone())),
-                    Mi::Sep,
-                    danger(
-                        Ico::Trash,
-                        KeyAction::Delete.label(kind),
-                        Msg::Menu(MenuMsg::Ask(format!("Delete the key '{name}'? This cannot be undone."), "Delete key", Box::new(Msg::Objects(ObjectsMsg::KeyRun(s.clone(), cmd(KeyAction::Delete)))))),
-                    ),
-                ]);
-                v
-            }
+            Target::Column(c) => self.column_header_menu(c),
+            Target::Key(s, key) => self.key_menu(s, key),
             Target::KeyGroup(s, prefix, n) => {
                 let mut v = vec![item(Ico::Plus, "New key here", Msg::Objects(ObjectsMsg::Script(s.clone(), "New key".into(), key_commands::new_key(prefix))))];
                 v.push(item(Ico::Refresh, "Refresh keys", Msg::Sessions(SessionsMsg::RefreshConn(s.clone()))));
@@ -145,24 +70,7 @@ impl App {
                     self.change_items(s, &o),
                 ])
             }
-            Target::Group(s, kind, schema) => {
-                let make = match kind {
-                    tree::Kind::Table => Some(Admin::Table),
-                    tree::Kind::View => Some(Admin::View),
-                    tree::Kind::Sequence => Some(Admin::Sequence),
-                    tree::Kind::Schema => Some(Admin::Schema),
-                    tree::Kind::Database => Some(Admin::Database),
-                    tree::Kind::Role | tree::Kind::User | tree::Kind::Login => Some(Admin::User),
-                    tree::Kind::Extension => Some(Admin::Extension),
-                    _ => None,
-                }
-                .filter(|a| !self.console(s) && admin_sql::create_on_connection(self.flavor(s)).contains(a));
-                let mut last = vec![self.refresh_item(s)];
-                if matches!(kind, tree::Kind::Schema | tree::Kind::Database) && !self.console(s) {
-                    last.push(self.system_item());
-                }
-                groups(vec![make.map(|a| self.create_item(s, schema, a, format!("Create {}...", a.label().to_lowercase()))).into_iter().collect(), last])
-            }
+            Target::Group(s, kind, schema) => self.group_menu(s, *kind, schema),
             // Looked up again by value: a sidebar refresh under an open menu may have moved or dropped it.
             Target::Object(s, o) => match self.session(s).and_then(|x| x.objects.iter().position(|y| y == o)) {
                 Some(idx) if o.kind == "database" => self.database_menu(s, o, idx),
@@ -170,6 +78,109 @@ impl App {
                 None => vec![self.refresh_item(s)],
             },
         }
+    }
+
+    fn connection_menu(&self, n: &str) -> Vec<Mi> {
+        let mut v = Vec::new();
+        if self.session(n).is_some() {
+            v.extend(self.work_items(n));
+            if !self.console(n) {
+                v.extend(self.create_menu(n, "", admin_sql::create_on_connection(self.flavor(n))));
+            }
+            v.push(Mi::Sep);
+            v.push(self.refresh_item(n));
+            if !self.console(n) {
+                v.push(self.system_item());
+            }
+            v.push(Mi::Sep);
+            v.push(item(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(n.to_string()))));
+        } else {
+            v.push(item(Ico::Plug, "Connect", Msg::Sessions(SessionsMsg::Connect(n.to_string()))));
+        }
+        v.push(Mi::Sep);
+        v.push(item(Ico::Edit, "Edit connection", Msg::Connections(ConnectionsMsg::EditConn(n.to_string()))));
+        v.push(Mi::Sep);
+        v.push(danger(
+            Ico::Trash,
+            "Delete connection",
+            Msg::Menu(MenuMsg::Ask(format!("Delete the connection '{n}'? Its saved password is removed too."), "Delete connection", Box::new(Msg::Connections(ConnectionsMsg::DeleteConn(n.to_string()))))),
+        ));
+        v
+    }
+
+    /// A column header of the grid.
+    fn column_header_menu(&self, c: &str) -> Vec<Mi> {
+        let t = self.active_tab();
+        let info = t.table.as_ref().zip(t.session.as_deref().and_then(|s| self.session(s))).and_then(|(tb, s)| s.cols.get(tb)).and_then(|v| v.iter().find(|x| x.name == c));
+        let mut v = vec![Mi::Info(format!("Column  {c}"))];
+        if let Some(i) = info {
+            v.push(Mi::Info(format!("Type  {}", i.data_type)));
+            v.push(Mi::Info(format!("Key  {}", if i.primary_key { "PK" } else { "-" })));
+            v.push(Mi::Info(format!("Nullable  {}", if i.nullable { "yes" } else { "no" })));
+        }
+        v.push(Mi::Sep);
+        v.push(item(Ico::Copy, "Copy name", Msg::CopyText(c.to_string())));
+        if t.table.is_some() {
+            let cur = t.order.as_ref().filter(|(o, _)| o == c).map(|(_, d)| *d);
+            v.push(Mi::Sep);
+            v.push(item(Ico::Down, if cur == Some(false) { "Sort ascending (on)" } else { "Sort ascending" }, Msg::Results(ResultsMsg::OrderBy(c.to_string(), Some(false)))));
+            v.push(item(Ico::Down, if cur == Some(true) { "Sort descending (on)" } else { "Sort descending" }, Msg::Results(ResultsMsg::OrderBy(c.to_string(), Some(true)))));
+            if t.order.is_some() {
+                v.push(item(Ico::Close, "Clear sort", Msg::Results(ResultsMsg::OrderBy(c.to_string(), None))));
+            }
+        }
+        v
+    }
+
+    /// A Redis / Valkey key.
+    fn key_menu(&self, s: &str, key: &str) -> Vec<Mi> {
+        let Some((idx, o)) = self.session(s).and_then(|x| x.objects.iter().enumerate().find(|(_, o)| o.kind == "key" && o.name == key)) else { return vec![] };
+        let (name, kind) = (o.name.clone(), key_commands::kind_of(&o.detail));
+        let k = key_commands::key_arg(&o.ddl).map_or_else(|| datrix_core::redis_quote(name.as_bytes()), str::to_string);
+        let cmd = |a: KeyAction| key_commands::command(a, &k, kind);
+        let open = |a: KeyAction| Msg::Objects(ObjectsMsg::Script(s.to_string(), format!("{} {name}", a.label(kind)), cmd(a)));
+        let mut v = vec![
+            item(Ico::Eye, "Show value", Msg::Objects(ObjectsMsg::OpenObject(s.to_string(), idx))),
+            item(Ico::Edit, KeyAction::Add.label(kind), open(KeyAction::Add)),
+            Mi::Sep,
+            item(Ico::Clock, KeyAction::SetTtl.label(kind), open(KeyAction::SetTtl)),
+        ];
+        // The driver adds "· <ttl>" only to keys that expire.
+        if o.detail.contains('\u{b7}') {
+            v.push(item(Ico::Clock, KeyAction::RemoveTtl.label(kind), Msg::Objects(ObjectsMsg::KeyRun(s.to_string(), cmd(KeyAction::RemoveTtl)))));
+        }
+        v.extend([
+            item(Ico::Edit, KeyAction::Rename.label(kind), open(KeyAction::Rename)),
+            Mi::Sep,
+            item(Ico::Copy, "Copy name", Msg::CopyText(name.clone())),
+            Mi::Sep,
+            danger(
+                Ico::Trash,
+                KeyAction::Delete.label(kind),
+                Msg::Menu(MenuMsg::Ask(format!("Delete the key '{name}'? This cannot be undone."), "Delete key", Box::new(Msg::Objects(ObjectsMsg::KeyRun(s.to_string(), cmd(KeyAction::Delete)))))),
+            ),
+        ]);
+        v
+    }
+
+    /// A heading of the tree (Tables, Views, Roles...).
+    fn group_menu(&self, s: &str, kind: tree::Kind, schema: &str) -> Vec<Mi> {
+        let make = match kind {
+            tree::Kind::Table => Some(Admin::Table),
+            tree::Kind::View => Some(Admin::View),
+            tree::Kind::Sequence => Some(Admin::Sequence),
+            tree::Kind::Schema => Some(Admin::Schema),
+            tree::Kind::Database => Some(Admin::Database),
+            tree::Kind::Role | tree::Kind::User | tree::Kind::Login => Some(Admin::User),
+            tree::Kind::Extension => Some(Admin::Extension),
+            _ => None,
+        }
+        .filter(|a| !self.console(s) && admin_sql::create_on_connection(self.flavor(s)).contains(a));
+        let mut last = vec![self.refresh_item(s)];
+        if matches!(kind, tree::Kind::Schema | tree::Kind::Database) && !self.console(s) {
+            last.push(self.system_item());
+        }
+        groups(vec![make.map(|a| self.create_item(s, schema, a, format!("Create {}...", a.label().to_lowercase()))).into_iter().collect(), last])
     }
 
     /// Redis and Elasticsearch: commands instead of SQL, no tables to create or diagram.

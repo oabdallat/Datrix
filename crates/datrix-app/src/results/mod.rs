@@ -3,7 +3,7 @@
 mod browse;
 pub(crate) mod edits;
 pub(crate) mod grid;
-mod import;
+pub(crate) mod import;
 mod panels;
 mod rows;
 mod select;

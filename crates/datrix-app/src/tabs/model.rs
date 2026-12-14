@@ -95,6 +95,11 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    /// A table tab on its Structure page: columns instead of rows, so the row actions do not apply.
+    pub(crate) fn shows_structure(&self) -> bool {
+        self.table.is_some() && self.view == TableView::Structure
+    }
+
     /// A table tab that still waits for the column list before its first rows are read.
     pub(crate) fn awaits_columns(&self) -> bool {
         self.table.is_some() && self.running && self.stop.is_none()
@@ -108,6 +113,19 @@ impl Tab {
     /// Less than one screen of loaded rows is left below the visible ones.
     pub(crate) fn near_end(&self) -> bool {
         matches!(&self.result, Some(Ok(rs)) if rs.rows.len() as f32 * grid::ROW_H - (self.scroll_y + self.view_h) < self.view_h)
+    }
+
+    pub(crate) fn row_count(&self) -> usize {
+        match &self.result {
+            Some(Ok(rs)) => rs.rows.len(),
+            _ => 0,
+        }
+    }
+
+    /// Forgets the statements of a script that have not run yet.
+    pub(crate) fn end_script(&mut self) {
+        self.queue.clear();
+        self.script = None;
     }
 
     /// The selected block as (first row, first col, last row, last col).

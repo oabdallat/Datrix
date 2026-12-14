@@ -3,8 +3,12 @@
 use crate::app::{App, Msg};
 use crate::results::transfer::TransferMsg;
 use crate::sessions::{blocking, with_conn};
+use crate::theme as th;
+use crate::theme::txt as text;
+use crate::widgets::{El, btn};
 use datrix_application::commands::import_csv;
-use iced::Task;
+use iced::widget::{container, row};
+use iced::{Center, Fill, Task};
 use std::sync::Arc;
 
 impl App {
@@ -85,4 +89,20 @@ impl App {
             }
         }
     }
+}
+
+/// Asks before a parsed CSV file is written.
+pub(crate) fn import_bar<'a>(p: &'a import_csv::Parsed, table: &'a str) -> El<'a> {
+    container(
+        row![
+            text(format!("Import {} rows into {table} ({})? Empty fields become NULL.", p.rows.len(), p.columns.join(", "))).size(12.5).width(Fill),
+            btn("Import", Some(Msg::Transfer(TransferMsg::DoImport)), th::primary),
+            btn("Cancel", Some(Msg::Transfer(TransferMsg::CancelImport)), th::subtle),
+        ]
+        .spacing(8)
+        .align_y(Center),
+    )
+    .padding(10)
+    .style(th::chrome)
+    .into()
 }
