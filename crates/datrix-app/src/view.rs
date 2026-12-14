@@ -80,6 +80,8 @@ pub(crate) const INSERT_FIRST: &str = "datrix-insert-first";
 
 /// The SQL editor, focused when a query tab opens.
 pub(crate) const EDITOR_ID: &str = "datrix-sql-editor";
+pub(crate) const TABS_ID: &str = "datrix-tab-strip";
+pub(crate) const TAB_ON_ID: &str = "datrix-tab-on";
 
 fn focused(kp: &text_editor::KeyPress) -> bool {
     matches!(kp.status, text_editor::Status::Focused { .. })
@@ -127,7 +129,7 @@ fn dialog<'a>(head: impl Into<El<'a>>, sub: Option<El<'a>>, body: impl Into<El<'
         card = card.push(container(s).padding([0, 16]).width(Fill).height(34)).push(th::hline());
     }
     let card = container(card.push(scroll).push(th::hline()).push(foot)).width(Fill).max_width(width).style(th::dialog);
-    mouse_area(container(card).center(Fill).padding(24).style(th::scrim)).on_press(Msg::Noop).into()
+    mouse_area(container(card).center(Fill).padding(24).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).into()
 }
 
 /// Dialog title: "New connection" 13/600 plus a muted step note.
@@ -1444,22 +1446,25 @@ impl App {
             .max_width(840)
             .max_height(580)
             .style(th::dialog);
-        mouse_area(container(card).center(Fill).padding(16).style(th::scrim)).on_press(Msg::Noop).into()
+        mouse_area(container(card).center(Fill).padding(16).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).into()
     }
 
     /// One tab cell: 2px accent line on top when active, a type marker, the name, then a close button.
     fn strip_tab<'a>(&self, marker: El<'a>, title: String, on: bool, select: Option<Msg>, close: Msg) -> El<'a> {
         let title: String = if title.chars().count() > 24 { format!("{}...", title.chars().take(24).collect::<String>()) } else { title };
         let label = button(row![marker, text(title).size(12.5)].spacing(7).align_y(Center)).on_press_maybe(select).padding(Padding { top: 0.0, right: 4.0, bottom: 0.0, left: 12.0 }).style(th::tab_btn(on));
-        let x = button(container(icon(Ico::Close, 11.0, Tone::Faint)).center(18)).on_press(close).padding(0).style(th::ghost);
+        let x = button(container(icon(Ico::Close, 11.0, Tone::Faint)).center(18)).on_press(close.clone()).padding(0).style(th::ghost);
         let inner = container(row![label, x].spacing(2).align_y(Center))
             .height(32)
             .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 })
             .align_y(Center)
             .style(th::tab_cell(on, false));
         // The 2px accent line is the outer container's colour showing through its top padding.
-        let outer = container(inner).padding(Padding { top: 2.0, right: 0.0, bottom: 0.0, left: 0.0 }).style(th::accent_band(on));
-        row![outer, th::vline()].into()
+        let mut outer = container(inner).padding(Padding { top: 2.0, right: 0.0, bottom: 0.0, left: 0.0 }).style(th::accent_band(on));
+        if on {
+            outer = outer.id(TAB_ON_ID);
+        }
+        row![mouse_area(outer).on_middle_press(close), th::vline()].into()
     }
 
     fn tab_strip(&self) -> El<'_> {
@@ -1482,7 +1487,11 @@ impl App {
         if self.can_new_query() {
             tabs = tabs.push(container(tip(button(container(icon(Ico::Plus, 14.0, Tone::Dim)).center(24)).on_press(Msg::NewTab).padding(0).style(th::ghost), "New query \u{b7} Ctrl+T")).padding([0, 6]));
         }
-        container(tabs).height(th::TAB_H).width(Fill).style(th::strip).align_y(Center).into()
+        let bar = scrollable::Scrollbar::new().width(3).scroller_width(3);
+        let tabs = scrollable(tabs).id(TABS_ID).direction(scrollable::Direction::Horizontal(bar)).style(th::scroll).width(Fill);
+        // The scrollable ignores a plain wheel turn, so a layer above it takes every wheel event; clicks pass through.
+        let wheel = mouse_area(Space::new().width(Fill).height(Fill)).on_scroll(Msg::TabWheel);
+        container(iced::widget::stack![tabs, wheel]).height(th::TAB_H).width(Fill).style(th::strip).align_y(Center).into()
     }
 
     pub(crate) fn view(&self) -> El<'_> {
