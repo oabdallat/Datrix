@@ -3,7 +3,7 @@
 use crate::icons::{icon, Ico, Tone};
 use crate::theme as th;
 use crate::*;
-use datrix_application::queries::admin_sql::{self, Admin};
+use datrix_application::queries::admin_sql::{self, Admin, ColumnOp};
 use datrix_application::queries::generate_sql::Kind;
 use crate::theme::txt as text;
 use iced::widget::column;
@@ -18,42 +18,62 @@ const ROW_H: f32 = 26.0;
 const SEP_H: f32 = 12.0;
 
 enum Mi {
-    Item(Ico, &'static str, Msg, bool),
+    Item(Ico, String, Msg, bool),
     /// A row that opens a submenu to its right.
     Sub(Ico, &'static str, Vec<Mi>),
     Sep,
-    /// An item whose label is built at run time (table names).
-    Dyn(Ico, String, Msg),
     /// A line of read-only text.
     Info(String),
 }
 
-fn item(i: Ico, label: &'static str, m: Msg) -> Mi {
-    Mi::Item(i, label, m, false)
+fn item(i: Ico, label: impl Into<String>, m: Msg) -> Mi {
+    Mi::Item(i, label.into(), m, false)
 }
 
-fn danger(i: Ico, label: &'static str, m: Msg) -> Mi {
-    Mi::Item(i, label, m, true)
+fn danger(i: Ico, label: impl Into<String>, m: Msg) -> Mi {
+    Mi::Item(i, label.into(), m, true)
 }
 
-/// "New > Connection | Folder", shared by the folder and blank-area menus.
-fn new_menu(folder: &str) -> Mi {
-    Mi::Sub(
-        Ico::Plus,
-        "New",
-        vec![
-            item(Ico::Database, "Connection", Msg::NewConnIn(folder.to_string())),
-            item(Ico::FolderPlus, "Folder", Msg::NewFolder(folder.to_string())),
-        ],
-    )
+/// Joins the non-empty groups with separators, so a group that does not apply leaves no stray line.
+fn groups(v: Vec<Vec<Mi>>) -> Vec<Mi> {
+    let mut out = vec![];
+    for g in v.into_iter().filter(|g| !g.is_empty()) {
+        if !out.is_empty() {
+            out.push(Mi::Sep);
+        }
+        out.extend(g);
+    }
+    out
+}
+
+fn sub(i: Ico, label: &'static str, v: Vec<Mi>) -> Option<Mi> {
+    (!v.is_empty()).then_some(Mi::Sub(i, label, v))
+}
+
+fn exports(f: impl Fn(Fmt) -> Msg) -> Vec<Mi> {
+    [("CSV (.csv)", Fmt::Csv), ("JSON (.json)", Fmt::Json), ("Tab separated (.tsv)", Fmt::Tsv), ("SQL INSERT (.sql)", Fmt::Sql), ("Markdown (.md)", Fmt::Markdown)]
+        .into_iter()
+        .map(|(l, fmt)| item(Ico::Export, l, f(fmt)))
+        .collect()
+}
+
+/// Name a table-like object is opened by: the table list leaves `public` off.
+fn table_name(o: &DbObject) -> String {
+    if matches!(o.schema.as_str(), "" | "public") { o.name.clone() } else { format!("{}.{}", o.schema, o.name) }
 }
 
 impl App {
     fn menu_items(&self, t: &Target) -> Vec<Mi> {
         match t {
-            Target::Blank => vec![new_menu("")],
+            Target::Blank => vec![
+                item(Ico::Plus, "New connection", Msg::NewConn),
+                item(Ico::FolderPlus, "New folder", Msg::NewFolder(String::new())),
+                Mi::Sep,
+                self.system_item(),
+            ],
             Target::Folder(p) => vec![
-                new_menu(p),
+                item(Ico::Plus, "New connection here", Msg::NewConnIn(p.clone())),
+                item(Ico::FolderPlus, "New subfolder", Msg::NewFolder(p.clone())),
                 Mi::Sep,
                 item(Ico::Edit, "Rename", Msg::RenameFolder(p.clone())),
                 Mi::Sep,
@@ -66,20 +86,14 @@ impl App {
             Target::Conn(n) => {
                 let mut v = Vec::new();
                 if self.session(n).is_some() {
-                    let fl = self.flavor(n);
-                    // Consoles (Redis, Elasticsearch) have no tables to diagram or SQL DDL to generate.
-                    if matches!(fl, "redis" | "elastic") {
-                        v.push(item(Ico::Script, "New console", Msg::NewScript(n.clone())));
-                    } else {
-                        v.push(item(Ico::Script, "New SQL script", Msg::NewScript(n.clone())));
-                        v.push(item(Ico::Er, "ER diagram", Msg::ShowEr(n.clone())));
-                        v.push(Mi::Sub(Ico::Plus, "Create", admin_sql::create_on_connection(fl).into_iter().map(|a| item(Ico::Script, a.label(), Msg::AdminSql(n.clone(), String::new(), a))).collect()));
+                    v.extend(self.work_items(n));
+                    if !self.console(n) {
+                        v.extend(self.create_menu(n, "", admin_sql::create_on_connection(self.flavor(n))));
                     }
-                    if matches!(fl, "redis" | "elastic") {
-                        v.push(item(Ico::Refresh, "Refresh", Msg::RefreshConn(n.clone())));
-                    } else {
-                        v.push(item(Ico::Refresh, "Refresh tables", Msg::RefreshConn(n.clone())));
-                        v.push(item(Ico::Eye, if self.show_system { "Hide system objects" } else { "Show system objects" }, Msg::ToggleSystem));
+                    v.push(Mi::Sep);
+                    v.push(self.refresh_item(n));
+                    if !self.console(n) {
+                        v.push(self.system_item());
                     }
                     v.push(Mi::Sep);
                     v.push(item(Ico::Unplug, "Disconnect", Msg::Disconnect(n.clone())));
@@ -97,26 +111,10 @@ impl App {
                 v
             }
             Target::Export => {
-                let mut v = vec![
-                    item(Ico::Export, "CSV (.csv)", Msg::Export(Fmt::Csv)),
-                    item(Ico::Export, "JSON (.json)", Msg::Export(Fmt::Json)),
-                    item(Ico::Export, "Tab separated (.tsv)", Msg::Export(Fmt::Tsv)),
-                    item(Ico::Export, "SQL INSERT statements (.sql)", Msg::Export(Fmt::Sql)),
-                    item(Ico::Export, "Markdown table (.md)", Msg::Export(Fmt::Markdown)),
-                ];
+                let mut v = exports(Msg::Export);
                 if self.active_tab().table.is_some() {
                     v.push(Mi::Sep);
-                    v.push(Mi::Sub(
-                        Ico::Database,
-                        "Every row of the table",
-                        vec![
-                            item(Ico::Export, "CSV (.csv)", Msg::ExportAll(Fmt::Csv)),
-                            item(Ico::Export, "JSON (.json)", Msg::ExportAll(Fmt::Json)),
-                            item(Ico::Export, "Tab separated (.tsv)", Msg::ExportAll(Fmt::Tsv)),
-                            item(Ico::Export, "SQL INSERT (.sql)", Msg::ExportAll(Fmt::Sql)),
-                            item(Ico::Export, "Markdown (.md)", Msg::ExportAll(Fmt::Markdown)),
-                        ],
-                    ));
+                    v.push(Mi::Sub(Ico::Database, "Every row of the table", exports(Msg::ExportAll)));
                 }
                 v
             }
@@ -148,7 +146,7 @@ impl App {
                 let (name, kind) = (o.name.clone(), key_commands::kind_of(&o.detail));
                 let k = key_commands::key_arg(&o.ddl).map_or_else(|| datrix_core::redis_quote(name.as_bytes()), str::to_string);
                 let cmd = |a: KeyAction| key_commands::command(a, &k, kind);
-                let open = |a: KeyAction| Msg::KeyCmd(s.clone(), format!("{} {name}", a.label(kind)), cmd(a));
+                let open = |a: KeyAction| Msg::Script(s.clone(), format!("{} {name}", a.label(kind)), cmd(a));
                 let mut v = vec![
                     item(Ico::Eye, "Show value", Msg::OpenObject(s.clone(), idx)),
                     item(Ico::Edit, KeyAction::Add.label(kind), open(KeyAction::Add)),
@@ -173,7 +171,7 @@ impl App {
                 v
             }
             Target::KeyGroup(s, prefix, n) => {
-                let mut v = vec![item(Ico::Plus, "New key here", Msg::KeyCmd(s.clone(), "New key".into(), key_commands::new_key(prefix)))];
+                let mut v = vec![item(Ico::Plus, "New key here", Msg::Script(s.clone(), "New key".into(), key_commands::new_key(prefix)))];
                 v.push(item(Ico::Refresh, "Refresh keys", Msg::RefreshConn(s.clone())));
                 if !prefix.is_empty() {
                     v.push(Mi::Sep);
@@ -182,32 +180,188 @@ impl App {
                 }
                 v
             }
-            Target::Table(s, tb) => {
-                let g = |k| Msg::GenSql(s.clone(), tb.clone(), k);
-                let fl = self.flavor(s);
-                vec![
-                    item(Ico::Table, "View Data", Msg::OpenTable(s.clone(), tb.clone())),
-                    Mi::Sub(
-                        Ico::Script,
-                        "Generate SQL",
-                        vec![
-                            item(Ico::Script, "SELECT rows", g(Kind::Select)),
-                            item(Ico::Script, "SELECT columns", g(Kind::SelectColumns)),
-                            item(Ico::Script, "SELECT COUNT(*)", g(Kind::Count)),
-                            item(Ico::Script, "INSERT", g(Kind::Insert)),
-                            item(Ico::Script, "UPDATE", g(Kind::Update)),
-                            item(Ico::Script, "DELETE", g(Kind::Delete)),
-                            item(Ico::Script, "UPSERT", g(Kind::Upsert)),
-                            item(Ico::Script, "DDL", g(Kind::Ddl)),
-                        ],
-                    ),
-                    Mi::Sub(Ico::Plus, "Create", admin_sql::create_on_table(fl).into_iter().map(|a| item(Ico::Script, a.label(), Msg::AdminSql(s.clone(), tb.clone(), a))).collect()),
-                    Mi::Sub(Ico::Sliders, "Tools", admin_sql::tools_on_table(fl).into_iter().map(|a| if matches!(a, Admin::Drop | Admin::Truncate) { danger(Ico::Script, a.label(), Msg::AdminSql(s.clone(), tb.clone(), a)) } else { item(Ico::Script, a.label(), Msg::AdminSql(s.clone(), tb.clone(), a)) }).collect()),
-                    Mi::Sep,
-                    item(Ico::Copy, "Copy name", Msg::CopyText(tb.clone())),
-                ]
+            Target::Table(s, tb) => self.table_menu(s, tb),
+            Target::TreeColumn(s, tb, c) => self.tree_column_menu(s, tb, c),
+            Target::Schema(s, name) => {
+                let o = DbObject::new("schema", "", name, "", "");
+                groups(vec![
+                    self.work_items(s).into_iter().take(1).chain(self.create_menu(s, name, admin_sql::create_in_schema(self.flavor(s)))).collect(),
+                    vec![item(Ico::Copy, "Copy name", Msg::CopyText(name.clone())), self.refresh_item(s)],
+                    self.change_items(s, &o),
+                ])
             }
+            Target::Group(s, kind, schema) => {
+                let make = match kind {
+                    tree::Kind::Table => Some(Admin::Table),
+                    tree::Kind::View => Some(Admin::View),
+                    tree::Kind::Sequence => Some(Admin::Sequence),
+                    tree::Kind::Schema => Some(Admin::Schema),
+                    tree::Kind::Database => Some(Admin::Database),
+                    tree::Kind::Role | tree::Kind::User | tree::Kind::Login => Some(Admin::User),
+                    tree::Kind::Extension => Some(Admin::Extension),
+                    _ => None,
+                }
+                .filter(|a| !self.console(s) && admin_sql::create_on_connection(self.flavor(s)).contains(a));
+                let mut last = vec![self.refresh_item(s)];
+                if matches!(kind, tree::Kind::Schema | tree::Kind::Database) && !self.console(s) {
+                    last.push(self.system_item());
+                }
+                groups(vec![make.map(|a| self.create_item(s, schema, a, format!("Create {}...", a.label().to_lowercase()))).into_iter().collect(), last])
+            }
+            // Looked up again by value: a sidebar refresh under an open menu may have moved or dropped it.
+            Target::Object(s, o) => match self.session(s).and_then(|x| x.objects.iter().position(|y| y == o)) {
+                Some(idx) if o.kind == "database" => self.database_menu(s, o, idx),
+                Some(idx) => self.object_menu(s, o, idx),
+                None => vec![self.refresh_item(s)],
+            },
         }
+    }
+
+    /// Redis and Elasticsearch: commands instead of SQL, no tables to create or diagram.
+    fn console(&self, s: &str) -> bool {
+        matches!(self.flavor(s), "redis" | "elastic")
+    }
+
+    fn system_item(&self) -> Mi {
+        item(Ico::Eye, if self.show_system { "Hide system objects" } else { "Show system objects" }, Msg::ToggleSystem)
+    }
+
+    fn refresh_item(&self, s: &str) -> Mi {
+        item(Ico::Refresh, "Refresh", Msg::RefreshConn(s.to_string()))
+    }
+
+    /// What a connection or an open database starts with: an editor and its diagram.
+    fn work_items(&self, s: &str) -> Vec<Mi> {
+        if self.console(s) {
+            return vec![item(Ico::Script, "New console", Msg::NewScript(s.to_string()))];
+        }
+        vec![item(Ico::Script, "New SQL script", Msg::NewScript(s.to_string())), item(Ico::Er, "ER diagram", Msg::ShowEr(s.to_string()))]
+    }
+
+    fn create_item(&self, s: &str, schema: &str, a: Admin, label: String) -> Mi {
+        let sql = admin_sql::sql(a, self.flavor(s), self.dialect(s), schema, "");
+        item(Ico::Plus, label, Msg::Script(s.to_string(), format!("Create {}", a.label().to_lowercase()), sql))
+    }
+
+    fn create_menu(&self, s: &str, schema: &str, kinds: Vec<Admin>) -> Option<Mi> {
+        sub(Ico::Plus, "Create", kinds.into_iter().map(|a| self.create_item(s, schema, a, a.label().into())).collect())
+    }
+
+    /// Rename and Drop, for the kinds of object this database can do it to. Both open a script to review.
+    fn change_items(&self, s: &str, o: &DbObject) -> Vec<Mi> {
+        let (fl, d) = (self.flavor(s), self.dialect(s));
+        let script = |what: &str, sql: String| Msg::Script(s.to_string(), format!("{what} {}", o.name), sql);
+        let mut v = vec![];
+        if let Some(sql) = admin_sql::rename_sql(fl, d, o) {
+            v.push(item(Ico::Edit, "Rename...", script("Rename", sql)));
+        }
+        if o.kind == "table" {
+            v.push(danger(Ico::Trash, "Truncate...", script("Truncate", admin_sql::sql(Admin::Truncate, fl, d, "", &table_name(o)))));
+        }
+        if let Some((what, sql)) = admin_sql::drop_sql(fl, d, o) {
+            v.push(danger(Ico::Trash, format!("Drop {}...", what.to_lowercase()), script("Drop", sql)));
+        }
+        v
+    }
+
+    fn table_menu(&self, s: &str, tb: &str) -> Vec<Mi> {
+        let (fl, d) = (self.flavor(s), self.dialect(s));
+        let view = self.session(s).is_some_and(|x| x.tables.iter().any(|t| t.name == tb && t.is_view));
+        let (sess, table) = (s.to_string(), tb.to_string());
+        let o = admin_sql::relation(tb, view);
+        let gen_item = |label: &str, k| item(Ico::Script, label, Msg::GenSql(sess.clone(), table.clone(), k));
+        let mut sql = vec![gen_item("SELECT rows", Kind::Select), gen_item("SELECT columns", Kind::SelectColumns), gen_item("SELECT COUNT(*)", Kind::Count)];
+        if !view {
+            sql.extend([gen_item("INSERT", Kind::Insert), gen_item("UPDATE", Kind::Update), gen_item("DELETE", Kind::Delete), gen_item("UPSERT", Kind::Upsert)]);
+        }
+        let mut code = vec![Mi::Sub(Ico::Script, "Generate SQL", sql)];
+        // A view whose text the database does not give out has nothing to show; a table is rebuilt from its columns.
+        if !view || admin_sql::source_query(fl, d, &o).is_some() {
+            code.push(item(Ico::Info, "Show DDL", Msg::ShowDdl(sess.clone(), table.clone(), view)));
+        }
+        let mut data = vec![];
+        if !view {
+            let admin = |a: Admin| item(Ico::Script, a.label(), Msg::Script(sess.clone(), format!("{} {table}", a.label()), admin_sql::sql(a, fl, d, &o.schema, tb)));
+            data.extend(sub(Ico::Plus, "Create", admin_sql::create_on_table(fl).into_iter().map(admin).collect()));
+            data.extend(sub(Ico::Sliders, "Maintenance", admin_sql::tools_on_table(fl).into_iter().map(admin).collect()));
+        }
+        data.push(Mi::Sub(Ico::Export, "Export data", exports(|f| Msg::ExportTable(sess.clone(), table.clone(), f))));
+        if !view {
+            data.push(item(Ico::Upload, "Import CSV...", Msg::ImportTable(sess.clone(), table.clone())));
+        }
+        groups(vec![
+            vec![
+                item(Ico::Table, "Open data", Msg::OpenTable(sess.clone(), table.clone())),
+                item(Ico::Index, "Open structure", Msg::OpenStructure(sess.clone(), table.clone())),
+            ],
+            code,
+            data,
+            vec![
+                item(Ico::Copy, "Copy name", Msg::CopyText(o.name.clone())),
+                item(Ico::Copy, "Copy quoted name", Msg::CopyText(admin_sql::quoted(d, &o))),
+                self.refresh_item(s),
+            ],
+            self.change_items(s, &o),
+        ])
+    }
+
+    /// A column listed under an unfolded table.
+    fn tree_column_menu(&self, s: &str, tb: &str, c: &str) -> Vec<Mi> {
+        let Some(x) = self.session(s) else { return vec![] };
+        let view = x.tables.iter().any(|t| t.name == tb && t.is_view);
+        let op = |what: &str, op| Msg::Script(s.to_string(), format!("{what} {c}"), admin_sql::column_sql(op, self.flavor(s), self.dialect(s), tb, c));
+        let mut v = vec![vec![item(Ico::Copy, "Copy name", Msg::CopyText(c.to_string()))]];
+        if !view {
+            v.push(vec![
+                item(Ico::Index, "Create index...", op("Index on", ColumnOp::Index)),
+                item(Ico::Edit, "Rename...", op("Rename", ColumnOp::Rename)),
+                danger(Ico::Trash, "Drop column...", op("Drop", ColumnOp::Drop)),
+            ]);
+        }
+        groups(v)
+    }
+
+    fn database_menu(&self, s: &str, o: &DbObject, idx: usize) -> Vec<Mi> {
+        // The database a connection is in belongs to its session; any other one gets a session of its own.
+        let current = o.detail.contains("current");
+        let own = if current { s.to_string() } else { format!("{s} / {}", o.name) };
+        let open = self.session(&own).is_some();
+        let mut first = vec![];
+        if open {
+            first = self.work_items(&own);
+            if !self.console(s) {
+                // Databases and users belong to the server: their Create sits on the connection.
+                let kinds = admin_sql::create_on_connection(self.flavor(s)).into_iter().filter(|a| !matches!(a, Admin::Database | Admin::User)).collect();
+                first.extend(self.create_menu(&own, "", kinds));
+            }
+        } else {
+            first.push(item(Ico::Plug, "Connect", Msg::OpenObject(s.to_string(), idx)));
+        }
+        let mut mid = vec![item(Ico::Copy, "Copy name", Msg::CopyText(o.name.clone())), self.refresh_item(if open { &own } else { s })];
+        if open && !current {
+            mid.push(item(Ico::Unplug, "Disconnect", Msg::Disconnect(own)));
+        }
+        groups(vec![first, mid, self.change_items(s, o)])
+    }
+
+    /// Sequences, routines, indexes, roles, tools... : everything in the tree that is not a table or a database.
+    fn object_menu(&self, s: &str, o: &DbObject, idx: usize) -> Vec<Mi> {
+        let mut first = vec![];
+        if matches!(o.kind.as_str(), "matview" | "foreigntable" | "externaltable" | "dictionary") {
+            first.push(item(Ico::Table, "Open data", Msg::OpenTable(s.to_string(), table_name(o))));
+        }
+        if !o.ddl.is_empty() {
+            let label = if runs_on_open(&o.kind) { "Open" } else { "Show definition" };
+            first.push(item(Ico::Eye, label, Msg::OpenObject(s.to_string(), idx)));
+        }
+        if let Some((label, sql)) = admin_sql::rebuild_sql(self.flavor(s), self.dialect(s), o) {
+            first.push(item(Ico::Zap, format!("{label}..."), Msg::Script(s.to_string(), format!("{label} {}", o.name), sql)));
+        }
+        let mut mid = vec![self.refresh_item(s)];
+        if !matches!(o.kind.as_str(), "tool" | "keypage") {
+            mid.insert(0, item(Ico::Copy, "Copy name", Msg::CopyText(o.name.clone())));
+        }
+        groups(vec![first, mid, self.change_items(s, o)])
     }
 
     /// One menu panel. With `main`, hovering a row opens (or closes) the submenu beside it.
@@ -216,19 +370,11 @@ impl App {
         for (idx, mi) in items.into_iter().enumerate() {
             match mi {
                 Mi::Item(i, label, msg, bad) => {
-                    let b = button(row![icon(i, 14.0, if bad { Tone::Danger } else { Tone::Dim }), text(label).size(12.5)].spacing(10).align_y(Center))
+                    let b = button(row![icon(i, 14.0, if bad { Tone::Danger } else { Tone::Dim }), text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)].spacing(10).align_y(Center))
                         .on_press(Msg::MenuPick(Box::new(msg)))
                         .padding([4, 10])
                         .width(Fill)
                         .style(th::menu_item(bad));
-                    col = col.push(if main { Element::from(mouse_area(b).on_enter(Msg::MenuSub(None))) } else { Element::from(b) });
-                }
-                Mi::Dyn(i, label, msg) => {
-                    let b = button(row![icon(i, 14.0, Tone::Dim), text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)].spacing(10).align_y(Center))
-                        .on_press(Msg::MenuPick(Box::new(msg)))
-                        .padding([4, 10])
-                        .width(Fill)
-                        .style(th::menu_item(false));
                     col = col.push(if main { Element::from(mouse_area(b).on_enter(Msg::MenuSub(None))) } else { Element::from(b) });
                 }
                 Mi::Sub(i, label, _) => {
@@ -282,8 +428,9 @@ impl App {
             let panel = self.menu_panel(inner, false, None, SUB_W);
             layers.push(container(panel).padding(Padding { top: sy, right: 0.0, bottom: 0.0, left: sx }).width(Fill).height(Fill).into());
         }
-        // Anywhere outside the menu closes it.
-        mouse_area(iced::widget::Stack::with_children(layers)).on_press(Msg::MenuPick(Box::new(Msg::Noop))).on_right_press(Msg::MenuPick(Box::new(Msg::Noop))).into()
+        // A click anywhere outside closes the menu. A right click passes through, so the row under it opens its own
+        // menu at once; where nothing takes it, the subscription closes this one.
+        mouse_area(iced::widget::Stack::with_children(layers)).on_press(Msg::MenuPick(Box::new(Msg::Noop))).into()
     }
 
     pub(crate) fn confirm_layer<'a>(&'a self, c: &'a Confirm) -> El<'a> {
@@ -338,14 +485,14 @@ impl App {
             let col = rs.columns.get(c).cloned().unwrap_or_default();
             if let Some(fks) = self.session(sess).and_then(|s| s.fks.as_ref()) {
                 if let Some(fk) = fks.iter().find(|k| &k.table == table && k.columns.contains(&col)) {
-                    v.push(Mi::Dyn(Ico::Right, format!("Go to {}", fk.ref_table), Msg::FollowFk(r, c)));
+                    v.push(item(Ico::Right, format!("Go to {}", fk.ref_table), Msg::FollowFk(r, c)));
                 }
                 let incoming: Vec<Mi> = fks
                     .iter()
                     .enumerate()
                     .filter(|(_, k)| &k.ref_table == table)
                     .take(12)
-                    .map(|(i, k)| Mi::Dyn(Ico::Table, format!("{} ({})", k.table, k.columns.join(", ")), Msg::FollowRef(r, i)))
+                    .map(|(i, k)| item(Ico::Table, format!("{} ({})", k.table, k.columns.join(", ")), Msg::FollowRef(r, i)))
                     .collect();
                 if !incoming.is_empty() {
                     v.push(Mi::Sub(Ico::Table, "Rows referencing this row", incoming));

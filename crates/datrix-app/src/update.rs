@@ -327,7 +327,7 @@ impl App {
             Msg::MenuOpen(t) => {
                 self.drag = None;
                 self.cursor = crate::cursor_now();
-                self.menu = Some(Menu { target: t, at: self.cursor, sub: None });
+                self.menu = Some(Menu { target: t, at: self.cursor, sub: None, row: self.hover.clone() });
                 Task::none()
             }
             Msg::MenuPick(m) => {
@@ -365,9 +365,9 @@ impl App {
                 Task::none()
             }
             Msg::RefreshConn(name) => self.refresh(&name),
-            Msg::KeyCmd(sess, title, cmd) => {
-                let id = self.add_tab(title, &cmd, Some(sess));
-                self.active = id;
+            Msg::Script(sess, title, text) => {
+                self.add_tab(title, &text, Some(sess));
+                self.status = "Nothing has run yet: review the text, then press Ctrl+Enter".into();
                 Task::none()
             }
             Msg::KeyRun(sess, cmd) => {
@@ -481,11 +481,37 @@ impl App {
                     }
                 }
             }
-            Msg::AdminSql(sess, table, what) => {
-                let sql = admin_sql::sql(what, self.flavor(&sess), self.dialect(&sess), &table);
-                let title = if table.is_empty() { format!("Create {}", what.label().to_lowercase()) } else { format!("{} {table}", what.label()) };
-                let id = self.add_tab(title, &sql, Some(sess));
-                self.active = id;
+            Msg::ShowDdl(sess, table, view) => {
+                let Some(sql) = admin_sql::source_query(self.flavor(&sess), self.dialect(&sess), &admin_sql::relation(&table, view)) else {
+                    return self.update(Msg::GenSql(sess, table, generate_sql::Kind::Ddl));
+                };
+                let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+                let name = table.clone();
+                let end = if self.dialect(&sess) == Dialect::Fetch { "\n" } else { ";\n" }; // Oracle and Db2 reject a final `;`
+                Task::perform(
+                    blocking(move || {
+                        let rs = with_conn(&conn, |c| c.execute(&sql, 1000))?;
+                        // MySQL answers in a "Create Table" / "Create View" column among others.
+                        let only = rs.columns.iter().position(|c| c.starts_with("Create "));
+                        let row = |r: &Vec<Value>| -> String {
+                            r.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)).filter_map(|(_, v)| if let Value::Text(t) = v { Some(t.as_str()) } else { None }).collect()
+                        };
+                        let parts: Vec<String> = rs.rows.iter().map(|r| row(r).trim().trim_end_matches(';').to_string()).filter(|t| !t.is_empty()).collect();
+                        if parts.is_empty() {
+                            return Err(format!("the database returned no definition for {name} (a privilege may be missing)"));
+                        }
+                        Ok(format!("{}{end}", parts.join(";\n\n")))
+                    }),
+                    move |r| Msg::DdlReady(sess.clone(), table.clone(), r),
+                )
+            }
+            Msg::DdlReady(sess, table, r) => {
+                match r {
+                    Ok(text) => {
+                        self.add_tab(format!("DDL {table}"), &text, Some(sess));
+                    }
+                    Err(e) => self.status = format!("Could not read the definition: {e}"),
+                }
                 Task::none()
             }
             Msg::SqlReady(sess, table, kind, r) => {
@@ -981,8 +1007,10 @@ impl App {
                 }
                 if self.tabs.is_empty() {
                     // Closing the last tab is allowed: show the empty state, keeping the connection for "New query".
+                    // That placeholder is not meant to be seen, so a page drawn over the tabs stays.
+                    let (er, plugins) = (self.er.take(), self.plugins.open);
                     self.add_tab("Query 1".into(), "", gone.session.clone());
-                    self.home = true;
+                    (self.er, self.plugins.open, self.home) = (er, plugins, true);
                 } else if self.active == id {
                     self.active = self.tabs[pos.min(self.tabs.len() - 1)].id;
                 }
@@ -1136,6 +1164,15 @@ impl App {
                     s.tables = tables;
                     s.objects = objects;
                     s.cols.clear();
+                    // Unfolded tables show their columns: read those again, and forget tables that are gone.
+                    let tables = &s.tables;
+                    s.open.retain(|t| tables.iter().any(|x| &x.name == t));
+                    let open = s.open.clone();
+                    let conn = s.conn.clone();
+                    return Task::batch(open.into_iter().map(|table| {
+                        let (conn, t, sess) = (conn.clone(), table.clone(), name.clone());
+                        Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t))), move |r| Msg::ColumnsLoaded(sess.clone(), table.clone(), r))
+                    }));
                 }
                 Task::none()
             }
@@ -1180,7 +1217,7 @@ impl App {
                 let id = self.add_tab(o.name.clone(), &o.ddl, Some(sess));
                 self.active = id;
                 // Tools and catalog entries are queries: show their result straight away.
-                if matches!(o.kind.as_str(), "tool" | "job" | "key" | "keypage" | "docindex" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace") {
+                if runs_on_open(&o.kind) {
                     return self.run_in_tab(id, o.ddl.clone());
                 }
                 Task::none()
@@ -1213,6 +1250,10 @@ impl App {
                 Task::batch(waiting.into_iter().map(|(id, keep)| self.read_table(id, keep)).collect::<Vec<_>>())
             }
             Msg::OpenTable(sess, table) => self.open_table(&sess, &table, ""),
+            Msg::OpenStructure(sess, table) => {
+                let load = self.open_table(&sess, &table, "");
+                Task::batch([load, self.update(Msg::TableView(TableView::Structure))])
+            }
             Msg::NewConn => {
                 self.plugins.open = false;
                 self.form = Some(Form {
@@ -1810,21 +1851,15 @@ impl App {
                     Ok(())
                 })
             }
+            Msg::ImportTable(sess, table) => {
+                let load = self.open_table(&sess, &table, "");
+                Task::batch([load, self.update(Msg::StartImport)])
+            }
             Msg::StartImport => {
                 let id = self.active;
                 let t = self.active_tab();
-                let names: Vec<String> = match (&t.table, &t.session) {
-                    (Some(tb), Some(se)) => self
-                        .session(se)
-                        .and_then(|s| s.cols.get(tb))
-                        .map(|c| c.iter().map(|c| c.name.clone()).collect())
-                        .unwrap_or_default(),
-                    _ => vec![],
-                };
-                if names.is_empty() {
-                    self.status = "Column list not loaded yet".into();
-                    return Task::none();
-                }
+                let (Some(table), Some(s)) = (t.table.clone(), t.session.as_deref().and_then(|s| self.session(s))) else { return Task::none() };
+                let (conn, known) = (s.conn.clone(), s.cols.get(&table).cloned());
                 Task::perform(
                     async move {
                         let Some(f) = rfd::AsyncFileDialog::new().add_filter("CSV", &["csv", "tsv", "txt"]).pick_file().await else {
@@ -1837,6 +1872,11 @@ impl App {
                                 return Err(format!("file is larger than {} MB", import_csv::MAX_FILE >> 20));
                             }
                             let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e} (UTF-8 expected)", path.display()))?;
+                            let cols = match known {
+                                Some(c) => c,
+                                None => with_conn(&conn, |c| c.columns(&table))?,
+                            };
+                            let names: Vec<String> = cols.into_iter().map(|c| c.name).collect();
                             import_csv::parse_for_table(&text, &names).map(|p| Some(Arc::new(p)))
                         })
                         .await
@@ -1944,6 +1984,12 @@ impl App {
             ),
             Msg::Export(fmt) => self.export(fmt, false),
             Msg::ExportAll(fmt) => self.export(fmt, true),
+            Msg::ExportTable(sess, table, fmt) => {
+                let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+                let d = self.dialect(&sess);
+                let sql = browse_table::sql_all(&table, d, "", &[]);
+                self.save_rows(fmt, table.clone(), table, d, Err((conn, sql)))
+            }
             Msg::Exported(r) => {
                 match r {
                     Ok(Some(m)) => self.status = m,

@@ -1,10 +1,10 @@
-//! Starter statements for the sidebar's Create and Tools submenus. Like [`super::generate_sql`] they
+//! Starter statements for the sidebar's right-click menus (Create, Maintenance, Rename, Drop...). Like [`super::generate_sql`] they
 //! open in a new editor tab and are never run automatically, so the user reads before anything changes.
 //!
 //! `flavor` is the database family: `sqlite`, `postgres`, `mysql`, `sqlserver`, `oracle`, `clickhouse`,
 //! `db2` (anything else gets generic ANSI text).
 
-use datrix_core::Dialect;
+use datrix_core::{DbObject, Dialect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admin {
@@ -20,9 +20,8 @@ pub enum Admin {
     Sequence,
     User,
     Extension,
-    // Tools
+    // Maintenance
     Truncate,
-    Drop,
     Analyze,
     Vacuum,
     Optimize,
@@ -44,7 +43,6 @@ impl Admin {
             Admin::User => "User / role",
             Admin::Extension => "Extension",
             Admin::Truncate => "Truncate",
-            Admin::Drop => "Drop table",
             Admin::Analyze => "Analyze (statistics)",
             Admin::Vacuum => "Vacuum",
             Admin::Optimize => "Optimize / rebuild",
@@ -67,6 +65,11 @@ pub fn create_on_connection(flavor: &str) -> Vec<Admin> {
     v
 }
 
+/// Create entries on a schema: the kinds above that live inside one.
+pub fn create_in_schema(flavor: &str) -> Vec<Admin> {
+    create_on_connection(flavor).into_iter().filter(|a| matches!(a, Admin::Table | Admin::View | Admin::Sequence)).collect()
+}
+
 /// Create entries on a table.
 pub fn create_on_table(flavor: &str) -> Vec<Admin> {
     let mut v = vec![Admin::Column, Admin::Index];
@@ -76,12 +79,13 @@ pub fn create_on_table(flavor: &str) -> Vec<Admin> {
     if flavor != "clickhouse" {
         v.push(Admin::Trigger);
     }
+    v.push(Admin::View);
     v
 }
 
-/// Maintenance entries on a table.
+/// Maintenance entries on a table; empty for databases without any.
 pub fn tools_on_table(flavor: &str) -> Vec<Admin> {
-    let mut v = vec![Admin::Truncate, Admin::Drop];
+    let mut v = vec![];
     match flavor {
         "postgres" => v.extend([Admin::Analyze, Admin::Vacuum]),
         "sqlite" => v.extend([Admin::Analyze, Admin::Vacuum, Admin::Check]),
@@ -94,12 +98,32 @@ pub fn tools_on_table(flavor: &str) -> Vec<Admin> {
     v
 }
 
-/// The statement for `kind`. `table` is the table the menu was opened on (empty on a connection).
-pub fn sql(kind: Admin, flavor: &str, d: Dialect, table: &str) -> String {
+/// `CREATE INDEX` on a table, for `col` or a placeholder.
+fn index_sql(flavor: &str, d: Dialect, table: &str, col: Option<&str>) -> String {
+    let t = d.quote_table(table);
+    let name = d.quote_ident(&format!("ix_{}_{}", table.rsplit('.').next().unwrap_or(table), col.unwrap_or("column")));
+    let col = col.map_or_else(|| "<column>".to_string(), |c| d.quote_ident(c));
+    if flavor == "clickhouse" {
+        format!("ALTER TABLE {t}\nADD INDEX {name} ({col}) TYPE minmax GRANULARITY 1;\n")
+    } else {
+        format!("CREATE INDEX {name}\nON {t} ({col}){}\n", semi(d))
+    }
+}
+
+/// Oracle and Db2 drivers reject a trailing `;`.
+fn semi(d: Dialect) -> &'static str {
+    if d == Dialect::Fetch { "" } else { ";" }
+}
+
+/// The statement for `kind`. `schema` is where a new table, view or sequence goes (empty: the connection's
+/// default); `table` is the table the menu was opened on (empty elsewhere).
+pub fn sql(kind: Admin, flavor: &str, d: Dialect, schema: &str, table: &str) -> String {
     let t = if table.is_empty() { "<table>".to_string() } else { d.quote_table(table) };
     let base = table.rsplit('.').next().unwrap_or(table);
     let base = if base.is_empty() { "table" } else { base };
     let id = |s: &str| d.quote_ident(s);
+    let schema = real_schema(flavor, schema);
+    let new = |s: &str| if schema.is_empty() { id(s) } else { format!("{}.{}", id(schema), id(s)) };
     match kind {
         Admin::Table => {
             let (key, text) = match flavor {
@@ -111,29 +135,21 @@ pub fn sql(kind: Admin, flavor: &str, d: Dialect, table: &str) -> String {
                 "clickhouse" => ("UInt64", "String"),
                 _ => ("INTEGER PRIMARY KEY", "VARCHAR(255) NOT NULL"),
             };
-            let name = if table.is_empty() { id("new_table") } else { t };
+            let name = new("new_table");
             let tail = if flavor == "clickhouse" { "\nENGINE = MergeTree\nORDER BY id" } else { "" };
-            let semi = if d == Dialect::Fetch { "" } else { ";" };
-            format!("CREATE TABLE {name} (\n  {} {key},\n  {} {text}\n){tail}{semi}\n", id("id"), id("name"))
+            format!("CREATE TABLE {name} (\n  {} {key},\n  {} {text}\n){tail}{}\n", id("id"), id("name"), semi(d))
         }
-        Admin::View => format!("CREATE VIEW {} AS\nSELECT *\nFROM {t};\n", id("new_view")),
+        Admin::View => format!("CREATE VIEW {} AS\nSELECT *\nFROM {t}{}\n", new("new_view"), semi(d)),
         Admin::Column => match flavor {
             "sqlserver" => format!("ALTER TABLE {t}\nADD {} NVARCHAR(255) NULL;\n", id("new_column")),
             "oracle" => format!("ALTER TABLE {t}\nADD ({} VARCHAR2(255))\n", id("new_column")),
             _ => format!("ALTER TABLE {t}\nADD COLUMN {} VARCHAR(255);\n", id("new_column")),
         },
-        Admin::Index => {
-            let name = id(&format!("ix_{base}_column"));
-            if flavor == "clickhouse" {
-                format!("ALTER TABLE {t}\nADD INDEX {name} (<column>) TYPE minmax GRANULARITY 1;\n")
-            } else {
-                format!("CREATE INDEX {name}\nON {t} (<column>){}\n", if d == Dialect::Fetch { "" } else { ";" })
-            }
-        }
+        Admin::Index => index_sql(flavor, d, table, None),
         Admin::ForeignKey => format!(
             "ALTER TABLE {t}\nADD CONSTRAINT {}\n  FOREIGN KEY (<column>) REFERENCES <other_table> (<column>){}\n",
             id(&format!("fk_{base}_other")),
-            if d == Dialect::Fetch { "" } else { ";" }
+            semi(d)
         ),
         Admin::Trigger => {
             let n = id(&format!("trg_{base}"));
@@ -156,8 +172,8 @@ pub fn sql(kind: Admin, flavor: &str, d: Dialect, table: &str) -> String {
             _ => format!("CREATE DATABASE {};\n", id("new_database")),
         },
         Admin::Sequence => match flavor {
-            "sqlserver" => format!("CREATE SEQUENCE {}\n  AS BIGINT START WITH 1 INCREMENT BY 1;\n", id("new_sequence")),
-            _ => format!("CREATE SEQUENCE {}\n  START WITH 1 INCREMENT BY 1;\n", id("new_sequence")),
+            "sqlserver" => format!("CREATE SEQUENCE {}\n  AS BIGINT START WITH 1 INCREMENT BY 1{}\n", new("new_sequence"), semi(d)),
+            _ => format!("CREATE SEQUENCE {}\n  START WITH 1 INCREMENT BY 1{}\n", new("new_sequence"), semi(d)),
         },
         Admin::User => match flavor {
             "postgres" => "CREATE ROLE new_role LOGIN PASSWORD '<password>';\n".into(),
@@ -174,7 +190,6 @@ pub fn sql(kind: Admin, flavor: &str, d: Dialect, table: &str) -> String {
             "oracle" => format!("TRUNCATE TABLE {t}\n"),
             _ => format!("TRUNCATE TABLE {t};\n"),
         },
-        Admin::Drop => format!("DROP TABLE {t}{}\n", if d == Dialect::Fetch { "" } else { ";" }),
         Admin::Analyze => match flavor {
             "mysql" => format!("ANALYZE TABLE {t};\n"),
             "sqlserver" => format!("UPDATE STATISTICS {t};\n"),
@@ -198,6 +213,192 @@ pub fn sql(kind: Admin, flavor: &str, d: Dialect, table: &str) -> String {
     }
 }
 
+/// What can be done to one column of a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColumnOp {
+    Index,
+    Rename,
+    Drop,
+}
+
+pub fn column_sql(op: ColumnOp, flavor: &str, d: Dialect, table: &str, col: &str) -> String {
+    let (t, c) = (d.quote_table(table), d.quote_ident(col));
+    let new = d.quote_ident(&format!("{col}_new"));
+    match op {
+        ColumnOp::Index => index_sql(flavor, d, table, Some(col)),
+        ColumnOp::Rename if flavor == "sqlserver" => format!("EXEC sp_rename {}, {}, 'COLUMN';\n", d.quote_str(&format!("{t}.{c}")), d.quote_str(&format!("{col}_new"))),
+        // Not rebuilt as CHANGE COLUMN here: that silently drops any attribute (default, comment...) left out of it.
+        ColumnOp::Rename if flavor == "mysql" => format!(
+            "-- MySQL before 8.0 and MariaDB before 10.5 need: CHANGE COLUMN {c} {new} <its full definition>\nALTER TABLE {t}\nRENAME COLUMN {c} TO {new};\n"
+        ),
+        ColumnOp::Rename => format!("ALTER TABLE {t}\nRENAME COLUMN {c} TO {new}{}\n", semi(d)),
+        ColumnOp::Drop => format!("ALTER TABLE {t}\nDROP COLUMN {c}{}\n", semi(d)),
+    }
+}
+
+/// A table or view as a [`DbObject`], for [`drop_sql`] and [`rename_sql`].
+pub fn relation(name: &str, is_view: bool) -> DbObject {
+    let (schema, n) = name.split_once('.').unwrap_or(("", name));
+    DbObject::new(if is_view { "view" } else { "table" }, schema, n, "", "")
+}
+
+/// Drivers show any `PUBLIC` as `public`. Only PostgreSQL really spells it that way, so elsewhere (H2) the name is left
+/// out: it is the default schema there.
+fn real_schema<'a>(flavor: &str, schema: &'a str) -> &'a str {
+    if flavor == "other" && schema == "public" { "" } else { schema }
+}
+
+/// `"schema"."name"`, as the database wants it in a statement.
+pub fn quoted(d: Dialect, o: &DbObject) -> String {
+    if o.schema.is_empty() { d.quote_ident(&o.name) } else { format!("{}.{}", d.quote_ident(&o.schema), d.quote_ident(&o.name)) }
+}
+
+/// How drivers end the detail of an index that backs a primary key or unique constraint.
+const CONSTRAINT: &str = " - constraint";
+
+/// The table an index or trigger sits on. Drivers report it in the detail: `orders`, `orders (id)`, `orders - unique`,
+/// `orders - constraint`.
+fn parent_table(d: Dialect, o: &DbObject) -> String {
+    let t = o.detail.strip_suffix(" - unique").or_else(|| o.detail.strip_suffix(CONSTRAINT)).unwrap_or(&o.detail);
+    let t = t.split_once(" (").map_or(t, |(t, _)| t);
+    quoted(d, &DbObject::new("table", &o.schema, t, "", ""))
+}
+
+/// SQL keyword and full name of an object, as `DROP` and `ALTER` take them. None where the database has no such
+/// statement (or Datrix does not know it), so its menu simply leaves the entry out.
+fn target(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static str, String)> {
+    let full = quoted(d, &DbObject { schema: real_schema(flavor, &o.schema).into(), ..o.clone() });
+    let pg = flavor == "postgres";
+    let current = o.detail.contains("current");
+    Some(match o.kind.as_str() {
+        _ if matches!(flavor, "redis" | "elastic") => return None,
+        "table" => ("TABLE", full),
+        "view" => ("VIEW", full),
+        "matview" => ("MATERIALIZED VIEW", full),
+        // SQLite lists its AUTOINCREMENT counters as sequences.
+        "sequence" if flavor != "sqlite" => ("SEQUENCE", full),
+        "synonym" => ("SYNONYM", full),
+        "datatype" => (if pg && o.detail == "domain" { "DOMAIN" } else { "TYPE" }, full),
+        "foreigntable" if pg => ("FOREIGN TABLE", full),
+        "dictionary" => ("DICTIONARY", full),
+        "package" => ("PACKAGE", full),
+        "event" => ("EVENT", full),
+        "function" | "procedure" | "aggregate" => {
+            let kw = match o.kind.as_str() {
+                "function" => "FUNCTION",
+                "procedure" => "PROCEDURE",
+                _ => "AGGREGATE",
+            };
+            // PostgreSQL overloads: the name carries the argument types, `add(a integer)`.
+            match o.name.split_once('(').filter(|_| pg) {
+                // An aggregate without arguments is written `name(*)`.
+                Some((n, ")")) if kw == "AGGREGATE" => (kw, format!("{}(*)", quoted(d, &DbObject::new("", &o.schema, n, "", "")))),
+                Some((n, args)) => (kw, format!("{}({args}", quoted(d, &DbObject::new("", &o.schema, n, "", "")))),
+                None => (kw, full),
+            }
+        }
+        // A primary key is dropped through its table.
+        "index" if flavor == "mysql" && o.name == "PRIMARY" => return None,
+        "index" if matches!(flavor, "mysql" | "sqlserver") => ("INDEX", format!("{} ON {}", d.quote_ident(&o.name), parent_table(d, o))),
+        "index" if flavor != "clickhouse" => ("INDEX", full),
+        "trigger" if pg => ("TRIGGER", format!("{} ON {}", d.quote_ident(&o.name), parent_table(d, o))),
+        "trigger" => ("TRIGGER", full),
+        // The database a session is in cannot be dropped or renamed from it, except on MySQL and ClickHouse.
+        "database" if !current || matches!(flavor, "mysql" | "clickhouse") => ("DATABASE", full),
+        "schema" if matches!(flavor, "postgres" | "sqlserver" | "db2") => ("SCHEMA", full),
+        "role" if flavor == "sqlserver" => ("SERVER ROLE", full),
+        "role" => ("ROLE", full),
+        "login" => ("LOGIN", full),
+        "user" if flavor == "mysql" => {
+            let (u, h) = if o.detail.is_empty() { o.name.rsplit_once('@')? } else { (o.name.as_str(), o.detail.as_str()) };
+            ("USER", format!("{}@{}", d.quote_str(u), d.quote_str(h)))
+        }
+        "user" => ("USER", full),
+        "extension" if pg => ("EXTENSION", full),
+        "publication" if pg => ("PUBLICATION", full),
+        "subscription" if pg => ("SUBSCRIPTION", full),
+        "eventtrigger" if pg => ("EVENT TRIGGER", full),
+        _ => return None,
+    })
+}
+
+/// (what it is called, such as `MATERIALIZED VIEW`; statement).
+pub fn drop_sql(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static str, String)> {
+    if o.kind == "index" && o.detail.ends_with(CONSTRAINT) {
+        return None; // dropped with its primary key or unique constraint, never on its own
+    }
+    let (kw, name) = target(flavor, d, o)?;
+    let tail = if kw == "SCHEMA" && flavor == "db2" { " RESTRICT" } else { "" };
+    Some((kw, format!("DROP {kw} {name}{tail}{}\n", semi(d))))
+}
+
+/// Renames to `<name>_new`, for the user to edit. None where the database cannot rename that kind of object.
+pub fn rename_sql(flavor: &str, d: Dialect, o: &DbObject) -> Option<String> {
+    let (kw, name) = target(flavor, d, o)?;
+    let bare = format!("{}_new", o.name.split_once('(').filter(|_| flavor == "postgres").map_or(o.name.as_str(), |(n, _)| n));
+    let new = d.quote_ident(&bare);
+    let in_schema = quoted(d, &DbObject::new("", &o.schema, &bare, "", ""));
+    let relation = matches!(o.kind.as_str(), "table" | "view");
+    let s = semi(d);
+    Some(match flavor {
+        "postgres" if kw != "EXTENSION" => format!("ALTER {kw} {name} RENAME TO {new}{s}\n"),
+        "mysql" if relation => format!("RENAME TABLE {name} TO {in_schema}{s}\n"),
+        "clickhouse" if relation => format!("RENAME TABLE {name} TO {in_schema}{s}\n"),
+        "clickhouse" if kw == "DATABASE" => format!("RENAME DATABASE {name} TO {new}{s}\n"),
+        "sqlserver" if relation => format!("EXEC sp_rename {}, {}{s}\n", d.quote_str(&name), d.quote_str(&bare)),
+        "sqlserver" if kw == "DATABASE" => format!("ALTER DATABASE {name} MODIFY NAME = {new}{s}\n"),
+        "db2" if kw == "TABLE" => format!("RENAME TABLE {name} TO {new}{s}\n"),
+        "sqlite" | "oracle" | "other" if kw == "TABLE" => format!("ALTER TABLE {name} RENAME TO {new}{s}\n"),
+        _ => return None,
+    })
+}
+
+/// Recomputes a materialized view or an index: (menu label, statement).
+pub fn rebuild_sql(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static str, String)> {
+    let full = quoted(d, o);
+    Some(match (o.kind.as_str(), flavor) {
+        ("matview", "postgres") => ("Refresh its data", format!("REFRESH MATERIALIZED VIEW {full};\n")),
+        ("matview", "oracle") => ("Refresh its data", format!("CALL DBMS_MVIEW.REFRESH({})\n", d.quote_str(&full))),
+        ("index", "postgres") => ("Rebuild index", format!("REINDEX INDEX {full};\n")),
+        ("index", "sqlite") => ("Rebuild index", format!("REINDEX {full};\n")),
+        ("index", "oracle") => ("Rebuild index", format!("ALTER INDEX {full} REBUILD\n")),
+        ("index", "sqlserver") => ("Rebuild index", format!("ALTER INDEX {} ON {} REBUILD;\n", d.quote_ident(&o.name), parent_table(d, o))),
+        _ => return None,
+    })
+}
+
+/// How to read the stored definition of a table or view; a row's columns are parts of one text. None when the
+/// database keeps none Datrix can read (a table's is then rebuilt from its columns, see `generate_sql`).
+pub fn source_query(flavor: &str, d: Dialect, o: &DbObject) -> Option<String> {
+    let full = quoted(d, o);
+    let (name, schema) = (d.quote_str(&o.name), d.quote_str(&o.schema));
+    let view = o.kind == "view";
+    Some(match flavor {
+        // The table first, then its indexes and triggers.
+        "sqlite" => format!("SELECT sql FROM sqlite_master WHERE tbl_name = {name} AND sql IS NOT NULL ORDER BY type NOT IN ('table', 'view'), type, name"),
+        "mysql" => format!("SHOW CREATE {} {full}", if view { "VIEW" } else { "TABLE" }),
+        "clickhouse" => format!("SHOW CREATE TABLE {full}"),
+        // With its options: replacing a view without them resets them, and `security_invoker` guards rows.
+        "postgres" if view => format!(
+            "SELECT {} || coalesce(' WITH (' || array_to_string(reloptions, ', ') || ')', '') || E' AS\\n' || pg_get_viewdef(oid, true) FROM pg_class WHERE oid = {}::regclass",
+            d.quote_str(&format!("CREATE OR REPLACE VIEW {full}")),
+            d.quote_str(&full)
+        ),
+        "sqlserver" if view => format!("SELECT OBJECT_DEFINITION(OBJECT_ID({}))", d.quote_str(&full)),
+        "oracle" if view => {
+            let owner = if o.schema.is_empty() { "USER".to_string() } else { schema };
+            // The text is only the query, so its column names come from the catalog. It is a LONG: nothing can be joined to it.
+            // shortcut: LISTAGG stops at 4000 bytes (an error, over a hundred long names), use DBMS_METADATA if that happens
+            format!(
+                "SELECT {} || (SELECT LISTAGG('\"' || column_name || '\"', ', ') WITHIN GROUP (ORDER BY column_id) FROM all_tab_columns WHERE owner = {owner} AND table_name = {name}) || ') AS' || CHR(10), text FROM all_views WHERE owner = {owner} AND view_name = {name}",
+                d.quote_str(&format!("CREATE OR REPLACE VIEW {full} ("))
+            )
+        }
+        "db2" if view => format!("SELECT text FROM syscat.views WHERE viewschema = {schema} AND viewname = {name}"),
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,19 +413,152 @@ mod tests {
                 _ => Dialect::Ansi,
             };
             for k in create_on_connection(f) {
-                assert!(sql(k, f, d, "").len() > 5, "{f} {k:?}");
+                assert!(sql(k, f, d, "", "").len() > 5, "{f} {k:?}");
             }
             for k in create_on_table(f).into_iter().chain(tools_on_table(f)) {
-                assert!(!sql(k, f, d, "s.t").is_empty(), "{f} {k:?}");
+                assert!(!sql(k, f, d, "s", "s.t").is_empty(), "{f} {k:?}");
             }
         }
     }
 
     #[test]
     fn examples() {
-        assert_eq!(sql(Admin::Truncate, "postgres", Dialect::Ansi, "s.t"), "TRUNCATE TABLE \"s\".\"t\"\n  RESTART IDENTITY;\n");
-        assert_eq!(sql(Admin::Optimize, "mysql", Dialect::MySql, "t"), "OPTIMIZE TABLE `t`;\n");
-        assert!(sql(Admin::Column, "sqlserver", Dialect::SqlServer, "dbo.t").contains("ADD \"new_column\""));
+        assert_eq!(sql(Admin::Truncate, "postgres", Dialect::Ansi, "s", "s.t"), "TRUNCATE TABLE \"s\".\"t\"\n  RESTART IDENTITY;\n");
+        assert_eq!(sql(Admin::Optimize, "mysql", Dialect::MySql, "", "t"), "OPTIMIZE TABLE `t`;\n");
+        assert!(sql(Admin::Column, "sqlserver", Dialect::SqlServer, "dbo", "dbo.t").contains("ADD \"new_column\""));
         assert!(!create_on_table("sqlite").contains(&Admin::ForeignKey));
+        assert!(sql(Admin::Table, "postgres", Dialect::Ansi, "audit", "").starts_with("CREATE TABLE \"audit\".\"new_table\""), "a new table goes in the schema it was asked for in");
+        assert!(sql(Admin::View, "postgres", Dialect::Ansi, "s", "s.t").contains("FROM \"s\".\"t\""));
+        assert_eq!(column_sql(ColumnOp::Index, "postgres", Dialect::Ansi, "s.t", "a"), "CREATE INDEX \"ix_t_a\"\nON \"s\".\"t\" (\"a\");\n");
+        assert_eq!(column_sql(ColumnOp::Rename, "sqlserver", Dialect::SqlServer, "dbo.t", "a"), "EXEC sp_rename '\"dbo\".\"t\".\"a\"', 'a_new', 'COLUMN';\n");
+    }
+
+    #[test]
+    fn drop_names_each_kind_the_way_its_database_wants() {
+        let o = DbObject::new;
+        let pg = |x: DbObject| drop_sql("postgres", Dialect::Ansi, &x).map(|(_, sql)| sql);
+        let my = |x: DbObject| drop_sql("mysql", Dialect::MySql, &x).map(|(_, sql)| sql);
+        let ms = |x: DbObject| drop_sql("sqlserver", Dialect::SqlServer, &x).map(|(_, sql)| sql);
+        assert_eq!(pg(relation("audit.recent", true)).unwrap(), "DROP VIEW \"audit\".\"recent\";\n", "a view is not dropped as a table");
+        assert_eq!(pg(o("function", "public", "add1(a integer)", "", "")).unwrap(), "DROP FUNCTION \"public\".\"add1\"(a integer);\n");
+        assert_eq!(pg(o("trigger", "public", "trg", "orders", "")).unwrap(), "DROP TRIGGER \"trg\" ON \"public\".\"orders\";\n");
+        assert_eq!(pg(o("database", "", "app", "current \u{b7} 8 MB", "")), None, "not the database you are in");
+        assert_eq!(pg(o("tool", "", "Locks", "", "")), None);
+        assert_eq!(my(o("index", "", "ix", "orders (a,b)", "")).unwrap(), "DROP INDEX `ix` ON `orders`;\n");
+        assert_eq!(my(o("index", "", "PRIMARY", "orders", "")), None);
+        assert_eq!(my(o("user", "", "bob", "%", "")).unwrap(), "DROP USER 'bob'@'%';\n");
+        assert_eq!(my(o("user", "", "bob@%", "", "")).unwrap(), "DROP USER 'bob'@'%';\n");
+        assert_eq!(ms(o("index", "dbo", "ux", "orders - unique", "")).unwrap(), "DROP INDEX \"ux\" ON \"dbo\".\"orders\";\n");
+        assert_eq!(pg(o("index", "public", "orders_pkey", "orders - constraint", "")), None, "it goes with its constraint");
+        assert_eq!(ms(o("index", "dbo", "PK_orders", "orders - constraint", "")), None);
+        assert_eq!(pg(o("aggregate", "public", "n()", "", "")).unwrap(), "DROP AGGREGATE \"public\".\"n\"(*);\n");
+        let h2 = drop_sql("other", Dialect::Ansi, &o("sequence", "public", "S", "", "")).unwrap().1;
+        assert_eq!(h2, "DROP SEQUENCE \"S\";\n", "its schema is really PUBLIC");
+        assert!(sql(Admin::Table, "other", Dialect::Ansi, "public", "").starts_with("CREATE TABLE \"new_table\""));
+        assert_eq!(drop_sql("redis", Dialect::Ansi, &o("database", "", "db1", "", "")), None);
+    }
+
+    #[test]
+    fn rename_only_where_the_database_can() {
+        let t = relation("t", false);
+        let v = relation("s.v", true);
+        assert_eq!(rename_sql("sqlite", Dialect::Ansi, &t).unwrap(), "ALTER TABLE \"t\" RENAME TO \"t_new\";\n");
+        assert_eq!(rename_sql("sqlite", Dialect::Ansi, &v), None, "SQLite cannot rename a view");
+        assert_eq!(rename_sql("postgres", Dialect::Ansi, &v).unwrap(), "ALTER VIEW \"s\".\"v\" RENAME TO \"v_new\";\n");
+        assert_eq!(rename_sql("mysql", Dialect::MySql, &t).unwrap(), "RENAME TABLE `t` TO `t_new`;\n");
+        assert_eq!(rename_sql("sqlserver", Dialect::SqlServer, &v).unwrap(), "EXEC sp_rename '\"s\".\"v\"', 'v_new';\n");
+    }
+
+    /// Runs every statement the menus offer on one object of each kind, on real servers (SQLite always;
+    /// `DATRIX_TEST_PG` / `DATRIX_TEST_MYSQL` add those), naming objects the way the drivers list them.
+    #[test]
+    fn menu_statements_run_on_real_databases() {
+        use datrix_core::{ConnectionConfig, Driver, Value};
+        let cfg = |driver: &str, env: &str, user: &str| {
+            let hp = std::env::var(env).ok()?;
+            let (h, p) = hp.split_once(':')?;
+            let o = [("host", h), ("port", p), ("database", "datrix"), ("user", user), ("password", "datrix"), ("tls", "off")];
+            Some(ConnectionConfig { name: "t".into(), driver: driver.into(), options: o.into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() })
+        };
+        let file = std::env::temp_dir().join(format!("datrix-menu-{}.db", std::process::id()));
+        std::fs::File::create(&file).unwrap();
+        let lite = ConnectionConfig { name: "t".into(), driver: "sqlite".into(), options: [("path".to_string(), file.display().to_string())].into() };
+        let relations = ["CREATE TABLE ctxm_t(id int primary key, a int, b int)", "CREATE VIEW ctxm_v AS SELECT id FROM ctxm_t", "CREATE INDEX ctxm_i ON ctxm_t(a)"];
+        let lite_more = ["CREATE TRIGGER ctxm_tr AFTER INSERT ON ctxm_t BEGIN SELECT 1; END"];
+        let my_more = ["CREATE TRIGGER ctxm_tr BEFORE INSERT ON ctxm_t FOR EACH ROW SET @x = 1", "CREATE PROCEDURE ctxm_p() SELECT 1", "CREATE EVENT ctxm_e ON SCHEDULE EVERY 1 YEAR DO SELECT 1", "CREATE USER 'ctxm_u'@'%'", "CREATE DATABASE ctxm_db"];
+        let pg_more = [
+            "CREATE FUNCTION ctxm_f(a int, b text) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+            "CREATE PROCEDURE ctxm_p(a int) LANGUAGE sql AS 'SELECT 1'",
+            "CREATE AGGREGATE ctxm_a(int) (SFUNC = int4pl, STYPE = int)",
+            "CREATE AGGREGATE ctxm_n(*) (SFUNC = int8inc, STYPE = int8, INITCOND = '0')",
+            "CREATE VIEW ctxm_o WITH (security_invoker = true) AS SELECT id FROM ctxm_t",
+            "CREATE FUNCTION ctxm_tf() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END'",
+            "CREATE TRIGGER ctxm_tr BEFORE INSERT ON ctxm_t FOR EACH ROW EXECUTE FUNCTION ctxm_tf()",
+            "CREATE MATERIALIZED VIEW ctxm_m AS SELECT 1 AS x",
+            "CREATE SEQUENCE ctxm_s",
+            "CREATE TYPE ctxm_y AS ENUM ('a')",
+            "CREATE DOMAIN ctxm_d AS int",
+            "CREATE SCHEMA ctxm_sch",
+            "CREATE VIEW ctxm_sch.ctxm_v AS SELECT 1 AS x",
+            "CREATE ROLE ctxm_r",
+            "CREATE DATABASE ctxm_db",
+            "CREATE PUBLICATION ctxm_pub",
+        ];
+        type Run<'a> = (&'a str, Dialect, Box<dyn datrix_core::Connection>, Vec<&'a str>);
+        let mut runs: Vec<Run> = vec![("sqlite", Dialect::Ansi, datrix_sqlite::SqliteDriver.connect(&lite).unwrap(), lite_more.to_vec())];
+        if let Some(c) = cfg("postgres", "DATRIX_TEST_PG", "postgres") {
+            let d = datrix_postgres::PostgresDriver;
+            runs.push(("postgres", d.dialect(), d.connect(&c).unwrap(), pg_more.to_vec()));
+        }
+        if let Some(c) = cfg("mysql", "DATRIX_TEST_MYSQL", "root") {
+            let d = datrix_mysql::MysqlDriver;
+            runs.push(("mysql", d.dialect(), d.connect(&c).unwrap(), my_more.to_vec()));
+        }
+        for (fl, d, mut c, more) in runs {
+            let mut run = |sql: &str| c.execute(sql, 100).unwrap_or_else(|e| panic!("{fl}: {sql}\n{e}"));
+            relations.iter().chain(&more).for_each(|q| drop(run(q)));
+            run(&column_sql(ColumnOp::Index, fl, d, "ctxm_t", "b"));
+            run(&column_sql(ColumnOp::Rename, fl, d, "ctxm_t", "a"));
+            for (n, view) in [("ctxm_t", false), ("ctxm_v", true)] {
+                if let Some(q) = source_query(fl, d, &relation(n, view)) {
+                    let rs = run(&q);
+                    assert!(rs.rows.iter().flatten().any(|v| matches!(v, Value::Text(t) if t.to_lowercase().contains("ctxm_t"))), "{fl}: {q}");
+                }
+            }
+            run(&drop_sql(fl, d, &DbObject::new("index", "", "ix_ctxm_t_b", "ctxm_t", "")).unwrap().1);
+            run(&column_sql(ColumnOp::Drop, fl, d, "ctxm_t", "b"));
+            if fl == "postgres" {
+                let ddl = run(&source_query(fl, d, &relation("ctxm_o", true)).unwrap());
+                let Value::Text(ddl) = &ddl.rows[0][0] else { panic!("{ddl:?}") };
+                assert!(ddl.contains("WITH (security_invoker=true) AS\n"), "{ddl}");
+                run(ddl);
+            }
+            let mut list: Vec<DbObject> = c.objects().unwrap().into_iter().filter(|o| o.name.starts_with("ctxm") && o.kind != "tablesize").collect();
+            list.extend(c.tables().unwrap().iter().filter(|t| t.name.contains("ctxm_")).map(|t| relation(&t.name, t.is_view)));
+            assert!(fl != "postgres" || list.iter().any(|o| o.detail.ends_with(CONSTRAINT)), "the primary key's index is marked");
+            list.retain(|o| !o.detail.ends_with(CONSTRAINT));
+            // Dependants before what they depend on.
+            let order = ["event", "trigger", "view", "matview", "index", "aggregate", "function", "procedure", "publication", "sequence", "datatype", "table", "schema"];
+            list.sort_by_key(|o| order.iter().position(|k| *k == o.kind).unwrap_or(99));
+            let mut seen = std::collections::BTreeSet::new();
+            for mut o in list {
+                let mut run = |sql: &str| drop(c.execute(sql, 100).unwrap_or_else(|e| panic!("{fl}: {sql}\n{e}")));
+                if let Some((_, q)) = rebuild_sql(fl, d, &o) {
+                    run(&q);
+                }
+                if let Some(q) = rename_sql(fl, d, &o).filter(|_| o.kind != "table") {
+                    run(&q);
+                    o.name = match o.name.split_once('(') {
+                        Some((n, args)) => format!("{n}_new({args}"),
+                        None => format!("{}_new", o.name),
+                    };
+                }
+                run(&drop_sql(fl, d, &o).unwrap_or_else(|| panic!("{fl}: no DROP for {o:?}")).1);
+                seen.insert(o.kind);
+            }
+            assert!(["view", "table", "trigger"].iter().all(|k| seen.contains(*k)), "{fl}: {seen:?}");
+            assert!(!c.objects().unwrap().iter().any(|o| o.name.starts_with("ctxm")), "{fl}: something was left behind");
+        }
+        let _ = std::fs::remove_file(file);
     }
 }
