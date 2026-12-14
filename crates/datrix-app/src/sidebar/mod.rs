@@ -1,0 +1,233 @@
+//! The sidebar: the tree of connections, its folders, and dragging rows between them.
+
+mod folders;
+mod rows;
+pub(crate) mod tree;
+mod view;
+
+use crate::app::{App, Msg};
+use crate::platform::cursor_now;
+use crate::sessions::{SessionsMsg, blocking, with_conn};
+use crate::sidebar::folders::{FOLDER_INPUT, FolderEdit};
+use datrix_store::Layout;
+use iced::{Point, Task};
+use std::collections::BTreeSet;
+
+#[derive(Debug, Clone)]
+pub(crate) enum SidebarMsg {
+    Filter(String),
+    Hover(String),
+    HoverOff(String),
+    RowDown(String),
+    ClickTable(String, String),
+    ToggleSystem,
+    SideStart,
+    ToggleNode(String, String),
+    ToggleTable(String, String),
+    NewFolder(String),
+    RenameFolder(String),
+    DeleteFolder(String),
+    ToggleFolder(String),
+    FolderName(String),
+    FolderOk,
+    FolderCancel,
+}
+
+const SIDEBAR_W: f32 = 260.0;
+
+pub(crate) const SIDEBAR_MIN: f32 = 220.0;
+
+pub(crate) const SIDEBAR_MAX: f32 = 420.0;
+
+/// A sidebar drag in progress. `key` is the row ("c:name" / "f:path"); it only becomes `live`
+/// once the cursor has moved a few pixels, so plain clicks stay clicks.
+pub(crate) struct Drag {
+    pub(crate) key: String,
+    pub(crate) start: Point,
+    pub(crate) live: bool,
+}
+
+/// The connection tree: what is unfolded, hovered, dragged and filtered.
+pub(crate) struct State {
+    pub(crate) filter: String,
+    pub(crate) width: f32,
+    /// The (cursor x, width) the right edge was grabbed at.
+    pub(crate) resize: Option<(f32, f32)>,
+    /// Row under the mouse ("c:name" / "f:path"); its actions are only shown then.
+    pub(crate) hover: Option<String>,
+    pub(crate) drag: Option<Drag>,
+    /// Row last clicked ("c:name", "f:path" or "t:conn/table").
+    pub(crate) picked: Option<String>,
+    pub(crate) layout: Layout,
+    pub(crate) collapsed: BTreeSet<String>,
+    pub(crate) folder_edit: Option<FolderEdit>,
+    /// Connected connections whose table list is folded away.
+    pub(crate) shut_conns: BTreeSet<String>,
+    /// Shows the server's own schemas, databases and tables (pg_catalog, sys, sqlite_*...).
+    pub(crate) show_system: bool,
+}
+
+impl State {
+    pub(crate) fn new(layout: Layout) -> Self {
+        Self {
+            filter: String::new(),
+            width: SIDEBAR_W,
+            resize: None,
+            hover: None,
+            drag: None,
+            picked: None,
+            layout,
+            collapsed: BTreeSet::new(),
+            folder_edit: None,
+            shut_conns: BTreeSet::new(),
+            show_system: false,
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn update_sidebar(&mut self, msg: SidebarMsg) -> Task<Msg> {
+        match msg {
+            SidebarMsg::Filter(s) => {
+                self.sidebar.filter = s;
+                Task::none()
+            }
+            SidebarMsg::Hover(h) => {
+                self.sidebar.hover = Some(h);
+                Task::none()
+            }
+            // Only clears its own row: moving up a list, the next row's enter arrives before this exit.
+            SidebarMsg::HoverOff(h) => {
+                if self.sidebar.hover.as_deref() == Some(h.as_str()) {
+                    self.sidebar.hover = None;
+                }
+                Task::none()
+            }
+            SidebarMsg::RowDown(key) => {
+                self.menu = None;
+                self.window.cursor = cursor_now();
+                self.sidebar.drag = Some(Drag { key, start: self.window.cursor, live: false });
+                Task::none()
+            }
+            SidebarMsg::ToggleSystem => {
+                self.sidebar.show_system = !self.sidebar.show_system;
+                Task::none()
+            }
+            SidebarMsg::ClickTable(sess, table) => {
+                self.sidebar.picked = Some(format!("t:{sess}/{table}"));
+                self.update(Msg::Sidebar(SidebarMsg::ToggleTable(sess, table)))
+            }
+            SidebarMsg::SideStart => {
+                self.window.cursor = cursor_now();
+                self.sidebar.resize = Some((self.window.cursor.x, self.sidebar.width));
+                Task::none()
+            }
+            SidebarMsg::ToggleNode(sess, key) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess)
+                    && !s.nodes.remove(&key)
+                {
+                    s.nodes.insert(key);
+                }
+                Task::none()
+            }
+            SidebarMsg::ToggleTable(sess, table) => self.toggle_table(sess, table),
+            SidebarMsg::NewFolder(parent) => {
+                self.sidebar.folder_edit = Some(FolderEdit { target: None, parent, name: String::new() });
+                iced::widget::operation::focus(FOLDER_INPUT)
+            }
+            SidebarMsg::RenameFolder(path) => {
+                let name = path.rsplit('/').next().unwrap_or_default().to_string();
+                self.sidebar.folder_edit = Some(FolderEdit { target: Some(path), parent: String::new(), name });
+                Task::batch([iced::widget::operation::focus(FOLDER_INPUT), iced::widget::operation::select_all(FOLDER_INPUT)])
+            }
+            SidebarMsg::FolderName(n) => {
+                if let Some(e) = &mut self.sidebar.folder_edit {
+                    e.name = n;
+                }
+                Task::none()
+            }
+            SidebarMsg::FolderCancel => {
+                self.sidebar.folder_edit = None;
+                Task::none()
+            }
+            SidebarMsg::FolderOk => self.save_folder(),
+            SidebarMsg::DeleteFolder(path) => {
+                self.sidebar.layout.delete(&path);
+                self.sidebar.collapsed.remove(&path);
+                self.save_layout();
+                Task::none()
+            }
+            SidebarMsg::ToggleFolder(path) => {
+                if !self.sidebar.collapsed.remove(&path) {
+                    self.sidebar.collapsed.insert(path);
+                }
+                Task::none()
+            }
+        }
+    }
+
+    fn toggle_table(&mut self, sess: String, table: String) -> Task<Msg> {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
+        if !s.open.remove(&table) {
+            s.open.insert(table.clone());
+            if !s.cols.contains_key(&table) {
+                let conn = s.conn.clone();
+                let t = table.clone();
+                return Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t))), move |r| {
+                    Msg::Sessions(SessionsMsg::ColumnsLoaded(sess.clone(), table.clone(), r))
+                });
+            }
+        }
+        Task::none()
+    }
+
+    /// Finishes a sidebar drag: `key` is the dragged row, `over` the row under the cursor.
+    pub(crate) fn drop_row(&mut self, key: &str, over: Option<&str>) {
+        // Empty space in the list (no row under the cursor) is the top level; a connection means
+        // "next to it"; a table is not a place to put things.
+        let dest = match over {
+            None if self.over_list() => String::new(),
+            Some(o) => match o.split_once(':') {
+                Some(("f", p)) => p.to_string(),
+                Some(("c", n)) => self.sidebar.layout.folder_of(n).to_string(),
+                _ => return,
+            },
+            None => return,
+        };
+        let label = if dest.is_empty() { "the top level".to_string() } else { format!("'{dest}'") };
+        match key.split_once(':') {
+            Some(("c", name)) => {
+                if self.sidebar.layout.folder_of(name) == dest {
+                    return;
+                }
+                self.sidebar.layout.place(name, &dest);
+                self.status = format!("Moved {name} to {label}");
+            }
+            Some(("f", path)) => match self.sidebar.layout.move_folder(path, &dest) {
+                Ok(new) => {
+                    if new != path {
+                        let re = |p: &String| match p.strip_prefix(path) {
+                            Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("{new}{rest}"),
+                            _ => p.clone(),
+                        };
+                        self.sidebar.collapsed = self.sidebar.collapsed.iter().map(re).collect();
+                    }
+                    self.status = format!("Moved folder to {label}");
+                }
+                Err(e) => {
+                    self.status = e;
+                    return;
+                }
+            },
+            _ => return,
+        }
+        self.sidebar.collapsed.remove(&dest);
+        self.save_layout();
+    }
+
+    /// Whether the cursor is inside the sidebar's scrolling connection list (not the header/footer).
+    fn over_list(&self) -> bool {
+        // Below the toolbar (36), the CONNECTIONS header and the filter box; above the footer (33) and status bar (24).
+        self.window.cursor.x < self.sidebar.width && self.window.cursor.y > 66.0 && self.window.cursor.y < self.window.size.height - 24.0 - 33.0
+    }
+}

@@ -1,17 +1,24 @@
 //! The suggestion list of the SQL editor: its state, its keys and its popup at the caret.
 //! What to suggest is decided in `datrix_application::queries::autocomplete`.
 
+use crate::app::{App, Msg};
+use crate::editor::view::EDITOR_LH;
+use crate::editor::{EditorMsg, sqlsplit};
+use crate::sessions::{RETRY, blocking, with_conn};
+use crate::sidebar::tree;
+use crate::widgets::El;
+use datrix_core::TableInfo;
+use iced::widget::{Column, Space, button, container, mouse_area, row, scrollable};
+use iced::{Element, Fill, Point, Size, Task, Theme};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use crate::icons::{icon, Ico, Tone};
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::view::EDITOR_LH;
-use crate::*;
-use autocomplete::{Completion, Kind};
+use datrix_application::queries::autocomplete::{self, Completion, Kind};
 use iced::advanced::{input_method::InputMethod, layout, mouse, overlay, renderer, widget::{Operation, Tree}, Clipboard, Layout as Lay, Shell, Widget};
 use iced::widget::{column, text_editor::{Action, Cursor, Edit, Position}};
 use iced::{Center, Event, Length, Padding, Rectangle, Vector};
-
-type El<'a> = Element<'a, Msg>;
 
 const W: f32 = 520.0;
 const ROW_H: f32 = 24.0;
@@ -46,7 +53,7 @@ pub(crate) enum HintKey {
 
 impl App {
     pub(crate) fn hints_open(&self) -> bool {
-        self.hints.as_ref().is_some_and(|h| h.tab == self.active && !h.c.items.is_empty())
+        self.editor.hints.as_ref().is_some_and(|h| h.tab == self.active && !h.c.items.is_empty())
     }
 
     /// An action of the SQL editor: typing opens or narrows the list, everything else closes it.
@@ -63,10 +70,10 @@ impl App {
             t.editor.perform(a);
         }
         if narrow || typed.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ' ' | '(' | '"' | '`' | '[' | ':' | '$' | '#')) {
-            let asked = narrow && self.hints.as_ref().is_some_and(|h| h.asked);
+            let asked = narrow && self.editor.hints.as_ref().is_some_and(|h| h.asked);
             self.suggest(asked)
         } else {
-            self.hints = None;
+            self.editor.hints = None;
             Task::none()
         }
     }
@@ -79,7 +86,7 @@ impl App {
         let text = t.editor.text();
         // A Redis console takes commands, not SQL; an Elasticsearch console takes both.
         if cur.selection.is_some() || t.table.is_some() || !t.show_sql || lang == "CMD" || (lang == "REST" && !sqlsplit::requests(&text).is_empty()) {
-            self.hints = None;
+            self.editor.hints = None;
             return Task::none();
         }
         let sess = t.session.as_deref().and_then(|n| self.session(n));
@@ -102,22 +109,22 @@ impl App {
         let load = name.map_or_else(Task::none, |n| self.load_hints(&n, &c));
         // Kept even without items while columns are on their way: the list appears when they arrive.
         if !(asked || c.auto || c.start < off) || (c.items.is_empty() && c.missing.is_empty() && !c.wants_fks) {
-            self.hints = None;
+            self.editor.hints = None;
             return load;
         }
         // The word that was being typed keeps the list where it is.
-        let old = self.hints.take().filter(|h| h.tab == id && h.c.start == c.start);
+        let old = self.editor.hints.take().filter(|h| h.tab == id && h.c.start == c.start);
         // Ctrl+Space changes no text, so the caret is where the editor last drew it.
         let at = old.as_ref().and_then(|h| h.at).or_else(|| asked.then(|| self.word_start(&text, c.start, off)).flatten());
         let sel = (asked || c.preselect).then_some(0);
-        self.hints = Some(Hints { tab: id, c, sel, moved: false, top: 0, at, asked });
+        self.editor.hints = Some(Hints { tab: id, c, sel, moved: false, top: 0, at, asked });
         Task::batch([load, scroll_to(0)])
     }
 
     /// Screen position of byte `start`, from the caret at byte `off` behind it on the same line.
     fn word_start(&self, text: &str, start: usize, off: usize) -> Option<Point> {
         let back = text.get(start..off).map_or(0, |w| w.chars().count());
-        self.caret.map(|p| Point::new(p.x - back as f32 * CHAR_W, p.y))
+        self.editor.caret.map(|p| Point::new(p.x - back as f32 * CHAR_W, p.y))
     }
 
     /// Reads the columns (and foreign keys) the suggestions lack, once each, in the background. A read that failed is tried again after [`RETRY`].
@@ -129,7 +136,7 @@ impl App {
             if s.cols_asked.get(table).is_none_or(|failed| failed.is_some_and(|t| t.elapsed() >= RETRY)) {
                 s.cols_asked.insert(table.clone(), None);
                 let (conn, t, sess, table) = (s.conn.clone(), table.clone(), sess.to_string(), table.clone());
-                tasks.push(Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t))), move |r| Msg::HintCols(sess.clone(), table.clone(), r)));
+                tasks.push(Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t))), move |r| Msg::Editor(EditorMsg::HintCols(sess.clone(), table.clone(), r))));
             }
         }
         if fks {
@@ -140,13 +147,13 @@ impl App {
 
     /// Columns or foreign keys arrived: refill an open list that can use them.
     pub(crate) fn hints_loaded(&mut self, sess: &str) -> Task<Msg> {
-        let Some(h) = self.hints.as_ref().filter(|h| h.tab == self.active) else { return Task::none() };
+        let Some(h) = self.editor.hints.as_ref().filter(|h| h.tab == self.active) else { return Task::none() };
         if self.active_tab().session.as_deref() != Some(sess) {
             return Task::none();
         }
         let (asked, chosen) = (h.asked, h.sel.filter(|_| h.moved).and_then(|i| h.c.items.get(i)).cloned());
         let t = self.suggest(asked);
-        if let (Some(h), Some(c)) = (&mut self.hints, chosen)
+        if let (Some(h), Some(c)) = (&mut self.editor.hints, chosen)
             && let Some(i) = h.c.items.iter().position(|i| *i == c)
         {
             (h.sel, h.moved) = (Some(i), true);
@@ -158,23 +165,23 @@ impl App {
 
     /// The editor drew its caret at `p`, or has no focus (None).
     pub(crate) fn caret_moved(&mut self, p: Option<Point>) {
-        self.caret = p;
+        self.editor.caret = p;
         if p.is_none() {
-            self.hints = None;
+            self.editor.hints = None;
             return;
         }
-        let Some(h) = self.hints.as_ref().filter(|h| h.at.is_none() && h.tab == self.active) else { return };
+        let Some(h) = self.editor.hints.as_ref().filter(|h| h.at.is_none() && h.tab == self.active) else { return };
         let t = self.active_tab();
         let (text, cur) = (t.editor.text(), t.editor.cursor().position);
         let at = self.word_start(&text, h.c.start, sqlsplit::offset(&text, cur.line, cur.column));
-        if let Some(h) = &mut self.hints {
+        if let Some(h) = &mut self.editor.hints {
             h.at = at;
         }
     }
 
     pub(crate) fn hint_key(&mut self, k: HintKey) -> Task<Msg> {
         let open = self.hints_open();
-        let Some(h) = self.hints.as_mut().filter(|_| open) else {
+        let Some(h) = self.editor.hints.as_mut().filter(|_| open) else {
             let edit = match k {
                 HintKey::Tab => Edit::Indent,
                 HintKey::Enter => Edit::Enter,
@@ -188,7 +195,7 @@ impl App {
             (HintKey::Enter, Some(i)) => {
                 // A word typed in full needs no completing: the key does what it says.
                 let t = self.active_tab();
-                let h = self.hints.as_ref().filter(|h| t.editor.text().get(h.c.start..h.c.end).is_some_and(|w| h.c.items[i].insert.eq_ignore_ascii_case(w)));
+                let h = self.editor.hints.as_ref().filter(|h| t.editor.text().get(h.c.start..h.c.end).is_some_and(|w| h.c.items[i].insert.eq_ignore_ascii_case(w)));
                 return if h.is_some() { self.edit_sql(Action::Edit(Edit::Enter)) } else { self.accept(i) };
             }
             (HintKey::Enter, None) => return self.edit_sql(Action::Edit(Edit::Enter)),
@@ -207,7 +214,7 @@ impl App {
     /// Writes suggestion `i` over the typed word.
     pub(crate) fn accept(&mut self, i: usize) -> Task<Msg> {
         let id = self.active;
-        let Some(h) = self.hints.take().filter(|h| h.tab == id) else { return Task::none() };
+        let Some(h) = self.editor.hints.take().filter(|h| h.tab == id) else { return Task::none() };
         let Some(item) = h.c.items.get(i) else { return Task::none() };
         let Some(t) = self.tab(id) else { return Task::none() };
         let text = t.editor.text();
@@ -224,7 +231,7 @@ impl App {
     }
 
     pub(crate) fn hints_layer(&self) -> Option<El<'_>> {
-        let h = self.hints.as_ref().filter(|_| self.hints_open() && self.menu.is_none() && self.confirm.is_none() && self.form.is_none() && !self.settings)?;
+        let h = self.editor.hints.as_ref().filter(|_| self.hints_open() && self.menu.is_none() && self.confirm.is_none() && self.form.is_none() && !self.settings.open)?;
         let at = h.at?;
         let mut list = Column::new();
         for (i, it) in h.c.items.iter().enumerate() {
@@ -249,7 +256,7 @@ impl App {
             if left > 6 && !it.detail.is_empty() {
                 line = line.push(Space::new().width(Fill)).push(text(clip(&it.detail, left)).size(11).style(th::t_faint).wrapping(iced::widget::text::Wrapping::None));
             }
-            list = list.push(button(line).on_press(Msg::Accept(i)).padding([0, 8]).width(Fill).height(ROW_H).style(th::nav_btn(on)));
+            list = list.push(button(line).on_press(Msg::Editor(EditorMsg::Accept(i))).padding([0, 8]).width(Fill).height(ROW_H).style(th::nav_btn(on)));
         }
         let rows = h.c.items.len().min(ROWS) as f32 * ROW_H;
         let keys = if h.sel.is_some() { "Tab or Enter inserts" } else { "Tab inserts the first \u{b7} \u{2193} to choose" };
@@ -258,8 +265,8 @@ impl App {
         let height = rows + 21.0 + 8.0;
         // Below the line, or above it where the window ends.
         let below = at.y + EDITOR_LH + 2.0;
-        let y = if below + height > self.win.height - 4.0 && at.y - height > 4.0 { at.y - height - 2.0 } else { below };
-        let x = (at.x - 34.0).min(self.win.width - W - 8.0).max(8.0);
+        let y = if below + height > self.window.size.height - 4.0 && at.y - height > 4.0 { at.y - height - 2.0 } else { below };
+        let x = (at.x - 34.0).min(self.window.size.width - W - 8.0).max(8.0);
         // The press ends here: it must reach neither the editor nor the rows behind the list.
         let panel = mouse_area(panel).on_press(Msg::Noop);
         Some(container(panel).padding(Padding { top: y, right: 0.0, bottom: 0.0, left: x }).width(Fill).height(Fill).into())
@@ -267,7 +274,7 @@ impl App {
 
     /// Wraps the SQL editor so the app learns where its caret is.
     pub(crate) fn watch_caret<'a>(&self, editor: impl Into<El<'a>>) -> El<'a> {
-        Element::new(Watch { editor: editor.into(), known: self.caret, wanted: self.hints.as_ref().is_some_and(|h| h.at.is_none()) })
+        Element::new(Watch { editor: editor.into(), known: self.editor.caret, wanted: self.editor.hints.as_ref().is_some_and(|h| h.at.is_none()) })
     }
 }
 
@@ -325,7 +332,7 @@ impl Widget<Msg, Theme, iced::Renderer> for Watch<'_> {
                 InputMethod::Disabled => None,
             };
             if caret != self.known || (self.wanted && caret.is_some()) {
-                shell.publish(Msg::Caret(caret));
+                shell.publish(Msg::Editor(EditorMsg::Caret(caret)));
             }
         }
         if before.is_enabled() {

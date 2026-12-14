@@ -1,0 +1,258 @@
+//! Layers over the app: the right-click menu and the confirm dialog.
+
+mod items;
+mod objects;
+
+use crate::app::{App, Msg};
+use crate::connections::ConnectionsMsg;
+use crate::icons::{Ico, Tone, icon};
+use crate::platform::cursor_now;
+use crate::results::transfer::Fmt;
+use crate::sidebar::tree;
+use crate::theme as th;
+use crate::theme::txt as text;
+use crate::widgets::El;
+use datrix_core::DbObject;
+use iced::widget::{Space, button, column, container, mouse_area, row};
+use iced::{Center, Element, Fill, Padding, Point, Task};
+
+#[derive(Debug, Clone)]
+pub(crate) enum MenuMsg {
+    Open(Target),
+    Pick(Box<Msg>),
+    Sub(Option<usize>),
+    Ask(String, &'static str, Box<Msg>),
+    ConfirmYes,
+    ConfirmNo,
+}
+
+/// What a right-click landed on.
+#[derive(Debug, Clone)]
+pub(crate) enum Target {
+    Conn(String),
+    Folder(String),
+    Table(String, String),
+    /// A column under an unfolded table of the sidebar: (session, table, column).
+    TreeColumn(String, String, String),
+    /// A schema node: (session, schema).
+    Schema(String, String),
+    /// A heading of the tree (Tables, Views, Roles...): (session, what it holds, its schema or empty).
+    Group(String, tree::Kind, String),
+    /// Any other object of the tree, databases included.
+    Object(String, DbObject),
+    /// A Redis / Valkey key: (session, key name). By name, so a sidebar refresh under an open menu cannot point it
+    /// at another key.
+    Key(String, String),
+    /// A key folder: (session, prefix, keys listed in it). The prefix is empty for the Keys heading.
+    KeyGroup(String, String, usize),
+    /// A grid column header of the active tab.
+    Column(String),
+    /// A cell (row, column) of the active tab's grid.
+    Cell(usize, usize),
+    /// More export formats for the active result.
+    Export,
+    Blank,
+}
+
+pub(crate) struct Menu {
+    pub(crate) target: Target,
+    pub(crate) at: Point,
+    /// Index of the submenu item currently open.
+    pub(crate) sub: Option<usize>,
+    /// Sidebar row it was opened on, kept lit while the menu is up.
+    pub(crate) row: Option<String>,
+}
+
+/// A dialog asking before something destructive; `then` runs on "yes".
+pub(crate) struct Confirm {
+    pub(crate) text: String,
+    pub(crate) ok: &'static str,
+    pub(crate) then: Msg,
+}
+
+const MENU_W: f32 = 236.0;
+
+const SUB_W: f32 = 200.0;
+
+/// Height of one item row including the column spacing, and of a separator.
+const ROW_H: f32 = 26.0;
+
+const SEP_H: f32 = 12.0;
+
+enum Mi {
+    Item(Ico, String, Msg, bool),
+    /// A row that opens a submenu to its right.
+    Sub(Ico, &'static str, Vec<Mi>),
+    Sep,
+    /// A line of read-only text.
+    Info(String),
+}
+
+fn item(i: Ico, label: impl Into<String>, m: Msg) -> Mi {
+    Mi::Item(i, label.into(), m, false)
+}
+
+fn danger(i: Ico, label: impl Into<String>, m: Msg) -> Mi {
+    Mi::Item(i, label.into(), m, true)
+}
+
+/// Joins the non-empty groups with separators, so a group that does not apply leaves no stray line.
+fn groups(v: Vec<Vec<Mi>>) -> Vec<Mi> {
+    let mut out = vec![];
+    for g in v.into_iter().filter(|g| !g.is_empty()) {
+        if !out.is_empty() {
+            out.push(Mi::Sep);
+        }
+        out.extend(g);
+    }
+    out
+}
+
+fn sub(i: Ico, label: &'static str, v: Vec<Mi>) -> Option<Mi> {
+    (!v.is_empty()).then_some(Mi::Sub(i, label, v))
+}
+
+fn exports(f: impl Fn(Fmt) -> Msg) -> Vec<Mi> {
+    [("CSV (.csv)", Fmt::Csv), ("JSON (.json)", Fmt::Json), ("Tab separated (.tsv)", Fmt::Tsv), ("SQL INSERT (.sql)", Fmt::Sql), ("Markdown (.md)", Fmt::Markdown)]
+        .into_iter()
+        .map(|(l, fmt)| item(Ico::Export, l, f(fmt)))
+        .collect()
+}
+
+/// Name a table-like object is opened by: the table list leaves `public` off.
+fn table_name(o: &DbObject) -> String {
+    if matches!(o.schema.as_str(), "" | "public") { o.name.clone() } else { format!("{}.{}", o.schema, o.name) }
+}
+
+impl App {
+    pub(crate) fn update_menu(&mut self, msg: MenuMsg) -> Task<Msg> {
+        match msg {
+            MenuMsg::Open(t) => {
+                self.sidebar.drag = None;
+                self.window.cursor = cursor_now();
+                self.menu = Some(Menu { target: t, at: self.window.cursor, sub: None, row: self.sidebar.hover.clone() });
+                Task::none()
+            }
+            MenuMsg::Pick(m) => {
+                self.menu = None;
+                self.update(*m)
+            }
+            MenuMsg::Sub(i) => {
+                if let Some(m) = &mut self.menu {
+                    m.sub = i;
+                }
+                Task::none()
+            }
+            MenuMsg::Ask(text, ok, then) => self.ask(text, ok, *then),
+            MenuMsg::ConfirmYes => match self.confirm.take() {
+                Some(c) => self.update(c.then),
+                None => Task::none(),
+            },
+            MenuMsg::ConfirmNo => {
+                self.confirm = None;
+                Task::none()
+            }
+        }
+    }
+
+    fn ask(&mut self, mut text: String, ok: &'static str, then: Msg) -> Task<Msg> {
+        if let Msg::Connections(ConnectionsMsg::DeleteConn(n)) = &then
+            && !self.pending_sessions(n).is_empty()
+        {
+            text.push_str(" It has uncommitted changes, which will be rolled back.");
+        }
+        self.menu = None;
+        self.confirm = Some(Confirm { text, ok, then });
+        Task::none()
+    }
+
+    /// One menu panel. With `main`, hovering a row opens (or closes) the submenu beside it.
+    fn menu_panel<'a>(&self, items: Vec<Mi>, main: bool, open: Option<usize>, w: f32) -> El<'a> {
+        let mut col = column![].spacing(1);
+        for (idx, mi) in items.into_iter().enumerate() {
+            match mi {
+                Mi::Item(i, label, msg, bad) => {
+                    let b = button(row![icon(i, 14.0, if bad { Tone::Danger } else { Tone::Dim }), text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)].spacing(10).align_y(Center))
+                        .on_press(Msg::Menu(MenuMsg::Pick(Box::new(msg))))
+                        .padding([4, 10])
+                        .width(Fill)
+                        .style(th::menu_item(bad));
+                    col = col.push(if main { Element::from(mouse_area(b).on_enter(Msg::Menu(MenuMsg::Sub(None)))) } else { Element::from(b) });
+                }
+                Mi::Sub(i, label, _) => {
+                    let b = button(row![icon(i, 14.0, Tone::Dim), text(label).size(12.5), Space::new().width(Fill), icon(Ico::Right, 13.0, Tone::Dim)].spacing(10).align_y(Center))
+                        .on_press(Msg::Menu(MenuMsg::Sub(Some(idx))))
+                        .padding([4, 10])
+                        .width(Fill)
+                        .style(th::menu_item(false));
+                    // Keep the parent row lit while the pointer is in its submenu.
+                    let b: El = if open == Some(idx) { container(b).style(th::row_bg(false, true, false)).into() } else { b.into() };
+                    col = col.push(mouse_area(b).on_enter(Msg::Menu(MenuMsg::Sub(Some(idx)))));
+                }
+                Mi::Sep => {
+                    col = col.push(container(container(Space::new()).width(Fill).height(1).style(th::separator)).padding([5, 4]));
+                }
+                Mi::Info(t) => {
+                    col = col.push(container(text(t).size(12).font(th::mono()).style(th::t_dim).wrapping(iced::widget::text::Wrapping::None)).height(ROW_H - 1.0).padding([0, 10]).align_y(Center));
+                }
+            }
+        }
+        mouse_area(container(col).padding(6).width(w).style(th::menu_box)).on_press(Msg::Noop).on_right_press(Msg::Noop).into()
+    }
+
+    pub(crate) fn menu_layer<'a>(&'a self, m: &'a Menu) -> El<'a> {
+        let items = self.menu_items(&m.target);
+        // Total height and the y offset of the open submenu's parent row, for placement.
+        let (mut h, mut open_y) = (12.0, 0.0);
+        for (idx, mi) in items.iter().enumerate() {
+            if matches!(mi, Mi::Sep) {
+                h += SEP_H;
+            } else {
+                if m.sub == Some(idx) {
+                    open_y = h;
+                }
+                h += ROW_H;
+            }
+        }
+        let sub_items = m.sub.and_then(|i| match self.menu_items(&m.target).into_iter().nth(i) {
+            Some(Mi::Sub(_, _, inner)) => Some(inner),
+            _ => None,
+        });
+        let x = m.at.x.min(self.window.size.width - MENU_W - 8.0).max(8.0);
+        let y = m.at.y.min(self.window.size.height - h - 8.0).max(8.0);
+        let main = self.menu_panel(items, true, m.sub, MENU_W);
+        let mut layers: Vec<El<'a>> = vec![container(main).padding(Padding { top: y, right: 0.0, bottom: 0.0, left: x }).width(Fill).height(Fill).into()];
+        if let Some(inner) = sub_items {
+            let sub_h = inner.iter().map(|mi| if matches!(mi, Mi::Sep) { SEP_H } else { ROW_H }).sum::<f32>() + 12.0;
+            // Overlaps its parent by a few pixels so the pointer never crosses a dead gap.
+            let sx = if x + MENU_W + SUB_W > self.window.size.width - 8.0 { (x - SUB_W + 4.0).max(8.0) } else { x + MENU_W - 4.0 };
+            let sy = (y + open_y).min(self.window.size.height - sub_h - 8.0).max(8.0);
+            let panel = self.menu_panel(inner, false, None, SUB_W);
+            layers.push(container(panel).padding(Padding { top: sy, right: 0.0, bottom: 0.0, left: sx }).width(Fill).height(Fill).into());
+        }
+        // A click anywhere outside closes the menu. A right click passes through, so the row under it opens its own
+        // menu at once; where nothing takes it, the subscription closes this one.
+        mouse_area(iced::widget::Stack::with_children(layers)).on_press(Msg::Menu(MenuMsg::Pick(Box::new(Msg::Noop)))).on_middle_press(Msg::Menu(MenuMsg::Pick(Box::new(Msg::Noop)))).into()
+    }
+
+    pub(crate) fn confirm_layer<'a>(&'a self, c: &'a Confirm) -> El<'a> {
+        let dialog = container(
+            column![
+                row![icon(Ico::Alert, 18.0, Tone::Danger), text("Are you sure?").size(16).font(th::semibold())].spacing(10).align_y(Center),
+                text(c.text.as_str()).size(12.5).style(th::t_dim),
+                Space::new().height(6),
+                row![
+                    Space::new().width(Fill),
+                    button(text("Cancel").size(13)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).padding([7, 14]).style(th::ghost),
+                    button(text(c.ok).size(13)).on_press(Msg::Menu(MenuMsg::ConfirmYes)).padding([7, 14]).style(th::danger),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8),
+        )
+        .padding(22)
+        .width(400)
+        .style(th::menu_box);
+        mouse_area(container(dialog).center(Fill).style(th::scrim)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).on_middle_press(Msg::Noop).into()
+    }
+}
