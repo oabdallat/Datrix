@@ -3,7 +3,7 @@
 use crate::app::App;
 use crate::connections::providers;
 use crate::drivers::jdbc_preset;
-use datrix_core::{Connection, ConnectionConfig, Dialect, Value};
+use datrix_core::{ConnectionConfig, Dialect};
 
 /// Best guess of the database behind an ODBC connection string from the driver or DSN it names.
 fn odbc_guess(cs: &str) -> Option<&'static str> {
@@ -19,22 +19,6 @@ fn odbc_guess(cs: &str) -> Option<&'static str> {
         .into_iter()
         .find(|(k, _)| l.contains(k))
         .map(|(_, id)| id)
-}
-
-/// Asks a generic (ODBC / custom JDBC) server what it is, so quoting matches the real database:
-/// a MySQL behind ODBC needs backslash escaping, SQL Server needs `N''`. None = unknown (ANSI).
-pub(super) fn probe_dialect(c: &mut dyn Connection) -> Option<Dialect> {
-    // A stock MySQL answers VERSION() with just "8.0.36", so the last probe asks for the server's comment
-    // ("MySQL Community Server - GPL", "mariadb.org binary distribution"), which names the product.
-    for q in ["SELECT VERSION()", "SELECT @@VERSION", "SELECT @@version_comment"] {
-        if let Ok(rs) = c.execute(q, 1)
-            && let Some(Value::Text(t)) = rs.rows.first().and_then(|r| r.first())
-            && let Some(d) = Dialect::from_server(t)
-        {
-            return Some(d);
-        }
-    }
-    None
 }
 
 impl App {

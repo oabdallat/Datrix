@@ -4,9 +4,9 @@ use crate::app::{App, Msg};
 use crate::connections::{After, ConnectionsMsg};
 use crate::drivers::jdbc_preset;
 use crate::menu::MenuMsg;
-use crate::sessions::flavor::probe_dialect;
 use crate::sessions::{ConnBox, Connected, Hold, Session, SessionsMsg, blocking, objects_or_note};
 use crate::sidebar::tree;
+use datrix_application::queries::probe_dialect;
 use datrix_plugins as plugins;
 use datrix_tunnel as tunnel;
 use iced::Task;
@@ -57,7 +57,7 @@ impl App {
                 let tables = c.tables().map_err(|e| e.to_string())?;
                 let objects = objects_or_note(c.as_mut());
                 let generic = full.driver == "odbc" || (full.driver == "jdbc" && jdbc_preset("jdbc", &full.options).is_none());
-                let dialect = if generic { probe_dialect(c.as_mut()) } else { None };
+                let dialect = if generic { probe_dialect::execute(c.as_mut()) } else { None };
                 Ok((ConnBox(Arc::new(Mutex::new(c)), cancel), tables, objects, Hold(t.map(Arc::new)), dialect))
             }),
             move |r| Msg::Sessions(SessionsMsg::Connected(name.clone(), r)),

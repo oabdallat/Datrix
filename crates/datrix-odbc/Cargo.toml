@@ -11,3 +11,6 @@ odbc-api = "30.1.0"
 [[bin]]
 name = "datrix-plugin-odbc"
 path = "src/main.rs"
+
+[lints]
+workspace = true

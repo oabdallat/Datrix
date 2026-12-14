@@ -70,7 +70,7 @@ As a <role>, I want <capability> so that <outcome>.
 - [ ] <incl. an edge case and per-driver capability behaviour>
 
 ## Implementation notes
-<Where it fits: which use case in datrix-application, Capabilities/Dialect flag, Msg in update.rs, view in view.rs, plugin protocol impact. Respect docs/ARCHITECTURE.md rules.>
+<Where it fits: which use case in datrix-application, Capabilities/Dialect flag, feature module in datrix-app (its message and view), plugin protocol impact. Respect docs/ARCHITECTURE.md rules.>
 
 ## Out of scope
 <What this ticket deliberately excludes.>

@@ -67,7 +67,7 @@ app icon uses it up to 32 px and the full mark from 48 px.
 - The window uses the OS title bar. `mark-tables.svg` and `mark-cell.svg` remain as the two-layer source of the mark.
 - Title-bar icon: `assets/brand/icon-64.rgba` (raw RGBA, no image-decoding dependency), set in `main.rs`.
 - Executable, taskbar and Alt-Tab icon: `build.rs` embeds `assets/brand/icon.ico` on Windows through
-  `winresource`, and `set_big_icon` in `main.rs` hands it to the window as its big icon (winit sets only
+  `winresource`, and `set_big_icon` in `platform.rs` hands it to the window as its big icon (winit sets only
   the small one). It needs `windres` (MinGW) or `rc.exe` on PATH; without one the build still succeeds
   and warns.
 - `icon.ico` keeps PNG compression for 256 px only; smaller entries are 32-bit DIBs, the format every

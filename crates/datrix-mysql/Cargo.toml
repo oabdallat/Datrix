@@ -11,3 +11,6 @@ mysql = "28.0.4"
 [[bin]]
 name = "datrix-plugin-mysql"
 path = "src/main.rs"
+
+[lints]
+workspace = true

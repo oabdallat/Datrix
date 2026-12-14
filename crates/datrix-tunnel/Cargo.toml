@@ -6,3 +6,6 @@ edition = "2024"
 description = "Infrastructure: SSH tunnels through the system ssh client."
 
 [dependencies]
+
+[lints]
+workspace = true

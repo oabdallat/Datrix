@@ -35,8 +35,20 @@ Support crate: `datrix-contract` holds the driver contract suite and the layer-r
    Signature: `fn execute(conn: &mut dyn Connection, d: Dialect, ...) -> Result<T>`.
    Keep a pure `sql(...)` builder next to it so it can be unit-tested without a database.
 2. Add one test: a pure assertion on the SQL, plus one SQLite round trip.
-3. In `datrix-app/src/update.rs` add a `Msg` variant, spawn the use case through `blocking(...)`,
-   and handle its result message. Rendering goes in `view.rs`.
+3. In the feature's folder in `datrix-app` add a variant to its message enum, spawn the use case through
+   `blocking(...)`, and handle its result message. Rendering goes in the feature's `view.rs`.
+
+## Inside datrix-app
+
+One module per feature: `connections`, `drivers`, `sessions`, `sidebar`, `tabs`, `editor`, `results`, `menu`, `er`,
+`settings`, `objects`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
+also have a `State`. `app.rs` ties them together: `App` holds the states, `Msg` wraps the feature messages
+(`Msg::Editor(EditorMsg::Run)`), `update` passes each to its feature. `shell.rs` and `workspace.rs` lay out the window,
+`widgets.rs`, `theme.rs` and `icons.rs` are shared, `platform.rs` holds what only one operating system needs.
+
+* A new thing the user can do goes to the feature it belongs to, not to `app.rs`.
+* `tests/` drives the whole app with messages and draws it without a window.
+* Functions stay under 100 lines (Clippy's `too_many_lines`, an error in CI).
 
 ## Adding a driver
 
@@ -90,8 +102,9 @@ UI thread            worker thread (one per run)           database
 
 ## SQL suggestions
 
-`queries/autocomplete.rs` is pure: text, cursor and the known schema in, a ranked list out (vocabulary per dialect in
-`sql_words.rs`). It names the tables whose columns it lacks; the app (`hints.rs`) reads those and the foreign keys in the
+`queries/autocomplete/` is pure: text, cursor and the known schema in, a ranked list out. `tokens` splits the text,
+`statement` finds the tables in scope and their columns, `context` tells what fits at the cursor, `suggest` offers it and
+`candidates` ranks it (vocabulary per dialect in `sql_words.rs`). It names the tables whose columns it lacks; the app (`hints.rs`) reads those and the foreign keys in the
 background, once each (a failed read is retried after 5 seconds), and refills the open list. iced's text editor does not expose its caret, so `hints::Watch` wraps it
 and reads the position it reports to the input method. Enter only takes a suggestion where no new name can stand, so it
 never swallows an alias; Tab always takes one.
