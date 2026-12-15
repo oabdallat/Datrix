@@ -56,17 +56,14 @@ impl App {
         let Some(s) = self.session(sess) else { return Task::none() };
         let pks: Vec<String> =
             s.cols.get(table).into_iter().flatten().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
-        let (d, table, rs) = (self.dialect(sess), table.clone(), rs.clone());
-        // A block of rows is all-or-nothing, unless the session already holds a manual transaction.
-        let own_tx = last > first && !s.manual;
-        let conn = s.conn.clone();
+        let (d, sess, table, rs) = (self.dialect(sess), sess.clone(), table.clone(), rs.clone());
         let count = last - first + 1;
         if let Some(t) = self.tab(id) {
             t.changed = Some(if count == 1 { "1 row deleted".into() } else { format!("{count} rows deleted") });
         }
-        self.exec_one(id, conn, true, move |conn| {
+        self.exec_one(id, &sess, true, vec![], move |conn, in_tx| {
             let pks: Vec<&str> = pks.iter().map(String::as_str).collect();
-            delete_row::execute_rows(conn, d, &table, &rs, &pks, first..=last, own_tx)
+            delete_row::execute_rows(conn, d, &table, &rs, &pks, first..=last, in_tx)
         })
     }
 

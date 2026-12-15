@@ -6,7 +6,7 @@ use crate::sessions::{blocking, with_conn};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn};
-use datrix_application::commands::import_csv;
+use datrix_application::commands::{import_csv, transaction};
 use iced::widget::{container, row};
 use iced::{Center, Fill, Task};
 use std::sync::Arc;
@@ -63,12 +63,15 @@ impl App {
         };
         let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
         let bs = self.dialect(&sess);
-        // Manual-commit mode with work already pending: the import uses a savepoint inside it.
-        let in_tx = self.session(&sess).is_some_and(|s| s.pending);
+        // Manual commit: the import is a savepoint inside the user's transaction.
+        let (begin, in_tx) = self.enter_tx(&sess);
         self.status = format!("Importing {} rows...", p.rows.len());
         Task::perform(
             blocking(move || {
                 let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(d) = begin {
+                    transaction::begin(g.as_mut(), d).map_err(|e| e.to_string())?;
+                }
                 import_csv::run(g.as_mut(), &table, &p, bs, in_tx)
             }),
             move |r| Msg::Transfer(TransferMsg::ImportDone(id, r)),

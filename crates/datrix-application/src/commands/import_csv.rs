@@ -120,13 +120,13 @@ fn insert_batch(table: &str, cols: &[String], rows: &[Vec<String>], first: usize
 
 /// How an import protects itself: its own transaction, or a savepoint inside the one the user already
 /// has open (so their earlier uncommitted work is neither committed nor rolled back by the import).
-struct Guard {
-    begin: &'static str,
-    commit: Option<&'static str>,
-    rollback: &'static str,
+pub(super) struct Guard {
+    pub(super) begin: &'static str,
+    pub(super) commit: Option<&'static str>,
+    pub(super) rollback: &'static str,
 }
 
-fn guard(in_user_tx: bool, d: Dialect) -> Guard {
+pub(super) fn guard(in_user_tx: bool, d: Dialect) -> Guard {
     match (in_user_tx, d) {
         (false, Dialect::SqlServer) => Guard { begin: "BEGIN TRANSACTION", commit: Some("COMMIT"), rollback: "ROLLBACK" },
         (false, _) => Guard { begin: "BEGIN", commit: Some("COMMIT"), rollback: "ROLLBACK" },
@@ -138,7 +138,7 @@ fn guard(in_user_tx: bool, d: Dialect) -> Guard {
 
 /// Can a failed insert into `table` be undone? BEGIN succeeds on every MySQL engine, but only
 /// InnoDB/NDB tables actually roll back (MyISAM, MEMORY, ARCHIVE keep what was inserted).
-fn rolls_back(conn: &mut dyn Connection, table: &str, d: Dialect) -> bool {
+pub(super) fn rolls_back(conn: &mut dyn Connection, table: &str, d: Dialect) -> bool {
     if d != Dialect::MySql {
         return true;
     }

@@ -261,3 +261,73 @@ fn a_missing_table_shows_its_error() {
     let t = app.active_tab();
     assert!(matches!(t.result, Some(Err(_))) && !t.running);
 }
+
+/// What the database itself says, not the grid.
+fn ask(app: &App, sql: &str) -> String {
+    with_conn(&app.sessions[0].conn, |c| c.execute(sql, 1)).unwrap().rows[0][0].to_string()
+}
+
+const PAIR: [&str; 2] = ["CREATE TABLE t(id INTEGER PRIMARY KEY, n INT CHECK (n < 100))", "INSERT INTO t VALUES (1,1),(2,2),(3,3)"];
+
+#[test]
+fn manual_commit_covers_grid_writes() {
+    let mut app = browsing(&PAIR, "t");
+    app.sessions[0].manual = true;
+    let id = app.active;
+    app.tab(id).unwrap().pending.insert((0, 1), Some("50".into()));
+    send(&mut app, Msg::Edits(EditsMsg::SaveEdits));
+    assert!(app.sessions[0].pending, "{}", app.status);
+    send(&mut app, Msg::Edits(EditsMsg::StartInsert));
+    send(&mut app, Msg::Edits(EditsMsg::InsertField("id".into(), "9".into())));
+    send(&mut app, Msg::Edits(EditsMsg::DoInsert));
+    app.tab(id).unwrap().selected = Some((1, 0));
+    send(&mut app, Msg::Edits(EditsMsg::DeleteRow));
+    send(&mut app, Msg::Edits(EditsMsg::DeleteRow));
+    assert_eq!(rows(&app), ["1", "3", "9"]);
+    // A write that fails takes back only itself.
+    app.tab(id).unwrap().pending.insert((1, 1), Some("500".into()));
+    send(&mut app, Msg::Edits(EditsMsg::SaveEdits));
+    assert!(app.status.contains("CHECK"), "{}", app.status);
+    assert_eq!(ask(&app, "SELECT sum(n) FROM t"), "53");
+    send(&mut app, Msg::Sessions(SessionsMsg::Rollback("m".into())));
+    assert_eq!((ask(&app, "SELECT count(*) FROM t"), ask(&app, "SELECT sum(n) FROM t"), app.sessions[0].pending), ("3".into(), "6".into(), false));
+}
+
+#[test]
+fn several_edits_are_saved_together_or_not_at_all() {
+    let mut app = browsing(&PAIR, "t");
+    let id = app.active;
+    app.tab(id).unwrap().pending = [((0, 1), Some("10".into())), ((1, 1), Some("500".into())), ((2, 1), Some("30".into()))].into();
+    send(&mut app, Msg::Edits(EditsMsg::SaveEdits));
+    assert_eq!((ask(&app, "SELECT sum(n) FROM t"), app.active_tab().pending.len()), ("6".into(), 3), "{}", app.status);
+    assert!(app.status.contains("nothing was changed"), "{}", app.status);
+    app.tab(id).unwrap().pending.insert((1, 1), Some("20".into()));
+    send(&mut app, Msg::Edits(EditsMsg::SaveEdits));
+    assert_eq!((ask(&app, "SELECT sum(n) FROM t"), app.active_tab().pending.len()), ("60".into(), 0));
+}
+
+#[test]
+fn edits_that_could_not_be_undone_are_no_longer_staged() {
+    let mut app = browsing(&PAIR, "t");
+    let id = app.active;
+    // A transaction the app does not know of: BEGIN is refused, as on ClickHouse.
+    with_conn(&app.sessions[0].conn, |c| c.execute("BEGIN", 1)).unwrap();
+    app.tab(id).unwrap().pending = [((0, 1), Some("10".into())), ((1, 1), Some("500".into()))].into();
+    send(&mut app, Msg::Edits(EditsMsg::SaveEdits));
+    let t = app.active_tab();
+    assert_eq!((t.pending.keys().copied().collect::<Vec<_>>(), t.original(0, 1)), (vec![(1, 1)], "10".to_string()), "{}", app.status);
+    assert!(app.status.contains("1 change before it was kept"), "{}", app.status);
+}
+
+#[test]
+fn a_csv_import_waits_for_commit_in_manual_mode() {
+    let mut app = browsing(&PAIR, "t");
+    app.sessions[0].manual = true;
+    let id = app.active;
+    let csv = datrix_application::commands::import_csv::parse_for_table("id,n\n7,7\n8,8\n", &["id".into(), "n".into()]).unwrap();
+    app.tab(id).unwrap().import = Some(std::sync::Arc::new(csv));
+    send(&mut app, Msg::Transfer(crate::results::transfer::TransferMsg::DoImport));
+    assert_eq!((rows(&app).len(), app.sessions[0].pending), (5, true), "{}", app.status);
+    send(&mut app, Msg::Sessions(SessionsMsg::Rollback("m".into())));
+    assert_eq!(ask(&app, "SELECT count(*) FROM t"), "3");
+}

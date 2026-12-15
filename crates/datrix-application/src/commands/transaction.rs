@@ -1,5 +1,6 @@
 //! Opening and ending a transaction.
 
+use super::import_csv::{guard, rolls_back};
 use crate::Result;
 use datrix_core::{Connection, Dialect};
 
@@ -23,6 +24,36 @@ pub fn begin(conn: &mut dyn Connection, d: Dialect) -> Result<bool> {
 pub fn end(conn: &mut dyn Connection, commit: bool) -> Result<()> {
     conn.execute(if commit { "COMMIT" } else { "ROLLBACK" }, 1)?;
     Ok(())
+}
+
+/// Why [`atomic`] failed, and how many of its writes are in the database all the same.
+#[derive(Debug, Clone)]
+pub struct Failed {
+    pub error: String,
+    pub kept: usize,
+}
+
+/// Runs the writes of `f` all-or-nothing: in a transaction of their own, or behind a savepoint in the one the user has
+/// open (on PostgreSQL a failed statement would otherwise make the user's earlier work impossible to commit). `f` counts
+/// its finished writes. Where nothing can be undone (ClickHouse, MyISAM...) they stay, and the error says so.
+pub fn atomic(conn: &mut dyn Connection, d: Dialect, table: &str, in_user_tx: bool, f: impl FnOnce(&mut dyn Connection, &mut usize) -> Result<()>) -> std::result::Result<(), Failed> {
+    let g = guard(in_user_tx, d);
+    let began = conn.execute(g.begin, 1).is_ok();
+    let mut done = 0;
+    let mut r = f(conn, &mut done);
+    if let (Ok(()), true, Some(end)) = (&r, began, g.commit) {
+        r = conn.execute(end, 1).map(|_| ()).map_err(|e| format!("commit failed: {e}").into());
+    }
+    let Err(e) = r else { return Ok(()) };
+    let undone = began && conn.execute(g.rollback, 1).is_ok() && rolls_back(conn, table, d);
+    let kept = if undone { 0 } else { done };
+    let note = match (done, kept) {
+        (0, _) => String::new(),
+        (_, 0) => "; nothing was changed".to_string(),
+        (_, 1) => "; 1 change before it was kept".to_string(),
+        (_, n) => format!("; {n} changes before it were kept"),
+    };
+    Err(Failed { error: format!("{e}{note}"), kept })
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 use crate::app::{App, Msg};
 use crate::sessions::{SessionsMsg, blocking};
 use datrix_application::commands::transaction;
+use datrix_core::Dialect;
 use iced::Task;
 
 impl App {
@@ -20,6 +21,16 @@ impl App {
         }
         self.status = format!("{sess}: {} commit", if manual { "manual" } else { "auto" });
         Task::none()
+    }
+
+    /// Before a statement the user asked for runs on `sess`: in manual mode it belongs to the user's transaction. Gives the
+    /// dialect to open that transaction with, when none is open yet, and whether there is one.
+    pub(crate) fn enter_tx(&mut self, sess: &str) -> (Option<Dialect>, bool) {
+        let d = self.dialect(sess);
+        let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return (None, false) };
+        let begin = (s.manual && !s.pending).then_some(d);
+        s.pending = s.manual;
+        (begin, s.manual)
     }
 
     pub(super) fn tx_done(&mut self, sess: String, what: &'static str, r: Result<(), String>) -> Task<Msg> {

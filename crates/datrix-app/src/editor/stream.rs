@@ -180,14 +180,7 @@ impl App {
         // Manual commit: open the transaction before the first statement after a Commit / Rollback.
         // Not for rows read because the user scrolled: that must not leave a transaction open behind their back.
         let scrolled = self.tab(tab_id).is_some_and(|t| t.table.is_some()) && matches!(load, Load::Append(_) | Load::Replace { keep_selection: true, .. });
-        let begin = match self.session(&sess) {
-            _ if scrolled => None,
-            Some(s) if s.manual && !s.pending => Some(self.dialect(&sess)),
-            _ => None,
-        };
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess && !scrolled) {
-            s.pending = s.manual;
-        }
+        let begin = if scrolled { None } else { self.enter_tx(&sess).0 };
         let stop = Arc::new(AtomicBool::new(false));
         let mut run = 0;
         self.status = if matches!(load, Load::Fresh) { "Running..." } else { "Loading rows..." }.into();
