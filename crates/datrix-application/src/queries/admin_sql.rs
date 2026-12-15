@@ -5,7 +5,7 @@
 //! `db2` (anything else gets generic ANSI text).
 
 use crate::Result;
-use datrix_core::{Connection, DbObject, Dialect, Value};
+use datrix_core::{Connection, DbObject, Dialect, TableRef, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admin {
@@ -100,9 +100,9 @@ pub fn tools_on_table(flavor: &str) -> Vec<Admin> {
 }
 
 /// `CREATE INDEX` on a table, for `col` or a placeholder.
-fn index_sql(flavor: &str, d: Dialect, table: &str, col: Option<&str>) -> String {
-    let t = d.quote_table(table);
-    let name = d.quote_ident(&format!("ix_{}_{}", table.rsplit('.').next().unwrap_or(table), col.unwrap_or("column")));
+fn index_sql(flavor: &str, d: Dialect, table: Option<&TableRef>, col: Option<&str>) -> String {
+    let t = table.map_or_else(|| "<table>".to_string(), |t| d.quote_table(t));
+    let name = d.quote_ident(&format!("ix_{}_{}", table.map_or("table", |t| t.name.as_str()), col.unwrap_or("column")));
     let col = col.map_or_else(|| "<column>".to_string(), |c| d.quote_ident(c));
     if flavor == "clickhouse" {
         format!("ALTER TABLE {t}\nADD INDEX {name} ({col}) TYPE minmax GRANULARITY 1;\n")
@@ -117,11 +117,10 @@ fn semi(d: Dialect) -> &'static str {
 }
 
 /// The statement for `kind`. `schema` is where a new table, view or sequence goes (empty: the connection's
-/// default); `table` is the table the menu was opened on (empty elsewhere).
-pub fn sql(kind: Admin, flavor: &str, d: Dialect, schema: &str, table: &str) -> String {
-    let t = if table.is_empty() { "<table>".to_string() } else { d.quote_table(table) };
-    let base = table.rsplit('.').next().unwrap_or(table);
-    let base = if base.is_empty() { "table" } else { base };
+/// default); `table` is the table the menu was opened on, if any.
+pub fn sql(kind: Admin, flavor: &str, d: Dialect, schema: &str, table: Option<&TableRef>) -> String {
+    let t = table.map_or_else(|| "<table>".to_string(), |t| d.quote_table(t));
+    let base = table.map_or("table", |t| t.name.as_str());
     let id = |s: &str| d.quote_ident(s);
     let schema = real_schema(flavor, schema);
     let new = |s: &str| if schema.is_empty() { id(s) } else { format!("{}.{}", id(schema), id(s)) };
@@ -195,7 +194,7 @@ pub fn sql(kind: Admin, flavor: &str, d: Dialect, schema: &str, table: &str) -> 
             "mysql" => format!("ANALYZE TABLE {t};\n"),
             "sqlserver" => format!("UPDATE STATISTICS {t};\n"),
             "oracle" => format!("ANALYZE TABLE {t} COMPUTE STATISTICS\n"),
-            "db2" => format!("CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE {}')\n", table.replace('\'', "''")),
+            "db2" => format!("CALL SYSPROC.ADMIN_CMD('RUNSTATS ON TABLE {}')\n", t.replace('\'', "''")),
             _ => format!("ANALYZE {t};\n"),
         },
         Admin::Vacuum => match flavor {
@@ -222,11 +221,11 @@ pub enum ColumnOp {
     Drop,
 }
 
-pub fn column_sql(op: ColumnOp, flavor: &str, d: Dialect, table: &str, col: &str) -> String {
+pub fn column_sql(op: ColumnOp, flavor: &str, d: Dialect, table: &TableRef, col: &str) -> String {
     let (t, c) = (d.quote_table(table), d.quote_ident(col));
     let new = d.quote_ident(&format!("{col}_new"));
     match op {
-        ColumnOp::Index => index_sql(flavor, d, table, Some(col)),
+        ColumnOp::Index => index_sql(flavor, d, Some(table), Some(col)),
         ColumnOp::Rename if flavor == "sqlserver" => format!("EXEC sp_rename {}, {}, 'COLUMN';\n", d.quote_str(&format!("{t}.{c}")), d.quote_str(&format!("{col}_new"))),
         // Not rebuilt as CHANGE COLUMN here: that silently drops any attribute (default, comment...) left out of it.
         ColumnOp::Rename if flavor == "mysql" => format!(
@@ -238,9 +237,8 @@ pub fn column_sql(op: ColumnOp, flavor: &str, d: Dialect, table: &str, col: &str
 }
 
 /// A table or view as a [`DbObject`], for [`drop_sql`] and [`rename_sql`].
-pub fn relation(name: &str, is_view: bool) -> DbObject {
-    let (schema, n) = name.split_once('.').unwrap_or(("", name));
-    DbObject::new(if is_view { "view" } else { "table" }, schema, n, "", "")
+pub fn relation(t: &TableRef, is_view: bool) -> DbObject {
+    DbObject::new(if is_view { "view" } else { "table" }, t.schema.as_deref().unwrap_or(""), &t.name, "", "")
 }
 
 /// Drivers show any `PUBLIC` as `public`. Only PostgreSQL really spells it that way, so elsewhere (H2) the name is left
@@ -431,24 +429,24 @@ mod tests {
                 _ => Dialect::Ansi,
             };
             for k in create_on_connection(f) {
-                assert!(sql(k, f, d, "", "").len() > 5, "{f} {k:?}");
+                assert!(sql(k, f, d, "", None).len() > 5, "{f} {k:?}");
             }
             for k in create_on_table(f).into_iter().chain(tools_on_table(f)) {
-                assert!(!sql(k, f, d, "s", "s.t").is_empty(), "{f} {k:?}");
+                assert!(!sql(k, f, d, "s", Some(&"s.t".into())).is_empty(), "{f} {k:?}");
             }
         }
     }
 
     #[test]
     fn examples() {
-        assert_eq!(sql(Admin::Truncate, "postgres", Dialect::Ansi, "s", "s.t"), "TRUNCATE TABLE \"s\".\"t\"\n  RESTART IDENTITY;\n");
-        assert_eq!(sql(Admin::Optimize, "mysql", Dialect::MySql, "", "t"), "OPTIMIZE TABLE `t`;\n");
-        assert!(sql(Admin::Column, "sqlserver", Dialect::SqlServer, "dbo", "dbo.t").contains("ADD \"new_column\""));
+        assert_eq!(sql(Admin::Truncate, "postgres", Dialect::Ansi, "s", Some(&"s.t".into())), "TRUNCATE TABLE \"s\".\"t\"\n  RESTART IDENTITY;\n");
+        assert_eq!(sql(Admin::Optimize, "mysql", Dialect::MySql, "", Some(&"t".into())), "OPTIMIZE TABLE `t`;\n");
+        assert!(sql(Admin::Column, "sqlserver", Dialect::SqlServer, "dbo", Some(&"dbo.t".into())).contains("ADD \"new_column\""));
         assert!(!create_on_table("sqlite").contains(&Admin::ForeignKey));
-        assert!(sql(Admin::Table, "postgres", Dialect::Ansi, "audit", "").starts_with("CREATE TABLE \"audit\".\"new_table\""), "a new table goes in the schema it was asked for in");
-        assert!(sql(Admin::View, "postgres", Dialect::Ansi, "s", "s.t").contains("FROM \"s\".\"t\""));
-        assert_eq!(column_sql(ColumnOp::Index, "postgres", Dialect::Ansi, "s.t", "a"), "CREATE INDEX \"ix_t_a\"\nON \"s\".\"t\" (\"a\");\n");
-        assert_eq!(column_sql(ColumnOp::Rename, "sqlserver", Dialect::SqlServer, "dbo.t", "a"), "EXEC sp_rename '\"dbo\".\"t\".\"a\"', 'a_new', 'COLUMN';\n");
+        assert!(sql(Admin::Table, "postgres", Dialect::Ansi, "audit", None).starts_with("CREATE TABLE \"audit\".\"new_table\""), "a new table goes in the schema it was asked for in");
+        assert!(sql(Admin::View, "postgres", Dialect::Ansi, "s", Some(&"s.t".into())).contains("FROM \"s\".\"t\""));
+        assert_eq!(column_sql(ColumnOp::Index, "postgres", Dialect::Ansi, &"s.t".into(), "a"), "CREATE INDEX \"ix_t_a\"\nON \"s\".\"t\" (\"a\");\n");
+        assert_eq!(column_sql(ColumnOp::Rename, "sqlserver", Dialect::SqlServer, &"dbo.t".into(), "a"), "EXEC sp_rename '\"dbo\".\"t\".\"a\"', 'a_new', 'COLUMN';\n");
     }
 
     #[test]
@@ -457,7 +455,7 @@ mod tests {
         let pg = |x: DbObject| drop_sql("postgres", Dialect::Ansi, &x).map(|(_, sql)| sql);
         let my = |x: DbObject| drop_sql("mysql", Dialect::MySql, &x).map(|(_, sql)| sql);
         let ms = |x: DbObject| drop_sql("sqlserver", Dialect::SqlServer, &x).map(|(_, sql)| sql);
-        assert_eq!(pg(relation("audit.recent", true)).unwrap(), "DROP VIEW \"audit\".\"recent\";\n", "a view is not dropped as a table");
+        assert_eq!(pg(relation(&"audit.recent".into(), true)).unwrap(), "DROP VIEW \"audit\".\"recent\";\n", "a view is not dropped as a table");
         assert_eq!(pg(o("function", "public", "add1(a integer)", "", "")).unwrap(), "DROP FUNCTION \"public\".\"add1\"(a integer);\n");
         assert_eq!(pg(o("trigger", "public", "trg", "orders", "")).unwrap(), "DROP TRIGGER \"trg\" ON \"public\".\"orders\";\n");
         assert_eq!(pg(o("database", "", "app", "current \u{b7} 8 MB", "")), None, "not the database you are in");
@@ -472,14 +470,14 @@ mod tests {
         assert_eq!(pg(o("aggregate", "public", "n()", "", "")).unwrap(), "DROP AGGREGATE \"public\".\"n\"(*);\n");
         let h2 = drop_sql("other", Dialect::Ansi, &o("sequence", "public", "S", "", "")).unwrap().1;
         assert_eq!(h2, "DROP SEQUENCE \"S\";\n", "its schema is really PUBLIC");
-        assert!(sql(Admin::Table, "other", Dialect::Ansi, "public", "").starts_with("CREATE TABLE \"new_table\""));
+        assert!(sql(Admin::Table, "other", Dialect::Ansi, "public", None).starts_with("CREATE TABLE \"new_table\""));
         assert_eq!(drop_sql("redis", Dialect::Ansi, &o("database", "", "db1", "", "")), None);
     }
 
     #[test]
     fn rename_only_where_the_database_can() {
-        let t = relation("t", false);
-        let v = relation("s.v", true);
+        let t = relation(&"t".into(), false);
+        let v = relation(&"s.v".into(), true);
         assert_eq!(rename_sql("sqlite", Dialect::Ansi, &t).unwrap(), "ALTER TABLE \"t\" RENAME TO \"t_new\";\n");
         assert_eq!(rename_sql("sqlite", Dialect::Ansi, &v), None, "SQLite cannot rename a view");
         assert_eq!(rename_sql("postgres", Dialect::Ansi, &v).unwrap(), "ALTER VIEW \"s\".\"v\" RENAME TO \"v_new\";\n");
@@ -535,24 +533,24 @@ mod tests {
         for (fl, d, mut c, more) in runs {
             let mut run = |sql: &str| c.execute(sql, 100).unwrap_or_else(|e| panic!("{fl}: {sql}\n{e}"));
             relations.iter().chain(&more).for_each(|q| drop(run(q)));
-            run(&column_sql(ColumnOp::Index, fl, d, "ctxm_t", "b"));
-            run(&column_sql(ColumnOp::Rename, fl, d, "ctxm_t", "a"));
+            run(&column_sql(ColumnOp::Index, fl, d, &"ctxm_t".into(), "b"));
+            run(&column_sql(ColumnOp::Rename, fl, d, &"ctxm_t".into(), "a"));
             for (n, view) in [("ctxm_t", false), ("ctxm_v", true)] {
-                if let Some(q) = source_query(fl, d, &relation(n, view)) {
+                if let Some(q) = source_query(fl, d, &relation(&n.into(), view)) {
                     let rs = run(&q);
                     assert!(rs.rows.iter().flatten().any(|v| matches!(v, Value::Text(t) if t.to_lowercase().contains("ctxm_t"))), "{fl}: {q}");
                 }
             }
             run(&drop_sql(fl, d, &DbObject::new("index", "", "ix_ctxm_t_b", "ctxm_t", "")).unwrap().1);
-            run(&column_sql(ColumnOp::Drop, fl, d, "ctxm_t", "b"));
+            run(&column_sql(ColumnOp::Drop, fl, d, &"ctxm_t".into(), "b"));
             if fl == "postgres" {
-                let ddl = run(&source_query(fl, d, &relation("ctxm_o", true)).unwrap());
+                let ddl = run(&source_query(fl, d, &relation(&"ctxm_o".into(), true)).unwrap());
                 let Value::Text(ddl) = &ddl.rows[0][0] else { panic!("{ddl:?}") };
                 assert!(ddl.contains("WITH (security_invoker=true) AS\n"), "{ddl}");
                 run(ddl);
             }
             let mut list: Vec<DbObject> = c.objects().unwrap().into_iter().filter(|o| o.name.starts_with("ctxm") && o.kind != "tablesize").collect();
-            list.extend(c.tables().unwrap().iter().filter(|t| t.name.contains("ctxm_")).map(|t| relation(&t.name, t.is_view)));
+            list.extend(c.tables().unwrap().iter().filter(|t| t.name.name.contains("ctxm_")).map(|t| relation(&t.name, t.is_view)));
             assert!(fl != "postgres" || list.iter().any(|o| o.detail.ends_with(CONSTRAINT)), "the primary key's index is marked");
             list.retain(|o| !o.detail.ends_with(CONSTRAINT));
             // Dependants before what they depend on.
@@ -587,10 +585,10 @@ mod tests {
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER)", 1).unwrap();
         c.execute("CREATE INDEX t_id ON t(id)", 1).unwrap();
-        let sql = source_query("sqlite", Dialect::Ansi, &relation("t", false)).unwrap();
+        let sql = source_query("sqlite", Dialect::Ansi, &relation(&"t".into(), false)).unwrap();
         let ddl = read_source(c.as_mut(), &sql, Dialect::Ansi, "t").unwrap();
         assert!(ddl.starts_with("CREATE TABLE t(id INTEGER);\n\nCREATE INDEX t_id ON t(id);"), "{ddl}");
-        let none = source_query("sqlite", Dialect::Ansi, &relation("gone", false)).unwrap();
+        let none = source_query("sqlite", Dialect::Ansi, &relation(&"gone".into(), false)).unwrap();
         assert!(read_source(c.as_mut(), &none, Dialect::Ansi, "gone").unwrap_err().to_string().contains("no definition for gone"));
     }
 }

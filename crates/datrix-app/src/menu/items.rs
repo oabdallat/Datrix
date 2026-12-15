@@ -228,7 +228,7 @@ impl App {
     }
 
     fn create_item(&self, s: &str, schema: &str, a: Admin, label: String) -> Mi {
-        let sql = admin_sql::sql(a, self.flavor(s), self.dialect(s), schema, "");
+        let sql = admin_sql::sql(a, self.flavor(s), self.dialect(s), schema, None);
         item(Ico::Plus, label, Msg::Objects(ObjectsMsg::Script(s.to_string(), format!("Create {}", a.label().to_lowercase()), sql)))
     }
 
@@ -245,7 +245,7 @@ impl App {
             v.push(item(Ico::Edit, "Rename...", script("Rename", sql)));
         }
         if o.kind == "table" {
-            v.push(danger(Ico::Trash, "Truncate...", script("Truncate", admin_sql::sql(Admin::Truncate, fl, d, "", &table_name(o)))));
+            v.push(danger(Ico::Trash, "Truncate...", script("Truncate", admin_sql::sql(Admin::Truncate, fl, d, "", Some(&table_name(o))))));
         }
         if let Some((what, sql)) = admin_sql::drop_sql(fl, d, o) {
             v.push(danger(Ico::Trash, format!("Drop {}...", what.to_lowercase()), script("Drop", sql)));

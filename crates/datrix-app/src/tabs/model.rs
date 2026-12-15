@@ -3,7 +3,7 @@
 use crate::results::edits::Staged;
 use crate::results::{TableView, grid};
 use datrix_application::commands::import_csv;
-use datrix_core::{ResultSet, Value};
+use datrix_core::{ResultSet, TableRef, Value};
 use iced::widget::text_editor;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -42,7 +42,7 @@ pub(crate) struct Tab {
     pub(crate) view_h: f32,
     pub(crate) running: bool,
     /// Set for tabs opened from the schema tree; enables cell editing when the primary key is known.
-    pub(crate) table: Option<String>,
+    pub(crate) table: Option<TableRef>,
     /// Data / Structure switch and the WHERE condition of a table tab.
     pub(crate) view: TableView,
     pub(crate) filter: String,

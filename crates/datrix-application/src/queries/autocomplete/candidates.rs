@@ -3,7 +3,7 @@
 use super::statement::{Col, last};
 use super::{Item, Kind, Schema};
 use crate::queries::sql_words as words;
-use datrix_core::Dialect;
+use datrix_core::{Dialect, TableRef};
 use std::collections::BTreeSet;
 
 pub(super) struct Build<'a> {
@@ -67,6 +67,11 @@ impl Build<'_> {
         }
     }
 
+    /// A table the same way, behind its schema when it has one.
+    pub(super) fn table(&self, t: &TableRef) -> String {
+        t.parts().map(|p| self.name(p)).collect::<Vec<_>>().join(".")
+    }
+
     pub(super) fn column(&mut self, prio: u8, c: &Col, owner: &str, qualify: bool) {
         let insert = if qualify { format!("{owner}.{}", self.name(&c.name)) } else { self.name(&c.name) };
         let label = if qualify { format!("{owner}.{}", c.name) } else { c.name.clone() };
@@ -126,25 +131,23 @@ impl Build<'_> {
         let schema = self.schema;
         for (t, sys) in &schema.tables {
             let label = match within {
-                Some(s) => match t.name.split_once('.') {
-                    Some((own, n)) if own.eq_ignore_ascii_case(s) => n,
-                    None if s.eq_ignore_ascii_case("public") || s.eq_ignore_ascii_case("main") => t.name.as_str(),
+                Some(s) => match &t.name.schema {
+                    Some(own) if own.eq_ignore_ascii_case(s) => t.name.name.clone(),
+                    None if s.eq_ignore_ascii_case("public") || s.eq_ignore_ascii_case("main") => t.name.name.clone(),
                     _ => continue,
                 },
-                None => t.name.as_str(),
+                None => t.name.to_string(),
             };
-            // Behind a typed `schema.` the dots left are the table's own.
-            let parts = if within.is_some() { 1 } else { 2 };
-            let insert = label.splitn(parts, '.').map(|p| self.name(p)).collect::<Vec<_>>().join(".");
+            let insert = if within.is_some() { self.name(&t.name.name) } else { self.table(&t.name) };
             let (kind, detail) = if t.is_view { (Kind::View, "view") } else { (Kind::Table, "table") };
-            self.push(fit(label, &self.typed), prio + 2 * u8::from(*sys), kind, label, insert, if *sys { "system" } else { detail });
+            self.push(fit(&label, &self.typed), prio + 2 * u8::from(*sys), kind, &label, insert, if *sys { "system" } else { detail });
         }
     }
 
     pub(super) fn schemas(&mut self, prio: u8) {
         let schema = self.schema;
         let mut names: BTreeSet<&str> = schema.objects.iter().filter(|o| o.kind == "schema").map(|o| o.name.as_str()).collect();
-        names.extend(schema.tables.iter().filter_map(|(t, _)| t.name.split_once('.')).map(|(s, _)| s));
+        names.extend(schema.tables.iter().filter_map(|(t, _)| t.name.schema.as_deref()));
         for s in names {
             let insert = format!("{}.", self.name(s));
             self.push(fit(s, &self.typed), prio, Kind::Schema, s, insert, "schema");

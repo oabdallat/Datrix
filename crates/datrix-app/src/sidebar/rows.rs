@@ -260,15 +260,15 @@ impl App {
     fn table_rows<'a>(&self, mut col: Column<'a, Msg>, s: &'a Session, t: &TableInfo, sizes: &Sizes<'a>, ind: f32) -> Column<'a, Msg> {
         let open = s.open.contains(&t.name);
         // Inside a schema folder the schema is already the parent: show just the table, like DBeaver.
-        let label = if tree::has_tree(&s.objects) { t.name.split_once('.').map_or(t.name.as_str(), |(_, n)| n) } else { t.name.as_str() };
+        let label = if tree::has_tree(&s.objects) { t.name.name.clone() } else { t.name.to_string() };
         let b = trow(
             ind,
             Some(open),
             icon(if t.is_view { Ico::Eye } else { Ico::Table }, 14.0, Tone::Dim).into(),
-            text(label.to_string()).size(12.5).wrapping(text::Wrapping::None).into(),
-            sizes.bar(&t.name, label.chars().count(), self.sidebar.width - ind - 80.0),
+            text(label.clone()).size(12.5).wrapping(text::Wrapping::None).into(),
+            sizes.bar(&t.name.to_string(), label.chars().count(), self.sidebar.width - ind - 80.0),
         );
-        let b = self.row_tip(b, label, self.sidebar.width - ind - 50.0);
+        let b = self.row_tip(b, &label, self.sidebar.width - ind - 50.0);
         let key = format!("t:{}/{}", s.name, t.name);
         let active = self.sidebar.picked.as_deref() == Some(key.as_str());
         col = col.push(

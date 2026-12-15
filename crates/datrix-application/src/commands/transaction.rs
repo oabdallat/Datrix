@@ -2,7 +2,7 @@
 
 use super::import_csv::{guard, rolls_back};
 use crate::Result;
-use datrix_core::{Connection, Dialect};
+use datrix_core::{Connection, Dialect, TableRef};
 
 /// Statement that opens a transaction, or None when the database starts one implicitly (Oracle, Db2).
 fn begin_sql(d: Dialect) -> Option<&'static str> {
@@ -36,7 +36,7 @@ pub struct Failed {
 /// Runs the writes of `f` all-or-nothing: in a transaction of their own, or behind a savepoint in the one the user has
 /// open (on PostgreSQL a failed statement would otherwise make the user's earlier work impossible to commit). `f` counts
 /// its finished writes. Where nothing can be undone (ClickHouse, MyISAM...) they stay, and the error says so.
-pub fn atomic(conn: &mut dyn Connection, d: Dialect, table: &str, in_user_tx: bool, f: impl FnOnce(&mut dyn Connection, &mut usize) -> Result<()>) -> std::result::Result<(), Failed> {
+pub fn atomic(conn: &mut dyn Connection, d: Dialect, table: &TableRef, in_user_tx: bool, f: impl FnOnce(&mut dyn Connection, &mut usize) -> Result<()>) -> std::result::Result<(), Failed> {
     let g = guard(in_user_tx, d);
     let began = conn.execute(g.begin, 1).is_ok();
     let mut done = 0;
@@ -84,7 +84,7 @@ mod tests {
             run("CREATE TABLE dx_atomic(id INT PRIMARY KEY)");
             assert!(begin(c.as_mut(), d).unwrap());
             let insert = |c: &mut dyn Connection, ids: &[i32]| {
-                atomic(c, d, "dx_atomic", true, |c, done| {
+                atomic(c, d, &"dx_atomic".into(), true, |c, done| {
                     for i in ids {
                         c.execute(&format!("INSERT INTO dx_atomic VALUES ({i})"), 1)?;
                         *done += 1;

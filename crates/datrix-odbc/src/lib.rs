@@ -177,7 +177,7 @@ impl Connection for Odbc {
         let mut cat = datrix_core::catalog::list(self, &flavor);
         // Some drivers list only the current database's tables, by bare name (ClickHouse's: no schemas, the
         // database is the ODBC catalog). Its size rows come qualified (`default.t`): match the table list.
-        let listed: std::collections::HashSet<String> = listing.iter().map(|(s, t, _)| qualify(s, t)).collect();
+        let listed: std::collections::HashSet<String> = listing.iter().map(|(s, t, _)| qualify(s, t).to_string()).collect();
         if let Ok(db) = self.conn.current_catalog() {
             for o in cat.iter_mut().filter(|o| o.kind == "tablesize" && !listed.contains(&o.name)) {
                 if let Some(n) = o.name.strip_prefix(&format!("{db}.")).filter(|n| listed.contains(*n)) {
@@ -194,9 +194,9 @@ impl Connection for Odbc {
         Ok(out)
     }
 
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
-        // "schema.table" as listed by `tables`; a bare name matches in any schema.
-        let (schema, table) = table.split_once('.').unwrap_or(("", table));
+    fn columns(&mut self, table: &TableRef) -> Result<Vec<ColumnInfo>> {
+        // A name without a schema matches in any.
+        let (schema, table) = (table.schema.as_deref().unwrap_or(""), table.name.as_str());
         let mut v = Vec::new();
         for row in self.conn.columns("", schema, table, "").map_err(q)? {
             let row = row.map_err(q)?;
@@ -231,8 +231,8 @@ impl Odbc {
 }
 
 /// `schema.table`, or the bare name for `public` and for databases without schemas.
-fn qualify(schema: &str, table: &str) -> String {
-    if schema.is_empty() || schema.eq_ignore_ascii_case("public") { table.to_string() } else { format!("{schema}.{table}") }
+fn qualify(schema: &str, table: &str) -> TableRef {
+    TableRef::new(if schema.eq_ignore_ascii_case("public") { "" } else { schema }, table)
 }
 
 #[cfg(test)]
@@ -252,7 +252,7 @@ mod tests {
         let rs = c.execute("SELECT * FROM datrix_t", 1).unwrap();
         assert_eq!(rs.columns.len(), 2);
         assert!(rs.truncated && rs.rows.len() == 1);
-        assert!(c.tables().unwrap().iter().any(|t| t.name.to_lowercase().starts_with("datrix_t")));
+        assert!(c.tables().unwrap().iter().any(|t| t.name.to_string().to_lowercase().starts_with("datrix_t")));
         assert!(c.execute("SELEC nope", 1).is_err());
     }
 
@@ -264,7 +264,7 @@ mod tests {
         let mut c = OdbcDriver.connect(&cfg).unwrap();
         // Layout: no system views, user schemas listed, tables qualified by schema (dbo is not "public").
         c.execute("IF OBJECT_ID('dbo.datrix_lay') IS NULL CREATE TABLE dbo.datrix_lay(id INT PRIMARY KEY)", 1).unwrap();
-        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
+        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_string()).collect();
         assert!(names.contains(&"dbo.datrix_lay".to_string()), "{names:?}");
         let objs = c.objects().unwrap();
         assert!(objs.iter().any(|o| o.kind == "schema" && o.name == "dbo"));
@@ -273,7 +273,7 @@ mod tests {
         assert!(objs.iter().any(|o| o.kind == "database" && o.detail.contains("current")), "no current database");
         assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == "dbo.datrix_lay"), "no size for the new table");
         assert!(objs.iter().any(|o| o.kind == "tool"));
-        assert!(c.columns("dbo.datrix_lay").unwrap().iter().any(|x| x.name == "id"));
+        assert!(c.columns(&"dbo.datrix_lay".into()).unwrap().iter().any(|x| x.name == "id"));
         c.execute("DROP TABLE dbo.datrix_lay", 1).unwrap();
         streams_and_cancels(&mut c, MSSQL_SERIES, "WAITFOR DELAY '00:00:20'; SELECT 1", "SELECT 7 AS v");
     }
@@ -329,7 +329,7 @@ mod tests {
         assert_eq!(c.execute(one, 1).unwrap().rows.len(), 1, "usable after an error");
 
         let tables = c.tables().unwrap();
-        let t = tables.iter().find(|t| t.name.to_lowercase().ends_with("dx_any")).unwrap_or_else(|| panic!("dx_any not listed"));
+        let t = tables.iter().find(|t| t.name.to_string().to_lowercase().ends_with("dx_any")).unwrap_or_else(|| panic!("dx_any not listed"));
         assert!(c.columns(&t.name).unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id")), "columns of {}", t.name);
         let objs = c.objects().unwrap();
         let mut kinds: std::collections::BTreeMap<&str, usize> = Default::default();
@@ -338,9 +338,18 @@ mod tests {
         }
         eprintln!("flavor={flavor} tables={} objects={kinds:?}", tables.len());
         assert!(objs.iter().any(|o| o.kind == "database" && o.detail.contains("current")) || flavor == "oracle" || flavor == "db2", "no current database: {kinds:?}");
-        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == t.name), "no size row spelled {:?}", t.name);
+        assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == t.name.to_string()), "no size row spelled {:?}", t.name);
         assert!(objs.iter().any(|o| o.kind == "tool"), "no tools: {kinds:?}");
         c.execute("DROP TABLE dx_any", 1).unwrap();
+
+        // A dot in a table's name is part of it.
+        let d = Dialect::from_server(&flavor).unwrap_or_default();
+        let dotted = d.quote_ident("v1.0_dx");
+        let _ = c.execute(&format!("DROP TABLE {dotted}"), 1);
+        c.execute(&ddl.replace("dx_any", &dotted), 1).unwrap();
+        let t = c.tables().unwrap().into_iter().map(|t| t.name).find(|t| t.name == "v1.0_dx").expect("v1.0_dx is listed");
+        assert_eq!(c.columns(&t).unwrap().len(), 2, "columns of {t:?}");
+        c.execute(&format!("DROP TABLE {}", d.quote_table(&t)), 1).unwrap();
 
         streams_and_cancels(&mut c, series, slow, one);
     }

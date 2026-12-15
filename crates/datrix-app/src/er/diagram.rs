@@ -1,7 +1,7 @@
 //! Entity-relationship diagram: tables as boxes, foreign keys as lines from the FK column to the
 //! referenced column. Layout is computed once on load; drawing is cached on a canvas.
 
-use datrix_core::{ColumnInfo, ForeignKey};
+use datrix_core::{ColumnInfo, ForeignKey, TableRef};
 use iced::mouse;
 use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke, Text};
 use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
@@ -18,7 +18,7 @@ const LANE_X: f32 = 20.0;
 const LANE_Y: f32 = 15.0;
 
 pub struct Node {
-    pub name: String,
+    pub name: TableRef,
     pub cols: Vec<ColumnInfo>,
     pub pos: Point,
     pub size: Size,
@@ -36,15 +36,15 @@ pub struct Er {
     pub skipped: usize,
 }
 
-fn box_size(name: &str, cols: &[ColumnInfo]) -> Size {
+fn box_size(name: &TableRef, cols: &[ColumnInfo]) -> Size {
     let line = |c: &ColumnInfo| c.name.chars().count() + c.data_type.chars().count() + 4;
-    let longest = cols.iter().map(line).max().unwrap_or(0).max(name.chars().count() + 2);
+    let longest = cols.iter().map(line).max().unwrap_or(0).max(name.to_string().chars().count() + 2);
     Size::new((longest as f32 * CHAR_W + 24.0).max(140.0), HEAD_H + cols.len().max(1) as f32 * ROW_H + 6.0)
 }
 
 /// Related tables end up next to each other: walk the FK graph from the best-connected table.
-fn order(names: &[String], fks: &[ForeignKey]) -> Vec<usize> {
-    let idx = |n: &str| names.iter().position(|x| x == n);
+fn order(names: &[TableRef], fks: &[ForeignKey]) -> Vec<usize> {
+    let idx = |n: &TableRef| names.iter().position(|x| x == n);
     let mut adj = vec![vec![]; names.len()];
     for k in fks {
         if let (Some(a), Some(b)) = (idx(&k.table), idx(&k.ref_table))
@@ -71,10 +71,10 @@ fn order(names: &[String], fks: &[ForeignKey]) -> Vec<usize> {
     out
 }
 
-pub fn build(tables: Vec<(String, Vec<ColumnInfo>)>, fks: Vec<ForeignKey>) -> Er {
+pub fn build(tables: Vec<(TableRef, Vec<ColumnInfo>)>, fks: Vec<ForeignKey>) -> Er {
     let skipped = tables.len().saturating_sub(MAX_TABLES);
     let tables: Vec<_> = tables.into_iter().take(MAX_TABLES).collect();
-    let names: Vec<String> = tables.iter().map(|t| t.0.clone()).collect();
+    let names: Vec<TableRef> = tables.iter().map(|t| t.0.clone()).collect();
     let fks: Vec<ForeignKey> = fks.into_iter().filter(|k| names.contains(&k.table) && names.contains(&k.ref_table)).collect();
     let sizes: Vec<Size> = tables.iter().map(|(n, c)| box_size(n, c)).collect();
     let ord = order(&names, &fks);
@@ -108,8 +108,8 @@ pub fn build(tables: Vec<(String, Vec<ColumnInfo>)>, fks: Vec<ForeignKey>) -> Er
 }
 
 impl Er {
-    fn node(&self, name: &str) -> Option<&Node> {
-        self.nodes.iter().find(|n| n.name == name)
+    fn node(&self, name: &TableRef) -> Option<&Node> {
+        self.nodes.iter().find(|n| n.name == *name)
     }
 
     /// Corners of the line of foreign key `i`, from its column to the referenced one. It only runs in the gaps between
@@ -176,7 +176,7 @@ impl<M> canvas::Program<M> for View<'_> {
                     font: crate::theme::ui(),
                     ..Text::default()
                 };
-                f.fill_text(t(n.name.clone(), n.pos.x + 10.0, n.pos.y + 7.0, 15.0, text_c));
+                f.fill_text(t(n.name.to_string(), n.pos.x + 10.0, n.pos.y + 7.0, 15.0, text_c));
                 for (i, c) in n.cols.iter().enumerate() {
                     let y = n.pos.y + HEAD_H + i as f32 * ROW_H + 3.0;
                     let name = if c.primary_key { format!("{}  PK", c.name) } else { c.name.clone() };
@@ -205,7 +205,7 @@ mod tests {
     fn layout_places_everything_without_overlap() {
         let names = ["a", "b", "c", "d", "e", "f", "g"];
         let cols = |n: usize| (0..n).map(|i| col(if i == 0 { "id" } else { "some_longer_column_name" })).collect::<Vec<_>>();
-        let tables = names.iter().enumerate().map(|(i, n)| (n.to_string(), cols(1 + i * 2))).collect();
+        let tables = names.iter().enumerate().map(|(i, n)| ((*n).into(), cols(1 + i * 2))).collect();
         let er = build(tables, vec![fk("a", "b"), fk("b", "c"), fk("d", "e"), fk("e", "f"), fk("f", "g"), fk("zzz", "a")]);
         assert_eq!(er.nodes.len(), 7);
         assert_eq!(er.fks.len(), 5, "FKs to unknown tables are dropped");
@@ -224,7 +224,7 @@ mod tests {
     #[test]
     fn lines_never_cross_a_table() {
         let names: Vec<String> = (0..12).map(|i| format!("t{i}")).collect();
-        let tables = names.iter().enumerate().map(|(i, n)| (n.clone(), (0..1 + i % 5).map(|c| col(if c == 0 { "id" } else { "another_column" })).collect())).collect();
+        let tables = names.iter().enumerate().map(|(i, n)| (n.as_str().into(), (0..1 + i % 5).map(|c| col(if c == 0 { "id" } else { "another_column" })).collect())).collect();
         let all = names.iter().flat_map(|a| names.iter().map(|b| fk(a, b))).collect();
         let er = build(tables, all);
         assert_eq!(er.fks.len(), 144);
@@ -244,9 +244,9 @@ mod tests {
 
     #[test]
     fn related_tables_are_adjacent_in_the_walk() {
-        let names: Vec<String> = ["x1", "y1", "x2", "y2", "x3"].iter().map(|s| s.to_string()).collect();
+        let names = ["x1", "y1", "x2", "y2", "x3"].map(TableRef::from);
         let ord = order(&names, &[fk("x1", "x2"), fk("x2", "x3"), fk("y1", "y2")]);
-        let by_name: Vec<&str> = ord.iter().map(|i| names[*i].as_str()).collect();
+        let by_name: Vec<&str> = ord.iter().map(|i| names[*i].name.as_str()).collect();
         assert_eq!(by_name.len(), 5);
         let at = |n: &str| by_name.iter().position(|x| *x == n).unwrap();
         // the x-chain is visited as one run, then the y pair
@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn caps_table_count() {
-        let tables = (0..MAX_TABLES + 5).map(|i| (format!("t{i}"), vec![col("id")])).collect();
+        let tables = (0..MAX_TABLES + 5).map(|i| (format!("t{i}").into(), vec![col("id")])).collect();
         let er = build(tables, vec![]);
         assert_eq!((er.nodes.len(), er.skipped), (MAX_TABLES, 5));
         assert_eq!(build(vec![], vec![]).nodes.len(), 0);

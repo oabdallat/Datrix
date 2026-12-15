@@ -230,7 +230,7 @@ impl Connection for PgConn {
             .iter()
             .map(|r| {
                 let (s, n, t): (String, String, String) = (r.get(0), r.get(1), r.get(2));
-                TableInfo { name: if s == "public" { n } else { format!("{s}.{n}") }, is_view: t == "VIEW" }
+                TableInfo { name: TableRef::new(&s, n), is_view: t == "VIEW" }
             })
             .collect())
     }
@@ -239,8 +239,8 @@ impl Connection for PgConn {
         Ok(objects::read(&mut self.0))
     }
 
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
-        let (schema, name) = table.split_once('.').unwrap_or(("public", table));
+    fn columns(&mut self, table: &TableRef) -> Result<Vec<ColumnInfo>> {
+        let schema = table.schema.as_deref().unwrap_or("public");
         let rows = self
             .0
             .query(
@@ -251,7 +251,7 @@ impl Connection for PgConn {
                        AND tc.table_name = c.table_name AND k.column_name = c.column_name) \
                  FROM information_schema.columns c WHERE c.table_schema = $1 AND c.table_name = $2 \
                  ORDER BY c.ordinal_position",
-                &[&schema, &name],
+                &[&schema, &table.name],
             )
             .map_err(q)?;
         Ok(rows
@@ -277,7 +277,7 @@ impl Connection for PgConn {
             cols("conrelid", "conkey"),
             cols("confrelid", "confkey")
         );
-        let name = |s: String, n: String| if s == "public" { n } else { format!("{s}.{n}") };
+        let name = |s: &str, n: &str| TableRef::new(s, n);
         Ok(self
             .0
             .query(&sql, &[])
@@ -318,8 +318,8 @@ mod tests {
         assert_eq!(c.execute("INSERT INTO t_dx SELECT g, 'x'||g FROM generate_series(1,50) g", 10).unwrap().affected, Some(50));
         let rs = c.execute("SELECT * FROM t_dx ORDER BY id", 10).unwrap();
         assert!(rs.truncated && rs.rows.len() == 10 && rs.rows[0][0] == Value::Int(1));
-        assert!(c.tables().unwrap().iter().any(|t| t.name == "t_dx"));
-        assert!(c.columns("t_dx").unwrap()[0].primary_key);
+        assert!(c.tables().unwrap().iter().any(|t| t.name == "t_dx".into()));
+        assert!(c.columns(&"t_dx".into()).unwrap()[0].primary_key);
         assert!(c.execute("SELECT nope", 10).is_err());
         c.execute("DROP TABLE t_dx", 10).unwrap();
     }
@@ -405,7 +405,7 @@ mod tests {
             assert!(objs.iter().any(|o| o.kind == kind), "no {kind}");
         }
         assert!(objs.iter().any(|o| o.kind == "tablesize" && o.name == "nav.t" && o.detail.parse::<u64>().unwrap() > 0), "size of nav.t");
-        assert!(c.tables().unwrap().iter().any(|t| t.name == "nav.t") && c.tables().unwrap().iter().any(|t| t.name.starts_with("pg_catalog.")), "system tables are listed for the toggle");
+        assert!(c.tables().unwrap().iter().any(|t| t.name == "nav.t".into()) && c.tables().unwrap().iter().any(|t| t.name.schema.as_deref() == Some("pg_catalog")), "system tables are listed for the toggle");
         c.execute("DROP SCHEMA nav CASCADE", 1).unwrap();
     }
 
@@ -428,8 +428,8 @@ mod tests {
         c.execute("CREATE TABLE fk_p(a int, b int, PRIMARY KEY(a,b))", 1).unwrap();
         c.execute("CREATE TABLE fk_c(id int primary key, pa int, pb int, FOREIGN KEY (pa, pb) REFERENCES fk_p(a, b))", 1).unwrap();
         let fks = c.foreign_keys().unwrap();
-        let k = fks.iter().find(|k| k.table == "fk_c").expect("fk_c");
-        assert_eq!((k.ref_table.as_str(), k.columns.as_slice(), k.ref_columns.as_slice()), ("fk_p", &["pa".to_string(), "pb".to_string()][..], &["a".to_string(), "b".to_string()][..]));
+        let k = fks.iter().find(|k| k.table == "fk_c".into()).expect("fk_c");
+        assert_eq!((k.ref_table.name.as_str(), k.columns.as_slice(), k.ref_columns.as_slice()), ("fk_p", &["pa".to_string(), "pb".to_string()][..], &["a".to_string(), "b".to_string()][..]));
         for t in ["fk_c", "fk_p"] {
             c.execute(&format!("DROP TABLE {t}"), 1).unwrap();
         }

@@ -3,7 +3,7 @@
 //! in, rows out, so the layout is testable without a window.
 
 use datrix_application::queries::key_commands::without_id;
-use datrix_core::{DbObject, TableInfo};
+use datrix_core::{DbObject, TableInfo, TableRef};
 use std::collections::BTreeSet;
 
 /// What a group holds; picks its label and icon.
@@ -190,8 +190,8 @@ fn key_rows(out: &mut Vec<Row>, objects: &[DbObject], idxs: Vec<usize>, prefix: 
 }
 
 /// Schema a table name belongs to (`public` when unprefixed).
-fn schema_of(name: &str) -> &str {
-    name.split_once('.').map_or("public", |(s, _)| s)
+fn schema_of(t: &TableRef) -> &str {
+    t.schema.as_deref().unwrap_or("public")
 }
 
 /// Kinds listed inside a schema, in display order.
@@ -237,10 +237,10 @@ fn sys_schema(s: &str, f: &Flagged) -> bool {
 }
 
 /// A table or view that belongs to the server: in a system schema, or SQLite's `sqlite_*` bookkeeping tables.
-fn is_system_table(name: &str, f: &Flagged) -> bool {
-    match name.split_once('.') {
-        Some((s, _)) => sys_schema(s, f),
-        None => name.starts_with("sqlite_"),
+fn is_system_table(t: &TableRef, f: &Flagged) -> bool {
+    match &t.schema {
+        Some(s) => sys_schema(s, f),
+        None => t.name.starts_with("sqlite_"),
     }
 }
 
@@ -377,7 +377,7 @@ fn is_place(k: Kind) -> bool {
 pub fn hits(tables: &[TableInfo], objects: &[DbObject], system: bool, needle: &str) -> usize {
     let f = flagged(objects);
     let listed = |k: Kind| PLAIN.contains(&k) || DB_LEVEL.contains(&k);
-    tables.iter().filter(|t| (system || !is_system_table(&t.name, &f)) && matches(&t.name, needle)).count()
+    tables.iter().filter(|t| (system || !is_system_table(&t.name, &f)) && matches(&t.name.to_string(), needle)).count()
         + objects.iter().filter(|o| Kind::of_object(o).is_some_and(listed) && (system || !hidden(o, &f)) && matches(&o.name, needle)).count()
 }
 
@@ -388,7 +388,7 @@ pub fn hits(tables: &[TableInfo], objects: &[DbObject], system: bool, needle: &s
 pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>, with_dbs: bool, system: bool, needle: &str) -> Vec<Row> {
     let mut out = vec![];
     let f = flagged(objects);
-    let vis = |i: usize| (system || !is_system_table(&tables[i].name, &f)) && matches(&tables[i].name, needle);
+    let vis = |i: usize| (system || !is_system_table(&tables[i].name, &f)) && matches(&tables[i].name.to_string(), needle);
     if !has_tree(objects) {
         out.extend((0..tables.len()).filter(|&i| vis(i)).map(|idx| Row::Table { idx, depth: 0 }));
         return out;
@@ -423,7 +423,7 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
     let plain = schema_list.is_empty();
     if !needle.is_empty() {
         let other = |o: &DbObject, s: &str| o.schema == s && Kind::of_object(o).is_some_and(|k| IN_SCHEMA.contains(&k)) && matches(&o.name, needle);
-        schema_list.retain(|s| tables.iter().any(|t| schema_of(&t.name) == s && matches(&t.name, needle)) || objects.iter().any(|o| other(o, s)));
+        schema_list.retain(|s| tables.iter().any(|t| schema_of(&t.name) == s && matches(&t.name.to_string(), needle)) || objects.iter().any(|o| other(o, s)));
     }
     if plain {
         // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
@@ -459,7 +459,7 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
             if !is_open {
                 continue;
             }
-            let mine = |view: bool| -> Vec<usize> { (0..tables.len()).filter(|&i| tables[i].is_view == view && schema_of(&tables[i].name) == s && matches(&tables[i].name, needle)).collect() };
+            let mine = |view: bool| -> Vec<usize> { (0..tables.len()).filter(|&i| tables[i].is_view == view && schema_of(&tables[i].name) == s && matches(&tables[i].name.to_string(), needle)).collect() };
             let tabs = mine(false);
             if group(&mut out, format!("{key}/table"), Kind::Table, tabs.len(), 2) {
                 out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 3 }));
@@ -538,6 +538,14 @@ mod tests {
         assert!(pos("  public") < pos("    Tables") && pos("    Tables") < pos("      t0"));
         assert!(l.contains(&"      t1".to_string()));
         assert!(l.contains(&"Roles".to_string()));
+    }
+
+    #[test]
+    fn a_dot_in_a_table_name_makes_no_schema() {
+        let tables = [TableInfo { name: TableRef::new("", "v1.0_data"), is_view: false }, TableInfo { name: TableRef::new("", "sys.log"), is_view: false }];
+        let objs = [o("schema", "", "public")];
+        let open = ["schema", "s:public", "s:public/table"].map(String::from).into();
+        assert_eq!(labels(&rows(&tables, &objs, &open, false, false, "")), ["Schemas", "  public", "    Tables", "      t0", "      t1"]);
     }
 
     #[test]

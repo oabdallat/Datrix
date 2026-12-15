@@ -86,7 +86,7 @@ fn suggestions_are_accepted_with_the_keyboard() {
     t.types("where u.em");
     t.named(Named::Tab);
     assert_eq!(t.sql(), "select * from users u\nwhere u.email");
-    assert!(t.app.sessions[0].cols.contains_key("users"));
+    assert!(t.app.sessions[0].cols.contains_key(&"users".into()));
     // Without a list Tab indents.
     t.types(" = 'us");
     assert!(!t.app.hints_open(), "nothing inside a string");
@@ -146,7 +146,7 @@ fn suggestions_survive_failed_reads_and_schema_changes() {
     let mut t = Typist::new();
     // A failed read is tried again, but not at every letter.
     t.types("select * from orders o join ");
-    let failed = |t: &Typist| t.app.sessions[0].cols_asked.get("users").copied().flatten();
+    let failed = |t: &Typist| t.app.sessions[0].cols_asked.get(&"users".into()).copied().flatten();
     t.app.sessions[0].cols.clear();
     let _ = t.app.update(Msg::Editor(EditorMsg::HintCols("m".into(), "users".into(), Err("aborted".into()))));
     let _ = t.app.update(Msg::Sessions(SessionsMsg::FksLoaded("m".into(), Err("aborted".into()))));
@@ -157,7 +157,7 @@ fn suggestions_survive_failed_reads_and_schema_changes() {
     t.app.sessions[0].cols_asked.insert("users".into(), past);
     t.app.sessions[0].fks_failed = past;
     t.types("i");
-    assert!(t.app.sessions[0].cols.contains_key("users"));
+    assert!(t.app.sessions[0].cols.contains_key(&"users".into()));
 
     // Down to the first row is a choice that late answers leave alone.
     let mut t = Typist::new();

@@ -4,7 +4,7 @@
 //! One plugin process serves exactly one connection, so a crash only ever loses that connection.
 //! Plugins must never write anything else to stdout.
 
-use datrix_core::{Batch, ColumnInfo, Connection, ConnectionConfig, Driver, FieldKind, ForeignKey, ResultSet, StreamEnd, TableInfo};
+use datrix_core::{Batch, ColumnInfo, Connection, ConnectionConfig, Driver, FieldKind, ForeignKey, ResultSet, StreamEnd, TableInfo, TableRef};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
 
@@ -34,7 +34,7 @@ pub enum Request {
     Connect(ConnectionConfig),
     Execute { sql: String, limit: u64 },
     Tables,
-    Columns(String),
+    Columns(TableRef),
     Close,
     ForeignKeys,
     /// Run `sql` and answer with `Batch` frames, one at a time: after each, the host sends
@@ -244,6 +244,8 @@ mod tests {
             }
         }
         let golden: &[(&str, &str)] = GOLDEN;
+        // A dotted name without a schema: the leading dot keeps it apart from table `0` in schema `v1`.
+        assert_eq!(hex(&postcard::to_stdvec(&Request::Columns(TableRef::new("", "v1.0"))).unwrap()), "04052e76312e30");
         assert_eq!(got.len(), golden.len(), "a request/response variant was added or removed: update GOLDEN and PROTOCOL");
         for ((n, h), (gn, gh)) in got.iter().zip(golden) {
             assert_eq!((n.as_str(), h.as_str()), (*gn, *gh), "wire bytes of {n} changed: bump PROTOCOL if this was intended, then regenerate GOLDEN");

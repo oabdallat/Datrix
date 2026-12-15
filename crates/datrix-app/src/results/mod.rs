@@ -14,6 +14,7 @@ use crate::app::{App, Msg};
 use crate::menu::{MenuMsg, Target};
 use crate::platform::cursor_now;
 use datrix_application::queries::data_tools::{CopyFmt, Op};
+use datrix_core::TableRef;
 use iced::Task;
 use iced::widget::scrollable;
 
@@ -28,9 +29,9 @@ pub(crate) enum ResultsMsg {
     ColMenu(usize),
     OrderBy(String, Option<bool>),
     Scrolled(scrollable::Viewport),
-    OpenTable(String, String),
+    OpenTable(String, TableRef),
     /// A table tab on its Structure page.
-    OpenStructure(String, String),
+    OpenStructure(String, TableRef),
     SelectCell(usize, usize),
     /// Click on a row number: select the whole row (Shift extends).
     SelectRow(usize),

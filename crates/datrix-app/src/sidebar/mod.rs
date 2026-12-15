@@ -9,6 +9,7 @@ use crate::app::{App, Msg};
 use crate::platform::cursor_now;
 use crate::sessions::{SessionsMsg, blocking, with_conn};
 use crate::sidebar::folders::{FOLDER_INPUT, FolderEdit};
+use datrix_core::TableRef;
 use datrix_store::Layout;
 use iced::{Point, Task};
 use std::collections::BTreeSet;
@@ -19,13 +20,13 @@ pub(crate) enum SidebarMsg {
     Hover(String),
     HoverOff(String),
     RowDown(String),
-    ClickTable(String, String),
+    ClickTable(String, TableRef),
     ToggleSystem,
     SideStart,
     /// Put a connection into a folder ("" = top level).
     MoveConn(String, String),
     ToggleNode(String, String),
-    ToggleTable(String, String),
+    ToggleTable(String, TableRef),
     NewFolder(String),
     RenameFolder(String),
     DeleteFolder(String),
@@ -177,7 +178,7 @@ impl App {
         }
     }
 
-    fn toggle_table(&mut self, sess: String, table: String) -> Task<Msg> {
+    fn toggle_table(&mut self, sess: String, table: TableRef) -> Task<Msg> {
         let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
         if !s.open.remove(&table) {
             s.open.insert(table.clone());

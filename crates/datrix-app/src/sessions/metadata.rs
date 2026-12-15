@@ -3,7 +3,7 @@
 use crate::app::{App, Msg};
 use crate::sessions::{Listing, RETRY, SessionsMsg, blocking, objects_or_note, with_conn};
 use crate::tabs::model::Tab;
-use datrix_core::ColumnInfo;
+use datrix_core::{ColumnInfo, TableRef};
 use iced::Task;
 
 impl App {
@@ -35,9 +35,9 @@ impl App {
         Task::none()
     }
 
-    pub(super) fn columns_loaded(&mut self, sess: String, table: String, r: Result<Vec<ColumnInfo>, String>) -> Task<Msg> {
+    pub(super) fn columns_loaded(&mut self, sess: String, table: TableRef, r: Result<Vec<ColumnInfo>, String>) -> Task<Msg> {
         let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
-        let waits = |t: &&Tab| t.awaits_columns() && t.session.as_deref() == Some(&sess) && t.table.as_deref() == Some(&table);
+        let waits = |t: &&Tab| t.awaits_columns() && t.session.as_deref() == Some(&sess) && t.table.as_ref() == Some(&table);
         let waiting: Vec<(u64, bool)> = self.tabs.iter().filter(waits).map(|t| (t.id, matches!(t.result, Some(Ok(_))))).collect();
         match r {
             Ok(c) => {

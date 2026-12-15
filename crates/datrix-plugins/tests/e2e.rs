@@ -66,7 +66,14 @@ fn signed_install_connect_isolate_and_tamper() {
     let rs = c.execute("SELECT g, 'x' || g AS s FROM generate_series(1, 5) g", 3).unwrap();
     assert!(rs.truncated && rs.rows.len() == 3 && rs.rows[0][0] == Value::Int(1));
     assert!(c.execute("SELEC nope", 3).is_err()); // driver errors cross the boundary intact
-    assert!(!c.tables().unwrap().is_empty() || c.tables().unwrap().is_empty());
+
+    // A dotted table name crosses the boundary whole, both ways.
+    c.execute("DROP TABLE IF EXISTS \"v1.0_e2e\"", 1).unwrap();
+    c.execute("CREATE TABLE \"v1.0_e2e\"(id int PRIMARY KEY)", 1).unwrap();
+    let dotted = datrix_core::TableRef::new("", "v1.0_e2e");
+    assert!(c.tables().unwrap().iter().any(|t| t.name == dotted));
+    assert_eq!(c.columns(&dotted).unwrap().len(), 1);
+    c.execute("DROP TABLE \"v1.0_e2e\"", 1).unwrap();
 
     // Streaming crosses the process boundary in flow-controlled batches, and can be stopped.
     let (mut batches, mut rows) = (0, 0);

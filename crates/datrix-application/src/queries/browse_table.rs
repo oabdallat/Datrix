@@ -1,13 +1,13 @@
 //! The statements behind a table tab: its rows (a page at a time), its row count and its full export.
 
 use crate::Result;
-use datrix_core::{ColumnInfo, Connection, Dialect, ResultSet, Value};
+use datrix_core::{ColumnInfo, Connection, Dialect, ResultSet, TableRef, Value};
 
 /// Rows a table tab reads at a time; scrolling near the end reads the next ones.
 pub const PAGE_ROWS: usize = 200;
 
 /// `FROM table [WHERE filter]`. The filter is raw SQL (the same trust as the editor), with or without `WHERE`.
-fn from(table: &str, d: Dialect, filter: &str) -> String {
+fn from(table: &TableRef, d: Dialect, filter: &str) -> String {
     let f = filter.trim().trim_end_matches(';').trim();
     let f = f.strip_prefix("where ").or_else(|| f.strip_prefix("WHERE ")).unwrap_or(f);
     // A comment at the end of the filter must not swallow the ORDER BY and LIMIT that follow.
@@ -41,7 +41,7 @@ pub fn stable_order(user: Option<&(String, bool)>, key: Option<&str>) -> Vec<(St
 
 /// Rows `offset..offset + n` of a table view, in the dialect's syntax. Only an order that ends in a unique key
 /// (see [`stable_order`]) makes separately read pages fit together.
-pub fn sql_page(table: &str, d: Dialect, filter: &str, order: &[(String, bool)], offset: usize, n: usize) -> String {
+pub fn sql_page(table: &TableRef, d: Dialect, filter: &str, order: &[(String, bool)], offset: usize, n: usize) -> String {
     let (f, o) = (from(table, d, filter), order_by(order, d));
     if offset == 0 {
         return d.limited(&format!("{f}{o}"), n);
@@ -55,17 +55,17 @@ pub fn sql_page(table: &str, d: Dialect, filter: &str, order: &[(String, bool)],
 }
 
 /// Every row the table view's filter and sort select, without a limit (for "export all rows").
-pub fn sql_all(table: &str, d: Dialect, filter: &str, order: &[(String, bool)]) -> String {
+pub fn sql_all(table: &TableRef, d: Dialect, filter: &str, order: &[(String, bool)]) -> String {
     format!("SELECT * {}{}", from(table, d, filter), order_by(order, d))
 }
 
 /// `SELECT COUNT(*)` of the rows a table view shows (same filter, no limit).
-pub fn count_sql(table: &str, d: Dialect, filter: &str) -> String {
+pub fn count_sql(table: &TableRef, d: Dialect, filter: &str) -> String {
     format!("SELECT COUNT(*) {}", from(table, d, filter))
 }
 
 /// How many rows the table view's filter selects.
-pub fn count(conn: &mut dyn Connection, table: &str, d: Dialect, filter: &str) -> Result<u64> {
+pub fn count(conn: &mut dyn Connection, table: &TableRef, d: Dialect, filter: &str) -> Result<u64> {
     let rs = conn.execute(&count_sql(table, d, filter), 1)?;
     match rs.rows.first().and_then(|r| r.first()) {
         Some(Value::Int(n)) => Ok(*n as u64),
@@ -76,7 +76,7 @@ pub fn count(conn: &mut dyn Connection, table: &str, d: Dialect, filter: &str) -
 }
 
 /// Every row the filter and sort select, up to `limit` (`truncated` says when it stopped there).
-pub fn read_all(conn: &mut dyn Connection, table: &str, d: Dialect, filter: &str, order: &[(String, bool)], limit: usize) -> Result<ResultSet> {
+pub fn read_all(conn: &mut dyn Connection, table: &TableRef, d: Dialect, filter: &str, order: &[(String, bool)], limit: usize) -> Result<ResultSet> {
     Ok(conn.execute(&sql_all(table, d, filter, order), limit)?)
 }
 
@@ -92,31 +92,31 @@ mod tests {
     #[test]
     fn pages_use_each_dialects_syntax() {
         let a = Dialect::for_driver("sqlite");
-        assert_eq!(sql_page("t", a, "x > 1", &by(&[("n", true), ("id", false)]), 400, 200), "SELECT * FROM \"t\" WHERE x > 1 ORDER BY \"n\" DESC, \"id\" LIMIT 200 OFFSET 400");
-        assert_eq!(sql_page("t", Dialect::SqlServer, "", &[], 5, 10), "SELECT * FROM \"t\" ORDER BY (SELECT NULL) OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY");
-        assert_eq!(sql_page("t", Dialect::Fetch, "", &by(&[("a", false)]), 5, 10), "SELECT * FROM \"t\" ORDER BY \"a\" OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY");
+        assert_eq!(sql_page(&"t".into(), a, "x > 1", &by(&[("n", true), ("id", false)]), 400, 200), "SELECT * FROM \"t\" WHERE x > 1 ORDER BY \"n\" DESC, \"id\" LIMIT 200 OFFSET 400");
+        assert_eq!(sql_page(&"t".into(), Dialect::SqlServer, "", &[], 5, 10), "SELECT * FROM \"t\" ORDER BY (SELECT NULL) OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY");
+        assert_eq!(sql_page(&"t".into(), Dialect::Fetch, "", &by(&[("a", false)]), 5, 10), "SELECT * FROM \"t\" ORDER BY \"a\" OFFSET 5 ROWS FETCH NEXT 10 ROWS ONLY");
     }
 
     #[test]
     fn the_first_page_is_a_plain_limited_select() {
         let d = Dialect::for_driver("sqlite");
-        assert_eq!(sql_page("t", d, "  ", &[], 0, 200), "SELECT * FROM \"t\" LIMIT 200;");
-        assert_eq!(sql_page("t", d, "WHERE a > 1;", &by(&[("a b", true)]), 0, 200), "SELECT * FROM \"t\" WHERE a > 1 ORDER BY \"a b\" DESC LIMIT 200;");
-        assert_eq!(sql_page("t", Dialect::SqlServer, "a > 1", &by(&[("a", false)]), 0, 200), "SELECT TOP 200 * FROM \"t\" WHERE a > 1 ORDER BY \"a\"");
-        assert!(sql_page("s.t", Dialect::Fetch, "", &[], 0, 200).ends_with("FETCH FIRST 200 ROWS ONLY"));
+        assert_eq!(sql_page(&"t".into(), d, "  ", &[], 0, 200), "SELECT * FROM \"t\" LIMIT 200;");
+        assert_eq!(sql_page(&"t".into(), d, "WHERE a > 1;", &by(&[("a b", true)]), 0, 200), "SELECT * FROM \"t\" WHERE a > 1 ORDER BY \"a b\" DESC LIMIT 200;");
+        assert_eq!(sql_page(&"t".into(), Dialect::SqlServer, "a > 1", &by(&[("a", false)]), 0, 200), "SELECT TOP 200 * FROM \"t\" WHERE a > 1 ORDER BY \"a\"");
+        assert!(sql_page(&"s.t".into(), Dialect::Fetch, "", &[], 0, 200).ends_with("FETCH FIRST 200 ROWS ONLY"));
     }
 
     #[test]
     fn export_all_has_no_limit() {
         let d = Dialect::for_driver("sqlite");
-        assert_eq!(sql_all("t", d, "WHERE a = 1", &by(&[("b", false)])), "SELECT * FROM \"t\" WHERE a = 1 ORDER BY \"b\"");
+        assert_eq!(sql_all(&"t".into(), d, "WHERE a = 1", &by(&[("b", false)])), "SELECT * FROM \"t\" WHERE a = 1 ORDER BY \"b\"");
     }
 
     #[test]
     fn count_uses_the_same_filter() {
         let d = Dialect::for_driver("sqlite");
-        assert_eq!(count_sql("s.t", d, ""), "SELECT COUNT(*) FROM \"s\".\"t\"");
-        assert_eq!(count_sql("t", d, "WHERE a > 1;"), "SELECT COUNT(*) FROM \"t\" WHERE a > 1");
+        assert_eq!(count_sql(&"s.t".into(), d, ""), "SELECT COUNT(*) FROM \"s\".\"t\"");
+        assert_eq!(count_sql(&"t".into(), d, "WHERE a > 1;"), "SELECT COUNT(*) FROM \"t\" WHERE a > 1");
     }
 
     #[test]
@@ -134,12 +134,12 @@ mod tests {
 
     #[test]
     fn a_comment_in_the_filter_does_not_swallow_the_paging() {
-        let q = sql_page("t", Dialect::Ansi, "a > 1 -- recent", &by(&[("a", false)]), 200, 200);
+        let q = sql_page(&"t".into(), Dialect::Ansi, "a > 1 -- recent", &by(&[("a", false)]), 200, 200);
         assert_eq!(q, "SELECT * FROM \"t\" WHERE a > 1 -- recent\n ORDER BY \"a\" LIMIT 200 OFFSET 200");
     }
 
     /// Reads `t` (500 rows, a sort column full of ties) page by page: every row once.
-    fn pages_cover_every_row(c: &mut dyn datrix_core::Connection, table: &str, d: Dialect) {
+    fn pages_cover_every_row(c: &mut dyn datrix_core::Connection, table: &TableRef, d: Dialect) {
         let key = unique_key(&c.columns(table).unwrap(), d);
         assert_eq!(key.as_deref(), Some("b"));
         for user in [None, Some(("grp".to_string(), true)), Some(("b".to_string(), true))] {
@@ -154,7 +154,7 @@ mod tests {
         }
     }
 
-    fn fill(c: &mut dyn datrix_core::Connection, table: &str) {
+    fn fill(c: &mut dyn datrix_core::Connection, table: &TableRef) {
         c.execute(&format!("CREATE TABLE {table}(a INT, b INT, grp INT, PRIMARY KEY(b))"), 1).unwrap();
         let rows: Vec<String> = (0..500).map(|i| format!("({}, {}, {})", i % 5, i, i % 3)).collect();
         c.execute(&format!("INSERT INTO {table} VALUES {}", rows.join(",")), 1).unwrap();
@@ -163,9 +163,9 @@ mod tests {
     #[test]
     fn sqlite_pages_fit_together() {
         let mut c = datrix_sqlite::SqliteDriver.connect(&ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() }).unwrap();
-        fill(c.as_mut(), "t");
-        pages_cover_every_row(c.as_mut(), "t", Dialect::Ansi);
-        assert!(matches!(c.execute(&count_sql("t", Dialect::Ansi, "grp = 0"), 1).unwrap().rows[0][0], Value::Int(167)));
+        fill(c.as_mut(), &"t".into());
+        pages_cover_every_row(c.as_mut(), &"t".into(), Dialect::Ansi);
+        assert!(matches!(c.execute(&count_sql(&"t".into(), Dialect::Ansi, "grp = 0"), 1).unwrap().rows[0][0], Value::Int(167)));
     }
 
     #[test]
@@ -180,8 +180,8 @@ mod tests {
         let my = cfg("DATRIX_TEST_MYSQL", "root").map(|c| (datrix_mysql::MysqlDriver.connect(&c).unwrap(), Dialect::MySql));
         for (mut c, d) in pg.into_iter().chain(my) {
             c.execute("DROP TABLE IF EXISTS t_lazy_pages", 1).unwrap();
-            fill(c.as_mut(), "t_lazy_pages");
-            pages_cover_every_row(c.as_mut(), "t_lazy_pages", d);
+            fill(c.as_mut(), &"t_lazy_pages".into());
+            pages_cover_every_row(c.as_mut(), &"t_lazy_pages".into(), d);
             c.execute("DROP TABLE t_lazy_pages", 1).unwrap();
         }
     }
@@ -192,8 +192,8 @@ mod tests {
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", 1).unwrap();
         c.execute("INSERT INTO t VALUES (1),(2),(3)", 1).unwrap();
-        assert_eq!(count(c.as_mut(), "t", Dialect::Ansi, "id > 1").unwrap(), 2);
-        let rs = read_all(c.as_mut(), "t", Dialect::Ansi, "", &[("id".into(), true)], 2).unwrap();
+        assert_eq!(count(c.as_mut(), &"t".into(), Dialect::Ansi, "id > 1").unwrap(), 2);
+        let rs = read_all(c.as_mut(), &"t".into(), Dialect::Ansi, "", &[("id".into(), true)], 2).unwrap();
         assert_eq!(rs.rows[0][0], Value::Int(3), "sorted descending");
         assert!(rs.truncated, "stopped at the limit");
     }

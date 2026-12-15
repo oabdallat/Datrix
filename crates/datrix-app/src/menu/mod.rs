@@ -12,7 +12,7 @@ use crate::sidebar::tree;
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::El;
-use datrix_core::DbObject;
+use datrix_core::{DbObject, TableRef};
 use iced::widget::{Space, button, column, container, mouse_area, row};
 use iced::{Center, Element, Fill, Padding, Point, Task};
 
@@ -31,9 +31,9 @@ pub(crate) enum MenuMsg {
 pub(crate) enum Target {
     Conn(String),
     Folder(String),
-    Table(String, String),
+    Table(String, TableRef),
     /// A column under an unfolded table of the sidebar: (session, table, column).
-    TreeColumn(String, String, String),
+    TreeColumn(String, TableRef, String),
     /// A schema node: (session, schema).
     Schema(String, String),
     /// A heading of the tree (Tables, Views, Roles...): (session, what it holds, its schema or empty).
@@ -120,8 +120,8 @@ fn exports(f: impl Fn(Fmt) -> Msg) -> Vec<Mi> {
 }
 
 /// Name a table-like object is opened by: the table list leaves `public` off.
-fn table_name(o: &DbObject) -> String {
-    if matches!(o.schema.as_str(), "" | "public") { o.name.clone() } else { format!("{}.{}", o.schema, o.name) }
+fn table_name(o: &DbObject) -> TableRef {
+    TableRef::new(&o.schema, o.name.as_str())
 }
 
 /// `s` cut to `room` px at `per_char` px a character.

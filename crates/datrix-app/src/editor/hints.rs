@@ -12,7 +12,7 @@ use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::El;
 use datrix_application::queries::autocomplete::{self, Completion, Kind};
-use datrix_core::TableInfo;
+use datrix_core::{TableInfo, TableRef};
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Layout as Lay, Shell, Widget, input_method::InputMethod, layout, mouse, overlay, renderer};
 use iced::widget::text_editor::{Action, Cursor, Edit, Position};
@@ -100,8 +100,8 @@ impl App {
         let empty = BTreeMap::new();
         let mut tables: Vec<(&TableInfo, bool)> = vec![];
         if let Some(s) = sess {
-            let own: std::collections::HashSet<&str> = tree::user_tables(&s.tables, &s.objects).map(|t| t.name.as_str()).collect();
-            tables = s.tables.iter().map(|t| (t, !own.contains(t.name.as_str()))).collect();
+            let own: std::collections::HashSet<&TableRef> = tree::user_tables(&s.tables, &s.objects).map(|t| &t.name).collect();
+            tables = s.tables.iter().map(|t| (t, !own.contains(&t.name))).collect();
         }
         let schema = autocomplete::Schema {
             dialect: t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default(),

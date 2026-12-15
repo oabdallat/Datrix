@@ -9,6 +9,7 @@ use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn, heading, notice};
 use datrix_application::queries::schema_snapshot;
+use datrix_core::TableRef;
 use iced::widget::{Column, Space, container, row, scrollable};
 use iced::{Center, Fill, Task};
 use std::sync::Arc;
@@ -56,7 +57,7 @@ impl App {
     fn show_er(&mut self, name: String) -> Task<Msg> {
         let Some(s) = self.session(&name) else { return Task::none() };
         let conn = s.conn.clone();
-        let tables: Vec<String> = tree::user_tables(&s.tables, &s.objects).filter(|t| !t.is_view).map(|t| t.name.clone()).collect();
+        let tables: Vec<TableRef> = tree::user_tables(&s.tables, &s.objects).filter(|t| !t.is_view).map(|t| t.name.clone()).collect();
         self.drivers.open = false;
         self.form = None;
         self.er = Some(ErState { session: name.clone(), data: None, cache: Default::default() });

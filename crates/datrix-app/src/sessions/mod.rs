@@ -7,7 +7,7 @@ pub(crate) mod transactions;
 
 use crate::app::{App, Msg};
 use datrix_application::commands::transaction;
-use datrix_core::{Canceller, ColumnInfo, Connection, ConnectionConfig, DbObject, Dialect, ForeignKey, TableInfo};
+use datrix_core::{Canceller, ColumnInfo, Connection, ConnectionConfig, DbObject, Dialect, ForeignKey, TableInfo, TableRef};
 use datrix_tunnel as tunnel;
 use iced::Task;
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,7 +29,7 @@ pub(crate) enum SessionsMsg {
     Connected(String, Result<Connected, String>),
     Disconnect(String),
     Refreshed(String, Result<Listing, String>),
-    ColumnsLoaded(String, String, Result<Vec<ColumnInfo>, String>),
+    ColumnsLoaded(String, TableRef, Result<Vec<ColumnInfo>, String>),
     FksLoaded(String, Result<Vec<ForeignKey>, String>),
 }
 
@@ -117,11 +117,11 @@ pub(crate) struct Session {
     pub(crate) objects: Vec<DbObject>,
     /// Unfolded tree groups (see `tree::rows`).
     pub(crate) nodes: BTreeSet<String>,
-    pub(crate) open: BTreeSet<String>,
-    pub(crate) cols: BTreeMap<String, Vec<ColumnInfo>>,
+    pub(crate) open: BTreeSet<TableRef>,
+    pub(crate) cols: BTreeMap<TableRef, Vec<ColumnInfo>>,
     /// Tables whose columns autocomplete asked for, and when that failed, so one that cannot be read is not asked
     /// for at every letter.
-    pub(crate) cols_asked: BTreeMap<String, Option<Instant>>,
+    pub(crate) cols_asked: BTreeMap<TableRef, Option<Instant>>,
     /// Foreign keys of the whole database, loaded the first time a table opens (for "go to referenced row") or a JOIN is typed.
     pub(crate) fks: Option<Vec<ForeignKey>>,
     /// When reading them last failed.

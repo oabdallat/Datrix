@@ -292,7 +292,7 @@ impl Connection for RedisConn {
         Ok(vec![])
     }
 
-    fn columns(&mut self, _table: &str) -> Result<Vec<ColumnInfo>> {
+    fn columns(&mut self, _table: &datrix_core::TableRef) -> Result<Vec<ColumnInfo>> {
         Ok(vec![])
     }
 

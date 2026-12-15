@@ -131,7 +131,7 @@ impl App {
         let (Some((r0, c0, r1, c1)), Some(Ok(rs))) = (t.span(), &t.result) else { return Task::none() };
         let (rows, cols): (Vec<usize>, Vec<usize>) = ((r0..=r1).collect(), (c0..=c1).collect());
         let d = t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
-        let txt = data_tools::copy_text(rs, &rows, &cols, fmt, headers, t.table.as_deref().map(|tb| (tb, d)));
+        let txt = data_tools::copy_text(rs, &rows, &cols, fmt, headers, t.table.as_ref().map(|tb| (tb, d)));
         self.status = format!("Copied {} cell(s) as {}", rows.len() * cols.len(), fmt.label());
         iced::clipboard::write(txt)
     }

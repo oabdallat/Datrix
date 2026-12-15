@@ -21,7 +21,7 @@ pub fn execute(c: &mut dyn Connection) -> Option<Dialect> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datrix_core::{ColumnInfo, Error, Result, ResultSet, TableInfo};
+    use datrix_core::{ColumnInfo, Error, Result, ResultSet, TableInfo, TableRef};
 
     /// Answers the listed queries and refuses every other one.
     struct Server(&'static [(&'static str, &'static str)]);
@@ -33,7 +33,7 @@ mod tests {
         fn tables(&mut self) -> Result<Vec<TableInfo>> {
             Ok(vec![])
         }
-        fn columns(&mut self, _: &str) -> Result<Vec<ColumnInfo>> {
+        fn columns(&mut self, _: &TableRef) -> Result<Vec<ColumnInfo>> {
             Ok(vec![])
         }
     }

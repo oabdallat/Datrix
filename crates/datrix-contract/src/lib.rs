@@ -46,8 +46,8 @@ pub fn run(driver: &dyn Driver, cfg: &ConnectionConfig) {
 
     // 5. schema metadata
     let tables = c.tables().unwrap();
-    assert!(tables.iter().any(|t| t.name.ends_with("ct_child") && !t.is_view), "{id}: tables() lists ct_child");
-    let cols = c.columns("ct_child").unwrap();
+    assert!(tables.iter().any(|t| t.name.name == "ct_child" && !t.is_view), "{id}: tables() lists ct_child");
+    let cols = c.columns(&"ct_child".into()).unwrap();
     let names: Vec<_> = cols.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names, ["id", "name", "parent_id"], "{id}: columns() order");
     assert!(cols[0].primary_key && !cols[1].primary_key, "{id}: primary key flag");
@@ -55,17 +55,38 @@ pub fn run(driver: &dyn Driver, cfg: &ConnectionConfig) {
     // 6. foreign keys, when the driver says it can report them
     if driver.capabilities().foreign_keys {
         let fks = c.foreign_keys().unwrap();
-        let fk = fks.iter().find(|k| k.table.ends_with("ct_child")).unwrap_or_else(|| panic!("{id}: foreign_keys() misses ct_child"));
+        let fk = fks.iter().find(|k| k.table.name == "ct_child").unwrap_or_else(|| panic!("{id}: foreign_keys() misses ct_child"));
         assert_eq!((fk.columns.as_slice(), fk.ref_columns.as_slice()), (&["parent_id".to_string()][..], &["id".to_string()][..]), "{id}: fk columns");
-        assert!(fk.ref_table.ends_with("ct_parent"), "{id}: fk target");
+        assert!(fk.ref_table.name == "ct_parent", "{id}: fk target");
     }
 
     for t in ["ct_child", "ct_parent"] {
         let _ = c.execute(&format!("DROP TABLE {t}"), 1);
     }
 
+    dotted_name(driver, c.as_mut());
     streaming(id, c.as_mut());
     cancelling(id, c);
+}
+
+/// 6b. A dot in a table's name is part of the name: the listed table can be described, read and written.
+fn dotted_name(driver: &dyn Driver, c: &mut dyn Connection) {
+    let (id, d) = (driver.id(), driver.dialect());
+    let q = d.quote_ident("v1.0_ct");
+    let _ = c.execute(&format!("DROP TABLE IF EXISTS {q}"), 1);
+    for s in [format!("CREATE TABLE {q}(id INTEGER PRIMARY KEY, up INTEGER, FOREIGN KEY (up) REFERENCES {q}(id))"), format!("INSERT INTO {q} VALUES (1, NULL)")] {
+        c.execute(&s, 1).unwrap_or_else(|e| panic!("{id}: `{s}`: {e}"));
+    }
+    let name = c.tables().unwrap().into_iter().map(|t| t.name).find(|n| n.to_string() == "v1.0_ct").unwrap_or_else(|| panic!("{id}: tables() lists v1.0_ct"));
+    let cols = c.columns(&name).unwrap();
+    assert!(cols.len() == 2 && cols[0].primary_key, "{id}: columns() of a dotted name: {cols:?}");
+    let table = d.quote_table(&name);
+    let rs = c.execute(&format!("UPDATE {table} SET up = 1 WHERE id = 1"), 1).unwrap_or_else(|e| panic!("{id}: write {table}: {e}"));
+    assert_eq!(rs.affected, Some(1), "{id}: write {table}");
+    if driver.capabilities().foreign_keys {
+        assert!(c.foreign_keys().unwrap().iter().any(|k| k.table == name && k.ref_table == name), "{id}: foreign_keys() spells v1.0_ct as tables() does");
+    }
+    c.execute(&format!("DROP TABLE {table}"), 1).unwrap_or_else(|e| panic!("{id}: drop {table}: {e}"));
 }
 
 /// 1 200 rows with no recursion (MySQL caps recursive CTEs at 1 000 iterations) and no CTE at all

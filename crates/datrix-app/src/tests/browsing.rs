@@ -186,7 +186,7 @@ fn stopping_before_the_columns_arrive_leaves_a_usable_tab() {
 fn stopping_keeps_the_filter_a_tab_was_opened_with() {
     let mut app = browsing(&BIG, "big");
     app.sessions[0].cols.clear();
-    let open = app.open_table("m", "big", "id = 5");
+    let open = app.open_table("m", &"big".into(), "id = 5");
     send(&mut app, Msg::Editor(EditorMsg::CancelRun));
     finish(&mut app, open);
     send(&mut app, Msg::Results(ResultsMsg::Refresh));
@@ -371,4 +371,24 @@ fn a_failed_insert_says_why_in_its_dialog() {
     Window::open().frames(&mut app, 0.0, vec![]);
     send(&mut app, Msg::Edits(EditsMsg::InsertField("n".into(), "5".into())));
     assert!(app.active_tab().insert_error.is_none());
+}
+
+/// DTX-025: `v1.0_data` was read as table `0_data` in schema `v1`.
+#[test]
+fn a_table_with_a_dot_in_its_name_opens_and_is_edited() {
+    let mut app = browsing(&["CREATE TABLE \"v1.0_data\"(id INTEGER PRIMARY KEY, x TEXT)", "INSERT INTO \"v1.0_data\" VALUES (1, 'a'), (2, 'b')"], ".v1.0_data");
+    assert_eq!(app.active_tab().table, Some(datrix_core::TableRef::new("", "v1.0_data")));
+    assert_eq!(rows(&app), ["1", "2"]);
+    assert!(app.active_tab().browse.keyed, "its primary key is known");
+    let stored = |app: &App| with_conn(&app.sessions[0].conn, |c| c.execute("SELECT x FROM \"v1.0_data\"", 9)).unwrap().rows.iter().map(|r| r[0].to_string()).collect::<Vec<_>>();
+    send(&mut app, Msg::Results(ResultsMsg::SelectCell(0, 1)));
+    for m in [EditsMsg::StartEdit, EditsMsg::EditText("z".into()), EditsMsg::SaveEdits] {
+        send(&mut app, Msg::Edits(m));
+    }
+    assert_eq!(stored(&app), ["z", "b"]);
+    send(&mut app, Msg::Results(ResultsMsg::SelectCell(1, 1)));
+    for _ in 0..2 {
+        send(&mut app, Msg::Edits(EditsMsg::DeleteRow)); // the second press confirms
+    }
+    assert_eq!(stored(&app), ["z"]);
 }

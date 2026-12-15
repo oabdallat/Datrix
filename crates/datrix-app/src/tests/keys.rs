@@ -33,7 +33,7 @@ impl Connection for Fake {
     fn tables(&mut self) -> datrix_core::Result<Vec<TableInfo>> {
         Ok(vec![])
     }
-    fn columns(&mut self, _: &str) -> datrix_core::Result<Vec<ColumnInfo>> {
+    fn columns(&mut self, _: &datrix_core::TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
         Ok(vec![])
     }
     fn objects(&mut self) -> datrix_core::Result<Vec<DbObject>> {

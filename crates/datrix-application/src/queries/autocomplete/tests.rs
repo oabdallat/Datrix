@@ -1,11 +1,11 @@
 use super::candidates::quoted;
 use super::*;
-use datrix_core::{ColumnInfo, DbObject, Dialect, ForeignKey, TableInfo};
+use datrix_core::{ColumnInfo, DbObject, Dialect, ForeignKey, TableInfo, TableRef};
 use std::collections::BTreeMap;
 
 struct Db {
     tables: Vec<TableInfo>,
-    columns: BTreeMap<String, Vec<ColumnInfo>>,
+    columns: BTreeMap<TableRef, Vec<ColumnInfo>>,
     fks: Vec<ForeignKey>,
     objects: Vec<DbObject>,
     dialect: Dialect,
@@ -40,7 +40,7 @@ fn db(dialect: Dialect) -> Db {
 /// Completion at the `|` in `sql`.
 fn at(db: &Db, sql: &str) -> Completion {
     let cursor = sql.find('|').expect("a cursor");
-    let tables = db.tables.iter().map(|t| (t, t.name.starts_with("pg_catalog"))).collect();
+    let tables = db.tables.iter().map(|t| (t, t.name.schema.as_deref() == Some("pg_catalog"))).collect();
     let s = Schema { dialect: db.dialect, tables, columns: &db.columns, fks: &db.fks, objects: &db.objects };
     complete(&sql.replacen('|', "", 1), cursor, &s)
 }
@@ -295,7 +295,7 @@ fn enter_keeps_what_is_complete() {
         assert!(top_of(Dialect::Postgres, q).0, "{q}");
     }
     let mut d = db(Dialect::Postgres);
-    d.columns.get_mut("users").unwrap()[0].name = "is_default".into();
+    d.columns.get_mut(&"users".into()).unwrap()[0].name = "is_default".into();
     assert_eq!(at(&d, "update users set is_default = default|").items[0].insert, "default");
 }
 
@@ -366,7 +366,7 @@ fn a_partial_index_has_a_condition() {
 fn asks_for_the_columns_it_lacks() {
     let mut d = db(Dialect::Postgres);
     d.columns.clear();
-    assert_eq!(at(&d, "select | from users u join orders o on true").missing, ["orders", "users"]);
+    assert_eq!(at(&d, "select | from users u join orders o on true").missing, ["orders".into(), "users".into()]);
     assert!(at(&d, "select * from nowhere where |").missing.is_empty());
 }
 
@@ -394,4 +394,18 @@ fn a_dot_in_a_table_name_is_not_a_schema() {
     assert!(got("SELECT * FROM qa.|").iter().any(|i| i == name), "{:?}", got("SELECT * FROM qa.|"));
     assert!(got("SELECT * FROM odd|").iter().any(|i| *i == format!("qa.{name}")), "{:?}", got("SELECT * FROM odd|"));
     assert!(!got("SELECT * FROM |").iter().any(|i| i.contains("\"qa.Odd\"")));
+}
+
+#[test]
+fn a_dotted_name_without_a_schema_is_one_name() {
+    let mut d = db(Dialect::Postgres);
+    let t = TableRef::new("", "v1.0_data");
+    d.tables.push(TableInfo { name: t.clone(), is_view: false });
+    let got = |d: &Db, sql: &str| at(d, sql).items.into_iter().map(|i| i.insert).collect::<Vec<_>>();
+    assert!(got(&d, "SELECT * FROM v1|").contains(&"\"v1.0_data\"".to_string()), "{:?}", got(&d, "SELECT * FROM v1|"));
+    assert!(got(&d, "SELECT * FROM public.|").contains(&"\"v1.0_data\"".to_string()));
+    assert!(!got(&d, "SELECT * FROM |").contains(&"v1.".to_string()), "v1 is not a schema");
+    assert_eq!(at(&d, "SELECT | FROM \"v1.0_data\"").missing, std::slice::from_ref(&t));
+    d.columns.insert(t, vec![ColumnInfo { name: "reading".into(), data_type: "int".into(), nullable: true, primary_key: false }]);
+    assert!(got(&d, "SELECT read| FROM \"v1.0_data\"").contains(&"reading".to_string()));
 }

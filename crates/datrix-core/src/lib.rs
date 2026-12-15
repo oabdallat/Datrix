@@ -54,9 +54,60 @@ pub struct ResultSet {
     pub truncated: bool,
 }
 
+/// A table or view. `schema` is `None` in databases without schemas and for `public`. A dot in `name` is part of the name.
+///
+/// On the plugin wire it is one string, as before this type existed: `schema.name`, or the bare name. A bare name with a
+/// dot in it gets a leading dot (`.v1.0_data`), so the first dot always ends the schema.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(into = "String", from = "String")]
+pub struct TableRef {
+    pub schema: Option<String>,
+    pub name: String,
+}
+
+impl TableRef {
+    /// `schema` may be empty.
+    pub fn new(schema: &str, name: impl Into<String>) -> Self {
+        Self { schema: (!matches!(schema, "" | "public")).then(|| schema.to_string()), name: name.into() }
+    }
+    /// The schema, if any, then the name.
+    pub fn parts(&self) -> impl Iterator<Item = &str> {
+        self.schema.as_deref().into_iter().chain([self.name.as_str()])
+    }
+}
+
+/// For people to read: `v1.0_data` may be a table in `v1` or a name with a dot. Never take it apart again.
+impl std::fmt::Display for TableRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.parts().collect::<Vec<_>>().join("."))
+    }
+}
+
+/// Reads the wire form; use [`TableRef::new`] for a name that comes from a database.
+impl From<String> for TableRef {
+    fn from(s: String) -> Self {
+        match s.split_once('.') {
+            Some((schema, name)) => Self { schema: (!schema.is_empty()).then(|| schema.to_string()), name: name.to_string() },
+            None => Self { schema: None, name: s },
+        }
+    }
+}
+
+impl From<&str> for TableRef {
+    fn from(s: &str) -> Self {
+        s.to_string().into()
+    }
+}
+
+impl From<TableRef> for String {
+    fn from(t: TableRef) -> Self {
+        if t.schema.is_none() && t.name.contains('.') { format!(".{}", t.name) } else { t.to_string() }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TableInfo {
-    pub name: String,
+    pub name: TableRef,
     pub is_view: bool,
 }
 
@@ -87,12 +138,12 @@ pub struct ColumnInfo {
     pub primary_key: bool,
 }
 
-/// A foreign key. Table names use the same spelling as [`TableInfo::name`].
+/// A foreign key.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ForeignKey {
-    pub table: String,
+    pub table: TableRef,
     pub columns: Vec<String>,
-    pub ref_table: String,
+    pub ref_table: TableRef,
     pub ref_columns: Vec<String>,
 }
 
@@ -241,9 +292,8 @@ impl Dialect {
             _ => format!("DELETE FROM {table} WHERE {wh}"),
         }
     }
-    /// `schema.table` is quoted part by part; any further dot belongs to the table's name.
-    pub fn quote_table(self, t: &str) -> String {
-        t.splitn(2, '.').map(|p| self.quote_ident(p)).collect::<Vec<_>>().join(".")
+    pub fn quote_table(self, t: &TableRef) -> String {
+        t.parts().map(|p| self.quote_ident(p)).collect::<Vec<_>>().join(".")
     }
     pub fn quote_str(self, s: &str) -> String {
         let s = s.replace('\'', "''");
@@ -374,7 +424,7 @@ pub trait Connection: Send {
     fn objects(&mut self) -> Result<Vec<DbObject>> {
         Ok(vec![])
     }
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>>;
+    fn columns(&mut self, table: &TableRef) -> Result<Vec<ColumnInfo>>;
     /// Every foreign key in the database. Drivers that can't tell return none.
     fn foreign_keys(&mut self) -> Result<Vec<ForeignKey>> {
         Ok(vec![])
@@ -557,8 +607,8 @@ mod tests {
 
     #[test]
     fn dialects_quote_differently() {
-        assert_eq!(Dialect::Ansi.quote_table("a.b\"c"), "\"a\".\"b\"\"c\"");
-        assert_eq!(Dialect::MySql.quote_table("a.b"), "`a`.`b`");
+        assert_eq!(Dialect::Ansi.quote_table(&"a.b\"c".into()), "\"a\".\"b\"\"c\"");
+        assert_eq!(Dialect::MySql.quote_table(&"a.b".into()), "`a`.`b`");
         assert_eq!(Dialect::Ansi.quote_str("it's \\"), "'it''s \\'");
         assert_eq!(Dialect::MySql.quote_str("it's \\"), "'it''s \\\\'");
         assert_eq!(parse_port("", 5432).unwrap(), 5432);
@@ -584,6 +634,25 @@ mod tests {
         assert_eq!(Dialect::Fetch.limited("FROM t", 5), "SELECT * FROM t FETCH FIRST 5 ROWS ONLY");
         assert!(Dialect::Fetch.page("SELECT 1", 10, 5).ends_with("OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY"));
         assert!(!Capabilities::for_driver("odbc").foreign_keys && Capabilities::for_driver("jdbc").foreign_keys);
-        assert_eq!(Dialect::Postgres.quote_table("qa.Odd.Name"), "\"qa\".\"Odd.Name\"");
+        assert_eq!(Dialect::Postgres.quote_table(&"qa.Odd.Name".into()), "\"qa\".\"Odd.Name\"");
+    }
+
+    #[test]
+    fn a_dot_in_a_table_name_survives_quoting_and_the_wire() {
+        for (schema, name, wire, quoted) in [
+            ("", "t", "t", "\"t\""),
+            ("public", "t", "t", "\"t\""),
+            ("qa", "t", "qa.t", "\"qa\".\"t\""),
+            ("", "v1.0_data", ".v1.0_data", "\"v1.0_data\""),
+            ("", ".x", "..x", "\".x\""),
+            ("qa", "v1.0_data", "qa.v1.0_data", "\"qa\".\"v1.0_data\""),
+        ] {
+            let t = TableRef::new(schema, name);
+            assert_eq!(String::from(t.clone()), wire);
+            assert_eq!(TableRef::from(wire), t);
+            assert_eq!(Dialect::Ansi.quote_table(&t), quoted);
+        }
+        assert_eq!(TableRef::new("", "v1.0_data").to_string(), "v1.0_data");
+        assert_ne!(TableRef::new("", "v1.0_data"), TableRef::new("v1", "0_data"));
     }
 }

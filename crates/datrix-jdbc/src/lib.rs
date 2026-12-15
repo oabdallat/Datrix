@@ -208,8 +208,8 @@ impl Jdbc {
 }
 
 /// `schema.table`, or the bare name for `public` (like the native PostgreSQL driver) and for schema-less databases.
-fn qualify(schema: &str, table: &str) -> String {
-    if schema.is_empty() || schema.eq_ignore_ascii_case("public") { table.to_string() } else { format!("{schema}.{table}") }
+fn qualify(schema: &str, table: &str) -> TableRef {
+    TableRef::new(if schema.eq_ignore_ascii_case("public") { "" } else { schema }, table)
 }
 
 fn cell(s: &String) -> Value {
@@ -314,9 +314,9 @@ impl Connection for Jdbc {
             .collect())
     }
 
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
+    fn columns(&mut self, table: &TableRef) -> Result<Vec<ColumnInfo>> {
         Ok(self
-            .rpc(&["COLUMNS", table])?
+            .rpc(&["COLUMNS", &table.name, table.schema.as_deref().unwrap_or("")])?
             .into_iter()
             .filter(|m| m[0] == "R")
             .map(|m| ColumnInfo { name: m[1].clone(), data_type: m[2].clone(), nullable: m[3] == "1", primary_key: m[4] == "1" })
@@ -339,10 +339,10 @@ mod tests {
 
     #[test]
     fn tables_are_qualified_like_the_native_drivers() {
-        assert_eq!(qualify("public", "t"), "t");
-        assert_eq!(qualify("PUBLIC", "T"), "T");
-        assert_eq!(qualify("", "t"), "t");
-        assert_eq!(qualify("dbo", "t"), "dbo.t");
+        assert_eq!(qualify("public", "t"), "t".into());
+        assert_eq!(qualify("PUBLIC", "T"), "T".into());
+        assert_eq!(qualify("", "t"), "t".into());
+        assert_eq!(qualify("dbo", "t"), "dbo.t".into());
     }
 
     #[test]
@@ -372,23 +372,30 @@ mod tests {
         c.execute("INSERT INTO people VALUES (1, 'ann'), (2, 'bob')", 10).unwrap();
         let rs = c.execute("SELECT id, name FROM people ORDER BY id", 10).unwrap();
         assert_eq!((rs.columns.len(), rs.rows.len()), (2, 2));
-        assert!(c.tables().unwrap().iter().any(|t| t.name.eq_ignore_ascii_case("people")));
-        let cols = c.columns("PEOPLE").unwrap();
+        assert!(c.tables().unwrap().iter().any(|t| t.name.to_string().eq_ignore_ascii_case("people")));
+        let cols = c.columns(&"PEOPLE".into()).unwrap();
         assert!(cols.iter().any(|x| x.name.eq_ignore_ascii_case("id") && x.primary_key));
 
         // Schema layout: user schemas only, other schemas' tables qualified, keys and routines listed.
         c.execute("CREATE SCHEMA audit", 1).unwrap();
         c.execute("CREATE TABLE audit.log(id INT PRIMARY KEY, person INT, FOREIGN KEY (person) REFERENCES public.people(id))", 1).unwrap();
-        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_lowercase()).collect();
+        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_string().to_lowercase()).collect();
         assert!(names.contains(&"people".into()) && names.contains(&"audit.log".into()), "{names:?}");
         // System tables are listed too (the sidebar's switch hides them), always behind their schema.
         assert!(names.iter().any(|n| n.starts_with("information_schema.")), "{names:?}");
         let objs = c.objects().unwrap();
         let schemas: Vec<String> = objs.iter().filter(|o| o.kind == "schema").map(|o| o.name.to_lowercase()).collect();
         assert!(schemas.contains(&"public".into()) && schemas.contains(&"audit".into()) && schemas.contains(&"information_schema".into()), "{schemas:?}");
-        assert!(c.columns("AUDIT.LOG").unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id") && x.primary_key));
+        assert!(c.columns(&"AUDIT.LOG".into()).unwrap().iter().any(|x| x.name.eq_ignore_ascii_case("id") && x.primary_key));
         let fks = c.foreign_keys().unwrap();
-        assert!(fks.iter().any(|f| f.table.eq_ignore_ascii_case("audit.log") && f.ref_table.eq_ignore_ascii_case("people") && f.columns == ["PERSON"]), "{fks:?}");
+        assert!(fks.iter().any(|f| f.table.to_string().eq_ignore_ascii_case("audit.log") && f.ref_table.to_string().eq_ignore_ascii_case("people") && f.columns == ["PERSON"]), "{fks:?}");
+
+        // A dot in a table's name is part of it, in the default schema and in another one.
+        for t in [TableRef::new("", "v1.0_data"), TableRef::new("AUDIT", "v1.0_data")] {
+            c.execute(&format!("CREATE TABLE {}(id INT PRIMARY KEY)", Dialect::Ansi.quote_table(&t)), 1).unwrap();
+            assert!(c.tables().unwrap().iter().any(|x| x.name == t), "{t:?} is listed");
+            assert!(matches!(&c.columns(&t).unwrap()[..], [id] if id.primary_key), "columns of {t:?}");
+        }
 
         let mut sizes = vec![];
         let end = c.stream("SELECT x FROM SYSTEM_RANGE(1, 1200)", 10_000, &mut |b| { sizes.push(b.rows.len()); std::ops::ControlFlow::Continue(()) }).unwrap();
@@ -443,7 +450,7 @@ mod tests {
             eprintln!("{:<12} objects(): {kinds:?}", f[0]);
             // A size bar only shows when the size row is named exactly like the table in the list.
             let t0 = Instant::now();
-            let tables: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
+            let tables: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_string()).collect();
             eprintln!("{:<12} tables(): {} in {} ms", f[0], tables.len(), t0.elapsed().as_millis());
             let sizes: Vec<&DbObject> = objs.iter().filter(|o| o.kind == "tablesize").collect();
             if !sizes.is_empty() && !sizes.iter().any(|o| tables.contains(&o.name)) {

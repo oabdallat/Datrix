@@ -6,18 +6,18 @@ use crate::sessions::{Conn, blocking, take};
 use datrix_application::commands::import_csv;
 use datrix_application::queries::data_tools::CopyFmt;
 use datrix_application::queries::{browse_table, data_tools, export_result};
-use datrix_core::{Dialect, ResultSet};
+use datrix_core::{Dialect, ResultSet, TableRef};
 use iced::Task;
 use std::sync::Arc;
 
 /// Every row of a table view, read at export time: (connection, table, filter, sort).
-type AllRows = (Conn, String, String, Vec<(String, bool)>);
+type AllRows = (Conn, TableRef, String, Vec<(String, bool)>);
 
 #[derive(Debug, Clone)]
 pub(crate) enum TransferMsg {
     StartImport,
     /// Sidebar: opens the table, then asks for the file.
-    ImportTable(String, String),
+    ImportTable(String, TableRef),
     ImportParsed(u64, Result<Option<Arc<import_csv::Parsed>>, String>),
     DoImport,
     CancelImport,
@@ -26,7 +26,7 @@ pub(crate) enum TransferMsg {
     /// Export every row the table's filter selects, not just the page on screen.
     ExportAll(Fmt),
     /// Sidebar: export every row of a table without opening it.
-    ExportTable(String, String, Fmt),
+    ExportTable(String, TableRef, Fmt),
     Exported(Result<Option<String>, String>),
 }
 
@@ -62,7 +62,7 @@ impl App {
             TransferMsg::ExportTable(sess, table, fmt) => {
                 let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
                 let d = self.dialect(&sess);
-                self.save_rows(fmt, table.clone(), table.clone(), d, Err((conn, table, String::new(), vec![])))
+                self.save_rows(fmt, table.clone(), d, Err((conn, table, String::new(), vec![])))
             }
             TransferMsg::Exported(r) => {
                 match r {
@@ -85,13 +85,13 @@ impl App {
             (true, Some(tb), Some(s)) => Err((s.conn.clone(), tb.clone(), t.browse.filter.clone(), t.order.as_slice().to_vec())),
             _ => Ok(shown),
         };
-        let table = t.table.clone().unwrap_or_else(|| "results".to_string());
-        self.save_rows(fmt, table.clone(), table, d, source)
+        let table = t.table.clone().unwrap_or_else(|| "results".into());
+        self.save_rows(fmt, table, d, source)
     }
 
     /// Asks where, then writes rows to a file: a loaded result, or every row of a table view (read only after the
-    /// file is chosen): (connection, table, filter, sort). `table` names the target of INSERT statements, `stem` the suggested file.
-    fn save_rows(&mut self, fmt: Fmt, table: String, stem: String, d: Dialect, source: Result<Arc<ResultSet>, AllRows>) -> Task<Msg> {
+    /// file is chosen): (connection, table, filter, sort). `table` names the target of INSERT statements and the suggested file.
+    fn save_rows(&mut self, fmt: Fmt, table: TableRef, d: Dialect, source: Result<Arc<ResultSet>, AllRows>) -> Task<Msg> {
         let ext = match fmt {
             Fmt::Csv => "csv",
             Fmt::Json => "json",
@@ -99,7 +99,7 @@ impl App {
             Fmt::Sql => "sql",
             Fmt::Markdown => "md",
         };
-        let name = format!("{}.{ext}", stem.replace(['/', '\\', ':'], "_"));
+        let name = format!("{}.{ext}", table.to_string().replace(['/', '\\', ':'], "_"));
         self.status = if source.is_err() { "Exporting every row...".into() } else { "Exporting...".into() };
         Task::perform(
             async move {

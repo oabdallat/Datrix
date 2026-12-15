@@ -3,7 +3,7 @@
 use super::Schema;
 use super::tokens::{T, Token};
 use crate::queries::sql_words as words;
-use datrix_core::{Dialect, TableInfo};
+use datrix_core::{Dialect, TableInfo, TableRef};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type Range = (usize, usize);
@@ -43,7 +43,7 @@ pub(super) struct Stmt<'a> {
     /// Index of the first token behind the cursor.
     pub(super) cur: usize,
     pub(super) schema: &'a Schema<'a>,
-    pub(super) missing: std::cell::RefCell<BTreeSet<String>>,
+    pub(super) missing: std::cell::RefCell<BTreeSet<TableRef>>,
     /// What [`Stmt::outputs`] found, by query: a CTE may be read many times.
     pub(super) known: std::cell::RefCell<BTreeMap<Range, Vec<Col>>>,
 }
@@ -260,23 +260,23 @@ impl Stmt<'_> {
     /// The listed table a written name means: the exact name, `public.x` / `dbo.x` for a bare one, or a bare
     /// name in any schema (the user's own tables first).
     pub(super) fn table(&self, path: &[String]) -> Option<&TableInfo> {
-        let full = path.join(".");
-        let find = |f: &dyn Fn(&str) -> bool| self.schema.tables.iter().filter(|(t, _)| f(&t.name)).min_by_key(|(_, sys)| *sys).map(|(t, _)| *t);
-        find(&|n| n.eq_ignore_ascii_case(&full)).or_else(|| match path {
-            [one] => find(&|n| last(n).eq_ignore_ascii_case(one)),
+        let find = |f: &dyn Fn(&TableRef) -> bool| self.schema.tables.iter().filter(|(t, _)| f(&t.name)).min_by_key(|(_, sys)| *sys).map(|(t, _)| *t);
+        let bare = |n: &TableRef, one: &str| n.schema.is_none() && n.name.eq_ignore_ascii_case(one);
+        match path {
+            [one] => find(&|n| bare(n, one)).or_else(|| find(&|n| n.name.eq_ignore_ascii_case(one))),
             [.., schema, one] => {
-                let two = format!("{schema}.{one}");
-                find(&|n| n.eq_ignore_ascii_case(&two) || (!n.contains('.') && n.eq_ignore_ascii_case(one)))
+                let own = |n: &TableRef| n.schema.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(schema)) && n.name.eq_ignore_ascii_case(one);
+                find(&own).or_else(|| find(&|n| bare(n, one)))
             }
             [] => None,
-        })
+        }
     }
 
-    fn table_cols(&self, name: &str) -> Vec<Col> {
+    fn table_cols(&self, name: &TableRef) -> Vec<Col> {
         match self.schema.columns.get(name) {
             Some(c) => c.iter().map(|c| Col { name: c.name.clone(), ty: c.data_type.clone(), pk: c.primary_key }).collect(),
             None => {
-                self.missing.borrow_mut().insert(name.to_string());
+                self.missing.borrow_mut().insert(name.clone());
                 vec![]
             }
         }

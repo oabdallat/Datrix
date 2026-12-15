@@ -7,6 +7,7 @@ use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn};
 use datrix_application::commands::import_csv;
+use datrix_core::TableRef;
 use iced::widget::{container, row};
 use iced::{Center, Fill, Task};
 use std::sync::Arc;
@@ -98,7 +99,7 @@ impl App {
 }
 
 /// Asks before a parsed CSV file is written.
-pub(crate) fn import_bar<'a>(p: &'a import_csv::Parsed, table: &'a str) -> El<'a> {
+pub(crate) fn import_bar<'a>(p: &'a import_csv::Parsed, table: &'a TableRef) -> El<'a> {
     container(
         row![
             text(format!("Import {} rows into {table} ({})? Empty fields become NULL.", p.rows.len(), p.columns.join(", "))).size(12.5).width(Fill),

@@ -9,7 +9,7 @@ pub(crate) mod view;
 use crate::app::{App, Msg};
 use crate::editor::stream::StreamEvent;
 use crate::platform::cursor_now;
-use datrix_core::ColumnInfo;
+use datrix_core::{ColumnInfo, TableRef};
 use iced::widget::text_editor;
 use iced::{Point, Task};
 use std::time::Instant;
@@ -33,7 +33,7 @@ pub(crate) enum EditorMsg {
     Suggest,
     HintKey(hints::HintKey),
     /// Columns read for autocomplete: (session, table, result).
-    HintCols(String, String, Result<Vec<ColumnInfo>, String>),
+    HintCols(String, TableRef, Result<Vec<ColumnInfo>, String>),
     /// Where the caret was drawn, and how far the text is scrolled (None: not known from the caret).
     Caret(Option<Point>, Option<f32>),
 }
@@ -102,7 +102,7 @@ impl App {
     }
 
     /// Columns read for autocomplete: (session, table, result).
-    fn hint_cols(&mut self, sess: String, table: String, r: Result<Vec<ColumnInfo>, String>) -> Task<Msg> {
+    fn hint_cols(&mut self, sess: String, table: TableRef, r: Result<Vec<ColumnInfo>, String>) -> Task<Msg> {
         let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
         // A table that cannot be read only has no suggestions: no reason to interrupt with an error.
         match r {
