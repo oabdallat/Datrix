@@ -88,9 +88,10 @@ impl App {
         }
         let mut mid = vec![item(Ico::Copy, "Copy name", Msg::CopyText(o.name.clone())), self.refresh_item(if open { &own } else { s })];
         if open && !current {
-            mid.push(item(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(own))));
+            mid.push(item(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(own.clone()))));
         }
-        groups(vec![first, mid, self.change_items(s, o)])
+        let flush = self.flush_item(&own).into_iter().collect();
+        groups(vec![first, mid, flush, self.change_items(s, o)])
     }
 
     /// Sequences, routines, indexes, roles, tools... : everything in the tree that is not a table or a database.

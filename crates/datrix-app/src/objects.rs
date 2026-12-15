@@ -2,7 +2,8 @@
 
 use crate::app::{App, Msg};
 use crate::menu::MenuMsg;
-use crate::sessions::{SessionsMsg, blocking, take, with_conn};
+use crate::sessions::{Conn, SessionsMsg, blocking, take, with_conn};
+use crate::tabs::model::Tab;
 use datrix_application::queries::key_commands;
 use datrix_application::commands::delete_keys;
 use datrix_application::queries::{admin_sql, generate_sql};
@@ -60,13 +61,21 @@ impl App {
         }
     }
 
+    /// A key-value session's connection and the name of the database its sidebar shows.
+    fn key_store(&self, sess: &str) -> Option<(Conn, String)> {
+        let s = self.session(sess)?;
+        let db = s.objects.iter().find(|o| o.kind == "database" && o.detail.contains("current"))?;
+        Some((s.conn.clone(), db.name.clone()))
+    }
+
     /// Runs a key command now, then reloads the key list: (session, command).
     fn key_run(&mut self, sess: String, cmd: String) -> Task<Msg> {
-        let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+        let Some((conn, db)) = self.key_store(&sess) else { return Task::none() };
         self.status = format!("Running {cmd}...");
         Task::perform(
             blocking(move || {
                 let mut g = take(&conn)?;
+                key_commands::select(g.as_mut(), &db).map_err(|e| e.to_string())?;
                 Ok(match key_commands::run(g.as_mut(), &cmd).map_err(|e| e.to_string())? {
                     Some(n) => format!("{cmd}: {n} key(s) changed"),
                     None => format!("{cmd}: done"),
@@ -91,13 +100,14 @@ impl App {
 
     /// Finds every key under a prefix, then asks before deleting them: (session, prefix).
     fn count_keys(&mut self, sess: String, prefix: String) -> Task<Msg> {
-        let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+        let Some((conn, db)) = self.key_store(&sess) else { return Task::none() };
         self.menu = None;
         self.status = format!("Counting keys under {prefix}...");
         let p = prefix.clone();
         Task::perform(
             blocking(move || {
                 let mut g = take(&conn)?;
+                key_commands::select(g.as_mut(), &db).map_err(|e| e.to_string())?;
                 delete_keys::matching(g.as_mut(), &p).map_err(|e| e.to_string())
             }),
             move |r| Msg::Objects(ObjectsMsg::KeysCounted(sess.clone(), prefix.clone(), r)),
@@ -127,11 +137,12 @@ impl App {
     }
 
     fn delete_keys(&mut self, sess: String, keys: Vec<String>) -> Task<Msg> {
-        let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
+        let Some((conn, db)) = self.key_store(&sess) else { return Task::none() };
         self.status = format!("Deleting {} key(s)...", keys.len());
         Task::perform(
             blocking(move || {
                 let mut g = take(&conn)?;
+                key_commands::select(g.as_mut(), &db).map_err(|e| e.to_string())?;
                 delete_keys::execute(g.as_mut(), &keys).map(|n| format!("Deleted {n} key(s)")).map_err(|e| e.to_string())
             }),
             move |r| Msg::Objects(ObjectsMsg::KeyDone(sess.clone(), r)),
@@ -229,7 +240,15 @@ impl App {
             self.status = format!("{} {}: no definition available", o.kind, o.name);
             return Task::none();
         }
-        let id = self.add_tab(o.name.clone(), &o.ddl, Some(sess));
+        // A key has one tab, unless its command was changed there.
+        let same = |t: &Tab| t.session.as_ref() == Some(&sess) && t.table.is_none() && t.editor.text().trim_end() == o.ddl;
+        let id = match self.tabs.iter().find(|t| o.kind == "key" && !self.home && same(t)).map(|t| t.id) {
+            Some(id) => {
+                (self.er, self.drivers.open) = (None, false);
+                id
+            }
+            None => self.add_tab(if o.kind == "key" { key_commands::short_name(&o.name).into() } else { o.name.clone() }, &o.ddl, Some(sess)),
+        };
         self.active = id;
         // Tools and catalog entries are queries: show their result straight away.
         if runs_on_open(&o.kind) {

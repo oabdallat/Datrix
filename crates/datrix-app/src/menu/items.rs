@@ -54,9 +54,11 @@ impl App {
             Target::KeyGroup(s, prefix, n) => {
                 let mut v = vec![item(Ico::Plus, "New key here", Msg::Objects(ObjectsMsg::Script(s.clone(), "New key".into(), key_commands::new_key(prefix))))];
                 v.push(item(Ico::Refresh, "Refresh keys", Msg::Sessions(SessionsMsg::RefreshConn(s.clone()))));
-                if !prefix.is_empty() {
+                if prefix.is_empty() {
+                    v.extend(self.flush_item(s).into_iter().flat_map(|i| [Mi::Sep, i]));
+                } else {
                     v.push(Mi::Sep);
-                    v.push(Mi::Info(format!("{n} listed keys start with {prefix}")));
+                    v.push(Mi::Info(format!("{n} listed keys")));
                     v.push(danger(Ico::Trash, "Delete all keys in this folder...", Msg::Objects(ObjectsMsg::CountKeys(s.clone(), prefix.clone()))));
                 }
                 v
@@ -143,15 +145,19 @@ impl App {
         let (name, kind) = (o.name.clone(), key_commands::kind_of(&o.detail));
         let k = key_commands::key_arg(&o.ddl).map_or_else(|| datrix_core::redis_quote(name.as_bytes()), str::to_string);
         let cmd = |a: KeyAction| key_commands::command(a, &k, kind);
-        let open = |a: KeyAction| Msg::Objects(ObjectsMsg::Script(s.to_string(), format!("{} {name}", a.label(kind)), cmd(a)));
+        let open = |a: KeyAction| Msg::Objects(ObjectsMsg::Script(s.to_string(), format!("{} {}", a.label(kind), key_commands::short_name(&name)), cmd(a)));
+        let ttl = key_commands::ttl_of(&o.detail);
+        let expires = ttl != key_commands::NO_EXPIRY;
         let mut v = vec![
+            Mi::Info(format!("Type  {kind}")),
+            Mi::Info(format!("TTL  {ttl}{}", if expires { "" } else { " (never expires)" })),
+            Mi::Sep,
             item(Ico::Eye, "Show value", Msg::Objects(ObjectsMsg::OpenObject(s.to_string(), idx))),
             item(Ico::Edit, KeyAction::Add.label(kind), open(KeyAction::Add)),
             Mi::Sep,
             item(Ico::Clock, KeyAction::SetTtl.label(kind), open(KeyAction::SetTtl)),
         ];
-        // The driver adds "· <ttl>" only to keys that expire.
-        if o.detail.contains('\u{b7}') {
+        if expires {
             v.push(item(Ico::Clock, KeyAction::RemoveTtl.label(kind), Msg::Objects(ObjectsMsg::KeyRun(s.to_string(), cmd(KeyAction::RemoveTtl)))));
         }
         v.extend([
@@ -166,6 +172,18 @@ impl App {
             ),
         ]);
         v
+    }
+
+    /// Asks before deleting every key of the database a Redis / Valkey session is in.
+    pub(crate) fn flush_msg(&self, s: &str) -> Option<Msg> {
+        let db = self.session(s).filter(|_| self.flavor(s) == "redis")?.objects.iter().find(|o| o.kind == "database" && o.detail.contains("current"))?;
+        let keys = db.detail.rsplit(" \u{b7} ").next().unwrap_or_default();
+        let text = format!("Delete every key in {} of '{}' ({keys} when last listed)? This cannot be undone.", db.name, self.saved_of(s)?.name);
+        Some(Msg::Menu(MenuMsg::Ask(text, "Flush database", Box::new(Msg::Objects(ObjectsMsg::KeyRun(s.to_string(), key_commands::FLUSH.into()))))))
+    }
+
+    pub(super) fn flush_item(&self, s: &str) -> Option<Mi> {
+        Some(danger(Ico::Trash, "Flush database...", self.flush_msg(s)?))
     }
 
     /// A heading of the tree (Tables, Views, Roles...).

@@ -124,6 +124,12 @@ fn table_name(o: &DbObject) -> String {
     if matches!(o.schema.as_str(), "" | "public") { o.name.clone() } else { format!("{}.{}", o.schema, o.name) }
 }
 
+/// `s` cut to `room` px at `per_char` px a character.
+fn fit(s: &str, room: f32, per_char: f32) -> String {
+    let n = (room / per_char) as usize;
+    if s.chars().count() <= n { s.to_string() } else { s.chars().take(n.saturating_sub(1)).chain(['\u{2026}']).collect() }
+}
+
 impl App {
     pub(crate) fn update_menu(&mut self, msg: MenuMsg) -> Task<Msg> {
         match msg {
@@ -172,7 +178,7 @@ impl App {
         for (idx, mi) in items.into_iter().enumerate() {
             match mi {
                 Mi::Item(i, label, msg, bad) => {
-                    let b = button(row![icon(i, 14.0, if bad { Tone::Danger } else { Tone::Dim }), text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)].spacing(10).align_y(Center))
+                    let b = button(row![icon(i, 14.0, if bad { Tone::Danger } else { Tone::Dim }), container(text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)).width(Fill).clip(true)].spacing(10).align_y(Center))
                         .on_press(Msg::Menu(MenuMsg::Pick(Box::new(msg))))
                         .padding([4, 10])
                         .width(Fill)
@@ -193,7 +199,7 @@ impl App {
                     col = col.push(container(container(Space::new()).width(Fill).height(1).style(th::separator)).padding([5, 4]));
                 }
                 Mi::Info(t) => {
-                    col = col.push(container(text(t).size(12).font(th::mono()).style(th::t_dim).wrapping(iced::widget::text::Wrapping::None)).height(ROW_H - 1.0).padding([0, 10]).align_y(Center));
+                    col = col.push(container(text(fit(&t, w - 32.0, 7.2)).size(12).font(th::mono()).style(th::t_dim).wrapping(iced::widget::text::Wrapping::None)).height(ROW_H - 1.0).padding([0, 10]).align_y(Center));
                 }
             }
         }
@@ -239,7 +245,7 @@ impl App {
         let dialog = container(
             column![
                 row![icon(Ico::Alert, 18.0, Tone::Danger), text("Are you sure?").size(16).font(th::semibold())].spacing(10).align_y(Center),
-                text(c.text.as_str()).size(12.5).style(th::t_dim),
+                text(c.text.as_str()).size(12.5).style(th::t_dim).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 Space::new().height(6),
                 row![
                     Space::new().width(Fill),
@@ -254,5 +260,50 @@ impl App {
         .width(400)
         .style(th::menu_box);
         mouse_area(container(dialog).center(Fill).style(th::scrim)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).on_middle_press(Msg::Noop).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::keys::{LONG, keys_app};
+
+    fn labels(app: &App, t: Target) -> Vec<String> {
+        app.menu_items(&t)
+            .into_iter()
+            .filter_map(|m| match m {
+                Mi::Item(_, l, ..) | Mi::Info(l) => Some(l),
+                Mi::Sub(_, l, _) => Some(l.to_string()),
+                Mi::Sep => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_key_menu_says_when_the_key_expires() {
+        let (app, _) = keys_app();
+        let l = labels(&app, Target::Key("r".into(), LONG.into()));
+        assert_eq!(l[..2], ["Type  string", "TTL  -1 (never expires)"]);
+        assert!(!l.contains(&"Remove expiry".to_string()), "{l:?}");
+        let l = labels(&app, Target::Key("r".into(), "app:a".into()));
+        assert_eq!(l[1], "TTL  46m");
+        assert!(l.contains(&"Remove expiry".to_string()), "{l:?}");
+    }
+
+    #[test]
+    fn a_database_and_its_keys_can_be_flushed() {
+        let (app, _) = keys_app();
+        let flush = "Flush database...".to_string();
+        let db = app.session("r").unwrap().objects[0].clone();
+        assert!(labels(&app, Target::Object("r".into(), db)).contains(&flush));
+        assert!(labels(&app, Target::KeyGroup("r".into(), String::new(), 3)).contains(&flush));
+        let folder = labels(&app, Target::KeyGroup("r".into(), "app:configuration:".into(), 2));
+        assert!(!folder.contains(&flush) && folder.contains(&"2 listed keys".to_string()), "{folder:?}");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_to_the_menu() {
+        assert_eq!(fit("short", 100.0, 7.0), "short");
+        assert_eq!(fit("0123456789", 50.0, 10.0), "0123\u{2026}");
     }
 }
