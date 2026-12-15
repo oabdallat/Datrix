@@ -81,8 +81,11 @@ impl App {
             }
             EditsMsg::InsertField(k, v) => {
                 let id = self.active;
-                if let Some(m) = self.tab(id).and_then(|t| t.inserting.as_mut()) {
-                    m.insert(k, v);
+                if let Some(t) = self.tab(id) {
+                    t.insert_error = None;
+                    if let Some(m) = &mut t.inserting {
+                        m.insert(k, v);
+                    }
                 }
                 Task::none()
             }
@@ -198,6 +201,7 @@ impl App {
                 let n = t.pending.len();
                 t.confirm_delete = false;
                 t.inserting = None;
+                t.insert_error = None;
                 t.editing = None;
                 t.pending.clear();
                 if clear {
@@ -214,6 +218,7 @@ impl App {
             Err((e, written)) => {
                 if let Some(t) = self.tab(id) {
                     t.changed = None;
+                    t.insert_error = t.inserting.is_some().then(|| e.clone());
                     // Written and not undone: shown as loaded, no longer staged.
                     for (r, c, new) in written {
                         if let Some(Ok(rs)) = t.result.as_mut()
@@ -309,10 +314,8 @@ impl App {
     ) -> Task<Msg> {
         let Some(conn) = self.session(sess).map(|s| s.conn.clone()) else { return Task::none() };
         if self.refuse_busy(sess) {
-            if let Some(t) = self.tab(tab) {
-                t.changed = None;
-            }
-            return Task::none();
+            let why = self.status.clone();
+            return self.applied(tab, clear, Err((why, vec![])));
         }
         let (begin, in_tx) = self.enter_tx(sess);
         Task::perform(

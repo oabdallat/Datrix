@@ -241,9 +241,9 @@ impl Dialect {
             _ => format!("DELETE FROM {table} WHERE {wh}"),
         }
     }
-    /// `schema.table` is quoted part by part.
+    /// `schema.table` is quoted part by part; any further dot belongs to the table's name.
     pub fn quote_table(self, t: &str) -> String {
-        t.split('.').map(|p| self.quote_ident(p)).collect::<Vec<_>>().join(".")
+        t.splitn(2, '.').map(|p| self.quote_ident(p)).collect::<Vec<_>>().join(".")
     }
     pub fn quote_str(self, s: &str) -> String {
         let s = s.replace('\'', "''");
@@ -283,10 +283,10 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn for_driver(id: &str) -> Self {
-        // ODBC and JDBC expose no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
+        // ODBC exposes no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
         match id {
             "redis" | "elastic" => Capabilities { transactions: false, foreign_keys: false },
-            _ => Capabilities { transactions: true, foreign_keys: !matches!(id, "odbc" | "jdbc") },
+            _ => Capabilities { transactions: true, foreign_keys: id != "odbc" },
         }
     }
 }
@@ -583,6 +583,7 @@ mod tests {
         assert_eq!(Dialect::SqlServer.limited("FROM t", 5), "SELECT TOP 5 * FROM t");
         assert_eq!(Dialect::Fetch.limited("FROM t", 5), "SELECT * FROM t FETCH FIRST 5 ROWS ONLY");
         assert!(Dialect::Fetch.page("SELECT 1", 10, 5).ends_with("OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY"));
-        assert!(!Capabilities::for_driver("odbc").foreign_keys);
+        assert!(!Capabilities::for_driver("odbc").foreign_keys && Capabilities::for_driver("jdbc").foreign_keys);
+        assert_eq!(Dialect::Postgres.quote_table("qa.Odd.Name"), "\"qa\".\"Odd.Name\"");
     }
 }

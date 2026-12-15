@@ -85,6 +85,9 @@ pub(crate) fn pick<'a, T: ToString + PartialEq + Clone + 'a>(opts: Vec<T>, sel: 
     pick_list(opts, Some(sel), m).padding([6, 10]).text_size(12.5).font(th::ui()).style(th::pick).menu_style(th::pick_menu).width(Fill).into()
 }
 
+/// The card of an open dialog. Tab stays inside it (see [`crate::window::FocusIn`]).
+pub(crate) const DIALOG_ID: &str = "datrix-dialog";
+
 /// A modal over a dimmed window: header (40px), optional tab row, scrolling body, pinned footer on the chrome tone.
 /// `foot_h` is the footer's height so the body gets the rest of the window.
 pub(crate) fn dialog<'a>(head: impl Into<El<'a>>, sub: Option<El<'a>>, body: impl Into<El<'a>>, footer: impl Into<El<'a>>, width: f32, win_h: f32, foot_h: f32) -> El<'a> {
@@ -96,7 +99,7 @@ pub(crate) fn dialog<'a>(head: impl Into<El<'a>>, sub: Option<El<'a>>, body: imp
     if let Some(s) = sub {
         card = card.push(container(s).padding([0, 16]).width(Fill).height(34)).push(th::hline());
     }
-    let card = container(card.push(scroll).push(th::hline()).push(foot)).width(Fill).max_width(width).style(th::dialog);
+    let card = container(card.push(scroll).push(th::hline()).push(foot)).id(DIALOG_ID).width(Fill).max_width(width).style(th::dialog);
     mouse_area(container(card).center(Fill).padding(24).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).into()
 }
 

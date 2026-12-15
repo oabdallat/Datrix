@@ -7,7 +7,10 @@ use crate::platform::{on_screen, set_big_icon};
 use crate::results::edits::EditsMsg;
 use crate::sessions::SessionsMsg;
 use crate::sidebar::{SIDEBAR_MAX, SIDEBAR_MIN, SidebarMsg};
-use iced::{Point, Size, Task, keyboard};
+use crate::widgets::DIALOG_ID;
+use iced::advanced::widget::operation::{self, Operation, Outcome};
+use iced::advanced::widget::Id;
+use iced::{Point, Rectangle, Size, Task, keyboard};
 
 #[derive(Debug, Clone)]
 pub(crate) enum WindowMsg {
@@ -43,6 +46,62 @@ pub(crate) struct State {
     pub(crate) fitted: bool,
     /// The window's normal rectangle (screen points) and maximized flag, saved on close.
     pub(crate) placement: Option<datrix_store::WindowState>,
+}
+
+/// Moves the focus to the next (or previous) text box of the open dialog, round and round. The first pass finds the
+/// box that has it, the second one gives it to the one at `to`.
+struct FocusIn {
+    back: bool,
+    /// The last container was the dialog, so what comes next is its content.
+    entering: bool,
+    inside: bool,
+    /// Boxes of the dialog seen in this pass, and the one among them that has the focus.
+    count: usize,
+    at: Option<usize>,
+    to: Option<usize>,
+}
+
+impl FocusIn {
+    fn new(back: bool) -> Self {
+        Self { back, entering: false, inside: false, count: 0, at: None, to: None }
+    }
+}
+
+impl Operation for FocusIn {
+    fn container(&mut self, id: Option<&Id>, _: Rectangle) {
+        self.entering = id == Some(&Id::new(DIALOG_ID));
+    }
+
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        let outside = self.inside;
+        self.inside |= std::mem::take(&mut self.entering);
+        operate(self);
+        self.inside = outside;
+    }
+
+    fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn operation::Focusable) {
+        let here = self.inside.then_some(self.count);
+        self.count += usize::from(self.inside);
+        match self.to {
+            None if here.is_some() && state.is_focused() => self.at = here,
+            None => {}
+            Some(to) if here == Some(to) => state.focus(),
+            Some(_) => state.unfocus(),
+        }
+    }
+
+    fn finish(&self) -> Outcome<()> {
+        if self.to.is_some() || self.count == 0 {
+            return Outcome::None;
+        }
+        let to = match (self.at, self.back) {
+            (None, false) => 0,
+            (None, true) => self.count - 1,
+            (Some(i), false) => (i + 1) % self.count,
+            (Some(i), true) => (i + self.count - 1) % self.count,
+        };
+        Outcome::Chain(Box::new(Self { to: Some(to), ..Self::new(self.back) }))
+    }
 }
 
 impl App {
@@ -82,8 +141,8 @@ impl App {
             // Step 2 of the wizard has no text box: Enter (not F2) means Continue.
             WindowMsg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::Connections(ConnectionsMsg::ConfirmDriver)),
             WindowMsg::EnterKey => self.update(Msg::Edits(EditsMsg::EditKey)),
-            // ponytail: iced's focus order is the whole widget tree, so Tab past a dialog's last box can reach
-            // one behind it; scope it to the top layer if that bites.
+            // iced's own order is the whole window, also what is behind a dialog.
+            WindowMsg::FocusNext(back) if self.form.is_some() || self.dialog_open() => iced_runtime::task::effect(iced_runtime::Action::widget(FocusIn::new(back))),
             WindowMsg::FocusNext(back) => if back { iced::widget::operation::focus_previous() } else { iced::widget::operation::focus_next() },
             WindowMsg::Mods(m) => {
                 self.window.mods = m;

@@ -143,6 +143,8 @@ impl App {
             stop: None,
             lost_tx: false,
             typed: false,
+            top: 0.0,
+            insert_error: None,
             can_more: false,
             load: Load::Fresh,
             asked: 0,

@@ -84,7 +84,7 @@ impl App {
                 let note = if d.nodes.is_empty() {
                     "No tables.".to_string()
                 } else if d.fks.is_empty() {
-                    "No foreign keys found (some drivers, like ODBC and JDBC, cannot report them).".to_string()
+                    "No foreign keys found (ODBC drivers cannot report them).".to_string()
                 } else {
                     format!("{} tables, {} relationships. Round end = foreign key column, square end = referenced column.", d.nodes.len(), d.fks.len())
                 };

@@ -7,6 +7,7 @@ use crate::editor::{EditorMsg, sqlsplit};
 use crate::icons::{Ico, Tone, icon};
 use crate::sessions::{RETRY, blocking, with_conn};
 use crate::sidebar::tree;
+use crate::tabs::model::Tab;
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::El;
@@ -65,9 +66,14 @@ impl App {
             _ => None,
         };
         let narrow = matches!(a, Action::Edit(Edit::Backspace | Edit::Delete)) && self.hints_open();
-        let id = self.active;
+        let (id, text_height) = (self.active, self.editor.height - 16.0);
         if let Some(t) = self.tab(id) {
             t.typed |= a.is_edit();
+            // The wheel also turns the text of an editor without the focus, which draws no caret to tell the place.
+            if let Action::Scroll { lines } = a {
+                let last = t.editor.line_count() as f32 * EDITOR_LH - text_height;
+                t.top = (t.top + lines as f32 * EDITOR_LH).min(last).max(0.0);
+            }
             t.editor.perform(a);
         }
         if narrow || typed.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ' ' | '(' | '"' | '`' | '[' | ':' | '$' | '#')) {
@@ -275,9 +281,22 @@ impl App {
     }
 
     /// Wraps the SQL editor so the app learns where its caret is.
-    pub(crate) fn watch_caret<'a>(&self, editor: impl Into<El<'a>>) -> El<'a> {
-        Element::new(Watch { editor: editor.into(), known: self.editor.caret, wanted: self.editor.hints.as_ref().is_some_and(|h| h.at.is_none()) })
+    pub(crate) fn watch_caret<'a>(&self, tab: &Tab, editor: impl Into<El<'a>>) -> El<'a> {
+        Element::new(Watch { editor: editor.into(), line: caret_line(&tab.editor), top: tab.top, known: self.editor.caret, wanted: self.editor.hints.as_ref().is_some_and(|h| h.at.is_none()) })
     }
+}
+
+/// The line whose position the editor reports: the caret's, or the first one with selected text on it.
+fn caret_line(c: &iced::widget::text_editor::Content) -> Option<usize> {
+    let cur = c.cursor();
+    let Some(other) = cur.selection else { return Some(cur.position.line) };
+    let key = |p: &Position| (p.line, p.column);
+    let (a, b) = if key(&cur.position) <= key(&other) { (cur.position, other) } else { (other, cur.position) };
+    (a.line..=b.line).find(|&l| {
+        let from = if l == a.line { a.column } else { 0 };
+        let to = if l == b.line { b.column } else { c.line(l).map_or(0, |l| l.text.len()) };
+        to > from
+    })
 }
 
 /// Width of one character of the editor's 12px monospace font.
@@ -295,6 +314,9 @@ fn scroll_to(row: usize) -> Task<Msg> {
 /// window opens there). This passes everything on to the editor and reads that.
 struct Watch<'a> {
     editor: El<'a>,
+    /// The line the reported position is on, and how far the app thinks the text is scrolled.
+    line: Option<usize>,
+    top: f32,
     known: Option<Point>,
     /// The app waits for a position, changed or not.
     wanted: bool,
@@ -333,8 +355,11 @@ impl Widget<Msg, Theme, iced::Renderer> for Watch<'_> {
                 InputMethod::Enabled { cursor, .. } => Some(cursor.position()),
                 InputMethod::Disabled => None,
             };
-            if caret != self.known || (self.wanted && caret.is_some()) {
-                shell.publish(Msg::Editor(EditorMsg::Caret(caret)));
+            // shortcut: a line too long for the editor counts as one, so numbers are off behind it; count the wrapped
+            // rows when iced tells them.
+            let top = caret.zip(self.line).map(|(p, l)| (l as f32 * EDITOR_LH - (p.y - layout.bounds().y - 8.0)).max(0.0)).filter(|t| (t - self.top).abs() > 0.5);
+            if caret != self.known || top.is_some() || (self.wanted && caret.is_some()) {
+                shell.publish(Msg::Editor(EditorMsg::Caret(caret, top)));
             }
         }
         if before.is_enabled() {

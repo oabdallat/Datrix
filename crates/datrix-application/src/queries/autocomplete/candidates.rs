@@ -126,14 +126,16 @@ impl Build<'_> {
         let schema = self.schema;
         for (t, sys) in &schema.tables {
             let label = match within {
-                Some(s) => match t.name.rsplit_once('.') {
+                Some(s) => match t.name.split_once('.') {
                     Some((own, n)) if own.eq_ignore_ascii_case(s) => n,
                     None if s.eq_ignore_ascii_case("public") || s.eq_ignore_ascii_case("main") => t.name.as_str(),
                     _ => continue,
                 },
                 None => t.name.as_str(),
             };
-            let insert = label.split('.').map(|p| self.name(p)).collect::<Vec<_>>().join(".");
+            // Behind a typed `schema.` the dots left are the table's own.
+            let parts = if within.is_some() { 1 } else { 2 };
+            let insert = label.splitn(parts, '.').map(|p| self.name(p)).collect::<Vec<_>>().join(".");
             let (kind, detail) = if t.is_view { (Kind::View, "view") } else { (Kind::Table, "table") };
             self.push(fit(label, &self.typed), prio + 2 * u8::from(*sys), kind, label, insert, if *sys { "system" } else { detail });
         }
@@ -142,7 +144,7 @@ impl Build<'_> {
     pub(super) fn schemas(&mut self, prio: u8) {
         let schema = self.schema;
         let mut names: BTreeSet<&str> = schema.objects.iter().filter(|o| o.kind == "schema").map(|o| o.name.as_str()).collect();
-        names.extend(schema.tables.iter().filter_map(|(t, _)| t.name.rsplit_once('.')).map(|(s, _)| s));
+        names.extend(schema.tables.iter().filter_map(|(t, _)| t.name.split_once('.')).map(|(s, _)| s));
         for s in names {
             let insert = format!("{}.", self.name(s));
             self.push(fit(s, &self.typed), prio, Kind::Schema, s, insert, "schema");

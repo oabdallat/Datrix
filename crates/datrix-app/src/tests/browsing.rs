@@ -331,3 +331,44 @@ fn a_csv_import_waits_for_commit_in_manual_mode() {
     send(&mut app, Msg::Sessions(SessionsMsg::Rollback("m".into())));
     assert_eq!(ask(&app, "SELECT count(*) FROM t"), "3");
 }
+
+#[test]
+fn the_place_survives_a_visit_to_another_page() {
+    use crate::drivers::DriversMsg;
+    use crate::er::ErMsg;
+    use crate::results::ResTab;
+    let mut app = browsing(&BIG, "big");
+    let mut w = Window::open();
+    w.frames(&mut app, 0.0, vec![]);
+    w.frames(&mut app, 20.0, vec![]);
+    let place = app.active_tab().scroll_y;
+    assert!(place > 0.0);
+    for (away, back) in [
+        (Msg::Drivers(DriversMsg::Show), Msg::Drivers(DriversMsg::Close)),
+        (Msg::Er(ErMsg::Show("m".into())), Msg::Er(ErMsg::Close)),
+        (Msg::Results(ResultsMsg::ResTab(ResTab::Messages)), Msg::Results(ResultsMsg::ResTab(ResTab::Results))),
+    ] {
+        for msg in [away, back] {
+            let ops = send(&mut app, msg);
+            w.frames(&mut app, 0.0, ops);
+        }
+        assert_eq!(app.active_tab().scroll_y, place);
+        // What the grid itself believes: one more turn of the wheel goes on from there.
+        w.frames(&mut app, 1.0, vec![]);
+        assert!(app.active_tab().scroll_y > place, "{} after {place}", app.active_tab().scroll_y);
+        w.frames(&mut app, -1.0, vec![]);
+    }
+}
+
+#[test]
+fn a_failed_insert_says_why_in_its_dialog() {
+    let mut app = browsing(&PAIR, "t");
+    send(&mut app, Msg::Edits(EditsMsg::StartInsert));
+    send(&mut app, Msg::Edits(EditsMsg::InsertField("n".into(), "500".into())));
+    send(&mut app, Msg::Edits(EditsMsg::DoInsert));
+    let t = app.active_tab();
+    assert!(t.inserting.is_some() && t.insert_error.as_ref().is_some_and(|e| e.contains("CHECK")));
+    Window::open().frames(&mut app, 0.0, vec![]);
+    send(&mut app, Msg::Edits(EditsMsg::InsertField("n".into(), "5".into())));
+    assert!(app.active_tab().insert_error.is_none());
+}

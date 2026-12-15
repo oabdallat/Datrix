@@ -8,7 +8,6 @@ mod wizard;
 mod wizard_view;
 
 use crate::app::{App, Msg};
-use crate::sessions::SessionsMsg;
 use datrix_core::ConnectionConfig;
 use iced::Task;
 use std::collections::BTreeMap;
@@ -40,7 +39,8 @@ pub(crate) enum ConnectionsMsg {
     FormSave,
     FormClearPw,
     FormTest,
-    TestDone(Result<(), String>),
+    /// (which test, its result): a form closed and opened again meanwhile must not take it.
+    TestDone(u64, Result<(), String>),
     FormCancel,
     Browse(String),
     BrowseCancelled,
@@ -55,6 +55,9 @@ pub(crate) struct Form {
     pub(crate) values: BTreeMap<String, String>,
     pub(crate) note: Option<Result<String, String>>,
     pub(crate) busy: bool,
+    /// The connection test under way, and whether to save and connect when it succeeds.
+    pub(crate) test: u64,
+    pub(crate) save_after: bool,
     pub(crate) folder: String,
     pub(crate) step: Step,
     /// The chosen driver is not installed: show the install prompt instead of failing.
@@ -156,11 +159,7 @@ impl App {
                 Some(id) => self.update(Msg::Connections(ConnectionsMsg::PickDriver(id))),
                 None => Task::none(),
             },
-            ConnectionsMsg::FormSaveConnect => {
-                let name = self.form_config().map(|c| c.name).unwrap_or_default();
-                let t = self.update(Msg::Connections(ConnectionsMsg::FormSave));
-                if self.form.is_none() && !name.is_empty() { Task::batch([t, self.update(Msg::Sessions(SessionsMsg::Connect(name)))]) } else { t }
-            }
+            ConnectionsMsg::FormSaveConnect => self.save_and_connect(),
             ConnectionsMsg::NewConn => self.new_connection(),
             ConnectionsMsg::NewConnIn(folder) => {
                 let t = self.update(Msg::Connections(ConnectionsMsg::NewConn));
@@ -206,13 +205,7 @@ impl App {
             }
             ConnectionsMsg::FormField(k, v) => self.form_field(k, v),
             ConnectionsMsg::FormTest => self.test_connection(),
-            ConnectionsMsg::TestDone(r) => {
-                if let Some(f) = &mut self.form {
-                    f.busy = false;
-                    f.note = Some(r.map(|_| "Connection successful".to_string()));
-                }
-                Task::none()
-            }
+            ConnectionsMsg::TestDone(id, r) => self.tested(id, r),
             ConnectionsMsg::FormSave => self.save_connection(),
             ConnectionsMsg::FormClearPw => self.clear_password(),
             ConnectionsMsg::FormCancel => {

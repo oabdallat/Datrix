@@ -8,7 +8,7 @@ use crate::theme::txt as text;
 use crate::widgets::El;
 use iced::keyboard::key::Named;
 use iced::widget::{Column, Space, column, container, mouse_area, row, text_editor};
-use iced::{Center, Fill, Padding, keyboard};
+use iced::{Fill, Padding, keyboard};
 
 /// Editor line height in px (design: 20px for the 12px editor font).
 pub(crate) const EDITOR_LH: f32 = 20.0;
@@ -42,20 +42,31 @@ impl App {
     pub(crate) fn editor_pane<'a>(&'a self, tab: &'a Tab) -> El<'a> {
         let lines = tab.editor.line_count().max(1);
         let cur = tab.editor.cursor().position.line;
-        let visible = ((self.editor.height - 8.0) / EDITOR_LH).floor().max(1.0) as usize;
+        // Whole lines scrolled away are left out; the first one left may be cut.
+        let first = (tab.top / EDITOR_LH) as usize;
+        let cut = tab.top - first as f32 * EDITOR_LH;
+        let visible = ((self.editor.height - 8.0 + cut) / EDITOR_LH).ceil().max(1.0) as usize;
         let mut nums = Column::new().padding(Padding { top: 8.0, right: 0.0, bottom: 0.0, left: 0.0 });
-        for n in 0..lines.max(visible).min(visible + 1) {
+        let height = |n: usize| if n == first { EDITOR_LH - cut } else { EDITOR_LH };
+        for n in first..first + visible {
             let real = n < lines;
             nums = nums.push(
                 container(text(if real { (n + 1).to_string() } else { String::new() }).size(11.5).font(th::mono()).style(if n == cur { th::t_dim } else { th::t_faint }))
                     .width(48)
-                    .height(EDITOR_LH)
+                    .height(height(n))
+                    .clip(true)
                     .padding(Padding { top: 0.0, right: 16.0, bottom: 0.0, left: 0.0 })
                     .align_x(iced::alignment::Horizontal::Right)
-                    .align_y(Center),
+                    .align_y(if n == first && cut > 0.0 { iced::alignment::Vertical::Bottom } else { iced::alignment::Vertical::Center }),
             );
         }
-        let hl = column![Space::new().height(8.0 + cur as f32 * EDITOR_LH), container(Space::new()).width(Fill).height(EDITOR_LH).style(th::cur_line)];
+        // The current line, unless it is scrolled out of view.
+        let hl: El = if (first..first + visible).contains(&cur) {
+            let y = (cur as f32 * EDITOR_LH - tab.top).max(0.0);
+            column![Space::new().height(8.0 + y), container(Space::new()).width(Fill).height(height(cur)).style(th::cur_line)].into()
+        } else {
+            Space::new().into()
+        };
         let listing = self.hints_open();
         let editor = text_editor(&tab.editor)
             .id(EDITOR_ID)
@@ -74,7 +85,7 @@ impl App {
                 _ => text_editor::Binding::from_key_press(kp),
             })
             .height(Fill);
-        let stack = iced::widget::stack![row![nums, self.watch_caret(editor)], hl];
+        let stack = iced::widget::stack![row![nums, self.watch_caret(tab, editor)], hl];
         container(stack).height(self.editor.height).width(Fill).clip(true).style(th::canvas).into()
     }
 

@@ -4,14 +4,13 @@ use crate::app::{App, Msg};
 use crate::results::edits::EditsMsg;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, dbtn, dialog, dinput, dlg_title};
+use crate::widgets::{El, dbtn, dialog, dinput, dlg_title, notice};
 use datrix_application::commands::delete_row;
 use datrix_core::Value;
-use iced::widget::{Column, Space, column, row};
+use iced::widget::{Column, Space, column, container, row};
 use iced::{Center, Fill, Task};
 use std::collections::BTreeMap;
 
-/// 24px input (toolbars, sidebar filter).
 /// First field of the New row dialog, focused when it opens.
 const INSERT_FIRST: &str = "datrix-insert-first";
 
@@ -30,6 +29,7 @@ impl App {
         if names.is_empty() {
             self.status = "Column list not loaded yet".into();
         } else if let Some(t) = self.tab(id) {
+            t.insert_error = None;
             t.inserting = Some(names.into_iter().map(|n| (n, String::new())).collect());
             return iced::widget::operation::focus(INSERT_FIRST);
         }
@@ -85,6 +85,7 @@ impl App {
             })
             .collect();
         if let Some(t) = self.tab(id) {
+            t.insert_error = None;
             t.inserting = Some(vals);
         }
         Task::none()
@@ -111,6 +112,11 @@ impl App {
             );
         }
         let foot = row![Space::new().width(Fill), dbtn("Cancel", Some(Msg::Edits(EditsMsg::CancelInsert)), th::subtle), dbtn("Insert row", Some(Msg::Edits(EditsMsg::DoInsert)), th::primary)].spacing(8).align_y(Center);
-        dialog(dlg_title(format!("New row \u{b7} {table}"), "", Msg::Edits(EditsMsg::CancelInsert)), None, c, foot, 520.0, self.window.size.height, 52.0)
+        // In the footer, so it shows however far the fields are scrolled.
+        let (foot, foot_h): (El, f32) = match &self.active_tab().insert_error {
+            Some(e) => (column![container(notice(e.as_str(), false)).max_height(90).clip(true), foot].spacing(10).into(), 152.0),
+            None => (foot.into(), 52.0),
+        };
+        dialog(dlg_title(format!("New row \u{b7} {table}"), "", Msg::Edits(EditsMsg::CancelInsert)), None, c, foot, 520.0, self.window.size.height, foot_h)
     }
 }

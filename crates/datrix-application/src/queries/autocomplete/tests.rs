@@ -383,3 +383,15 @@ fn every_prefix_of_real_queries_is_safe() {
         }
     }
 }
+
+#[test]
+fn a_dot_in_a_table_name_is_not_a_schema() {
+    let mut d = db(Dialect::Postgres);
+    d.tables.push(TableInfo { name: "qa.Odd.Name \"q\" ü".into(), is_view: false });
+    d.objects.push(DbObject::new("schema", "", "qa", "", ""));
+    let got = |sql: &str| at(&d, sql).items.into_iter().map(|i| i.insert).collect::<Vec<_>>();
+    let name = "\"Odd.Name \"\"q\"\" ü\"";
+    assert!(got("SELECT * FROM qa.|").iter().any(|i| i == name), "{:?}", got("SELECT * FROM qa.|"));
+    assert!(got("SELECT * FROM odd|").iter().any(|i| *i == format!("qa.{name}")), "{:?}", got("SELECT * FROM odd|"));
+    assert!(!got("SELECT * FROM |").iter().any(|i| i.contains("\"qa.Odd\"")));
+}

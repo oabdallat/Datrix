@@ -155,7 +155,7 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, msg: Msg) -> Task<Msg> {
-        let before = self.active;
+        let (before, shown) = (self.active, self.grid_shown());
         let strip_before = self.strip_key();
         let streamed = if let Msg::Editor(EditorMsg::Stream(id, ..)) = &msg { Some(*id) } else { None };
         let mut t = self.update_inner(msg);
@@ -165,9 +165,10 @@ impl App {
             let more = if due { self.load_more(id) } else { Task::none() };
             t = Task::batch([t, more, self.load_fks(id)]);
         }
-        if self.active != before {
+        if self.active != before || (self.grid_shown() && !shown) {
             // Every tab's grid is the same widget to iced: without this a tab takes over the last one's scroll
-            // offset, and a table tab would load rows until it got there.
+            // offset, and a table tab would load rows until it got there. And a grid that was not drawn for a while
+            // (a page or the messages in its place) starts at the top.
             let y = self.active_tab().scroll_y;
             t = Task::batch([t, iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(y) })]);
         }

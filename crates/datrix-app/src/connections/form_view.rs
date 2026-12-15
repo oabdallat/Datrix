@@ -143,14 +143,19 @@ impl App {
             }));
         }
 
-        let foot = row![
+        let save = |primary: bool| dbtn("Save", Some(Msg::Connections(ConnectionsMsg::FormSave)), if primary { th::primary } else { th::subtle });
+        let mut foot = row![
             dbtn(if f.busy { "Testing..." } else { "Test connection" }, (!f.busy).then_some(Msg::Connections(ConnectionsMsg::FormTest)), th::subtle),
             Space::new().width(Fill),
             dbtn("Cancel", Some(Msg::Connections(ConnectionsMsg::FormCancel)), th::subtle),
-            if f.original.is_some() { dbtn("Save", Some(Msg::Connections(ConnectionsMsg::FormSave)), th::primary) } else { dbtn("Save and connect", Some(Msg::Connections(ConnectionsMsg::FormSaveConnect)), th::primary) },
         ]
         .spacing(8)
         .align_y(Center);
+        foot = match f.original {
+            Some(_) => foot.push(save(true)),
+            // Plain Save is for a server that cannot be reached right now.
+            None => foot.push(save(false)).push(dbtn("Save and connect", (!f.busy).then_some(Msg::Connections(ConnectionsMsg::FormSaveConnect)), th::primary)),
+        };
         dialog(self.form_head(f, &spec), Some(tabs.into()), col, foot, 640.0, self.window.size.height, 52.0)
     }
 

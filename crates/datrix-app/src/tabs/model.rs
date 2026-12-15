@@ -61,6 +61,10 @@ pub(crate) struct Tab {
     pub(crate) stop: Option<Arc<AtomicBool>>,
     /// Stop closed the connection while the user's transaction was open on it.
     pub(crate) lost_tx: bool,
+    /// How far the SQL editor is scrolled, in px.
+    pub(crate) top: f32,
+    /// Why the new row could not be inserted, shown in its dialog.
+    pub(crate) insert_error: Option<String>,
     /// The user changed the SQL: closing the tab asks first.
     pub(crate) typed: bool,
     /// More rows can be fetched with [`EditorMsg::FetchMore`].

@@ -349,9 +349,9 @@ impl Stmt<'_> {
     }
 }
 
-/// Last part of `schema.table`.
+/// The table in `schema.table`. Only the first dot separates: a table's own name may have more.
 pub(super) fn last(name: &str) -> &str {
-    name.rsplit('.').next().unwrap_or(name)
+    name.split_once('.').map_or(name, |(_, n)| n)
 }
 
 /// Two spellings of one name, quoted or not.

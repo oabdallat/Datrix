@@ -34,7 +34,8 @@ pub(crate) enum EditorMsg {
     HintKey(hints::HintKey),
     /// Columns read for autocomplete: (session, table, result).
     HintCols(String, String, Result<Vec<ColumnInfo>, String>),
-    Caret(Option<Point>),
+    /// Where the caret was drawn, and how far the text is scrolled (None: not known from the caret).
+    Caret(Option<Point>, Option<f32>),
 }
 
 /// What the SQL editors of all tabs share; the text itself belongs to its tab.
@@ -86,7 +87,11 @@ impl App {
             EditorMsg::HintKey(k) => self.hint_key(k),
             EditorMsg::Suggest => self.suggest(true),
             EditorMsg::HintCols(sess, table, r) => self.hint_cols(sess, table, r),
-            EditorMsg::Caret(p) => {
+            EditorMsg::Caret(p, top) => {
+                let id = self.active;
+                if let (Some(top), Some(t)) = (top, self.tab(id)) {
+                    t.top = top;
+                }
                 self.caret_moved(p);
                 Task::none()
             }

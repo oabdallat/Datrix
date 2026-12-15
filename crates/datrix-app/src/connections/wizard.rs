@@ -27,6 +27,8 @@ impl App {
             driver: String::new(),
             note: None,
             busy: false,
+            test: 0,
+            save_after: false,
             folder: String::new(),
             step: Step::Pick,
             need_install: false,
@@ -62,7 +64,7 @@ impl App {
         let old_defaults = self.pick_defaults(&providers::pick_of(&old_driver, &old_values)).1;
         let (driver, mut values) = self.pick_defaults(&pick);
         // Keep what was typed: connection details carry over, a port still at its default follows the driver.
-        for k in ["host", "database", "user", "password", "ssh_host", "ssh_port", "ssh_user", "ssh_key"] {
+        for k in ["host", "database", "user", "password", "tls", "verify", "ssh_host", "ssh_port", "ssh_user", "ssh_key"] {
             if let Some(v) = old_values.get(k).filter(|v| !v.is_empty()) {
                 values.insert(k.into(), v.clone());
             }

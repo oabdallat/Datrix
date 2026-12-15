@@ -217,6 +217,12 @@ impl App {
         self.er.is_none() && !self.drivers.open && !self.home && self.form.is_none() && !self.settings.open && self.menu.is_none() && self.confirm.is_none()
     }
 
+    /// The rows of the active tab are on screen (perhaps behind a dialog).
+    pub(crate) fn grid_shown(&self) -> bool {
+        let t = self.active_tab();
+        self.er.is_none() && !self.drivers.open && !self.home && self.results.tab == ResTab::Results && !t.shows_structure() && !t.record
+    }
+
     /// A dialog or menu covers the page.
     pub(crate) fn dialog_open(&self) -> bool {
         let inserting = self.er.is_none() && !self.drivers.open && !self.home && self.active_tab().inserting.is_some();
