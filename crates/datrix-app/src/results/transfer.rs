@@ -2,13 +2,16 @@
 
 use crate::app::{App, Msg};
 use crate::editor::stream::MAX_ROWS;
-use crate::sessions::{Conn, blocking, with_conn};
+use crate::sessions::{Conn, blocking};
 use datrix_application::commands::import_csv;
 use datrix_application::queries::data_tools::CopyFmt;
 use datrix_application::queries::{browse_table, data_tools, export_result};
 use datrix_core::{Dialect, ResultSet};
 use iced::Task;
 use std::sync::Arc;
+
+/// Every row of a table view, read at export time: (connection, table, filter, sort).
+type AllRows = (Conn, String, String, Vec<(String, bool)>);
 
 #[derive(Debug, Clone)]
 pub(crate) enum TransferMsg {
@@ -59,8 +62,7 @@ impl App {
             TransferMsg::ExportTable(sess, table, fmt) => {
                 let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
                 let d = self.dialect(&sess);
-                let sql = browse_table::sql_all(&table, d, "", &[]);
-                self.save_rows(fmt, table.clone(), table, d, Err((conn, sql)))
+                self.save_rows(fmt, table.clone(), table.clone(), d, Err((conn, table, String::new(), vec![])))
             }
             TransferMsg::Exported(r) => {
                 match r {
@@ -80,16 +82,16 @@ impl App {
         let d = t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
         // The whole table, in the sort the user chose: asked of the database again, in the background.
         let source = match (all, &t.table, t.session.as_deref().and_then(|s| self.session(s))) {
-            (true, Some(tb), Some(s)) => Err((s.conn.clone(), browse_table::sql_all(tb, d, &t.browse.filter, t.order.as_slice()))),
+            (true, Some(tb), Some(s)) => Err((s.conn.clone(), tb.clone(), t.browse.filter.clone(), t.order.as_slice().to_vec())),
             _ => Ok(shown),
         };
         let table = t.table.clone().unwrap_or_else(|| "results".to_string());
         self.save_rows(fmt, table, "results".into(), d, source)
     }
 
-    /// Asks where, then writes rows to a file: a loaded result, or what a query returns (run only after the file
-    /// is chosen). `table` names the target of INSERT statements, `stem` the suggested file.
-    fn save_rows(&mut self, fmt: Fmt, table: String, stem: String, d: Dialect, source: Result<Arc<ResultSet>, (Conn, String)>) -> Task<Msg> {
+    /// Asks where, then writes rows to a file: a loaded result, or every row of a table view (read only after the
+    /// file is chosen): (connection, table, filter, sort). `table` names the target of INSERT statements, `stem` the suggested file.
+    fn save_rows(&mut self, fmt: Fmt, table: String, stem: String, d: Dialect, source: Result<Arc<ResultSet>, AllRows>) -> Task<Msg> {
         let ext = match fmt {
             Fmt::Csv => "csv",
             Fmt::Json => "json",
@@ -107,8 +109,9 @@ impl App {
                 let path = f.path().to_path_buf();
                 blocking(move || {
                     let (rs, capped) = match source {
-                        Err((conn, sql)) => {
-                            let rs = with_conn(&conn, |c| c.execute(&sql, MAX_ROWS))?;
+                        Err((conn, tb, filter, order)) => {
+                            let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                            let rs = browse_table::read_all(g.as_mut(), &tb, d, &filter, &order, MAX_ROWS).map_err(|e| e.to_string())?;
                             let capped = rs.truncated;
                             (rs, capped)
                         }

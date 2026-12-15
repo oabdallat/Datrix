@@ -3,7 +3,7 @@
 use crate::app::{App, Msg};
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::results::grid;
-use datrix_application::commands::begin_sql;
+use datrix_application::commands::transaction;
 use crate::tabs::model::Load;
 use datrix_application::queries::fetch_more;
 use datrix_core::{Batch, ResultSet, StreamEnd};
@@ -182,7 +182,7 @@ impl App {
         let scrolled = self.tab(tab_id).is_some_and(|t| t.table.is_some()) && matches!(load, Load::Append(_) | Load::Replace { keep_selection: true, .. });
         let begin = match self.session(&sess) {
             _ if scrolled => None,
-            Some(s) if s.manual && !s.pending => begin_sql(self.dialect(&sess)),
+            Some(s) if s.manual && !s.pending => Some(self.dialect(&sess)),
             _ => None,
         };
         if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess && !scrolled) {
@@ -213,8 +213,8 @@ impl App {
         std::thread::spawn(move || {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(b) = begin {
-                    g.execute(b, 1).map_err(|e| e.to_string())?;
+                if let Some(d) = begin {
+                    transaction::begin(g.as_mut(), d).map_err(|e| e.to_string())?;
                 }
                 g.stream(&sql, asked, &mut |b| {
                     if stop.load(Ordering::Relaxed) || tx.blocking_send(StreamEvent::Batch(b)).is_err() {

@@ -1,6 +1,7 @@
 //! The statements behind a table tab: its rows (a page at a time), its row count and its full export.
 
-use datrix_core::{ColumnInfo, Dialect};
+use crate::Result;
+use datrix_core::{ColumnInfo, Connection, Dialect, ResultSet, Value};
 
 /// Rows a table tab reads at a time; scrolling near the end reads the next ones.
 pub const PAGE_ROWS: usize = 200;
@@ -61,6 +62,22 @@ pub fn sql_all(table: &str, d: Dialect, filter: &str, order: &[(String, bool)]) 
 /// `SELECT COUNT(*)` of the rows a table view shows (same filter, no limit).
 pub fn count_sql(table: &str, d: Dialect, filter: &str) -> String {
     format!("SELECT COUNT(*) {}", from(table, d, filter))
+}
+
+/// How many rows the table view's filter selects.
+pub fn count(conn: &mut dyn Connection, table: &str, d: Dialect, filter: &str) -> Result<u64> {
+    let rs = conn.execute(&count_sql(table, d, filter), 1)?;
+    match rs.rows.first().and_then(|r| r.first()) {
+        Some(Value::Int(n)) => Ok(*n as u64),
+        Some(Value::Float(x)) => Ok(*x as u64),
+        Some(Value::Text(s)) => s.trim().parse().map_err(|_| format!("unexpected count: {s}").into()),
+        _ => Err("the database returned no count".into()),
+    }
+}
+
+/// Every row the filter and sort select, up to `limit` (`truncated` says when it stopped there).
+pub fn read_all(conn: &mut dyn Connection, table: &str, d: Dialect, filter: &str, order: &[(String, bool)], limit: usize) -> Result<ResultSet> {
+    Ok(conn.execute(&sql_all(table, d, filter, order), limit)?)
 }
 
 #[cfg(test)]
@@ -167,5 +184,17 @@ mod tests {
             pages_cover_every_row(c.as_mut(), "t_lazy_pages", d);
             c.execute("DROP TABLE t_lazy_pages", 1).unwrap();
         }
+    }
+
+    #[test]
+    fn count_and_read_all_use_the_filter() {
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+        let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
+        c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)", 1).unwrap();
+        c.execute("INSERT INTO t VALUES (1),(2),(3)", 1).unwrap();
+        assert_eq!(count(c.as_mut(), "t", Dialect::Ansi, "id > 1").unwrap(), 2);
+        let rs = read_all(c.as_mut(), "t", Dialect::Ansi, "", &[("id".into(), true)], 2).unwrap();
+        assert_eq!(rs.rows[0][0], Value::Int(3), "sorted descending");
+        assert!(rs.truncated, "stopped at the limit");
     }
 }

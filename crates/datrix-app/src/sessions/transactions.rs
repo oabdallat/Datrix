@@ -1,7 +1,8 @@
 //! Manual commit mode.
 
 use crate::app::{App, Msg};
-use crate::sessions::{SessionsMsg, blocking, with_conn};
+use crate::sessions::{SessionsMsg, blocking};
+use datrix_application::commands::transaction;
 use iced::Task;
 
 impl App {
@@ -37,8 +38,14 @@ impl App {
     /// Commits or rolls back the session's open transaction, if it has one.
     pub(super) fn end_transaction(&mut self, sess: String, commit: bool) -> Task<Msg> {
         let Some(s) = self.session(&sess).filter(|s| s.pending) else { return Task::none() };
-        let (what, sql) = if commit { ("Committed", "COMMIT") } else { ("Rolled back", "ROLLBACK") };
+        let what = if commit { "Committed" } else { "Rolled back" };
         let conn = s.conn.clone();
-        Task::perform(blocking(move || with_conn(&conn, |c| c.execute(sql, 1).map(|_| ()))), move |r| Msg::Sessions(SessionsMsg::TxDone(sess.clone(), what, r)))
+        Task::perform(
+            blocking(move || {
+                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                transaction::end(g.as_mut(), commit).map_err(|e| e.to_string())
+            }),
+            move |r| Msg::Sessions(SessionsMsg::TxDone(sess.clone(), what, r)),
+        )
     }
 }

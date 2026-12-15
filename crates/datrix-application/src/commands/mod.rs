@@ -5,18 +5,10 @@ pub mod delete_row;
 pub mod edit_cell;
 pub mod import_csv;
 pub mod insert_row;
+pub mod transaction;
 
 use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet, Value};
-
-/// Statement that opens a transaction, or None when the database starts one implicitly (Oracle, Db2).
-pub fn begin_sql(d: Dialect) -> Option<&'static str> {
-    match d {
-        Dialect::SqlServer => Some("BEGIN TRANSACTION"),
-        Dialect::Fetch => None,
-        _ => Some("BEGIN"),
-    }
-}
 
 /// Refuses a keyed write that would hit more or fewer than one row. Counting first matters: checking the
 /// affected count after the write (as `run_one` does) is too late, autocommit has already changed all of them.

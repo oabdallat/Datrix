@@ -3,9 +3,10 @@
 use crate::app::{App, Msg};
 use crate::menu::MenuMsg;
 use crate::sessions::{SessionsMsg, blocking, with_conn};
+use datrix_application::queries::key_commands;
 use datrix_application::commands::delete_keys;
 use datrix_application::queries::{admin_sql, generate_sql};
-use datrix_core::{ColumnInfo, Dialect, Value};
+use datrix_core::ColumnInfo;
 use iced::Task;
 
 #[derive(Debug, Clone)]
@@ -65,8 +66,8 @@ impl App {
         self.status = format!("Running {cmd}...");
         Task::perform(
             blocking(move || {
-                let rs = with_conn(&conn, |c| c.execute(&cmd, 1))?;
-                Ok(match rs.affected {
+                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                Ok(match key_commands::run(g.as_mut(), &cmd).map_err(|e| e.to_string())? {
                     Some(n) => format!("{cmd}: {n} key(s) changed"),
                     None => format!("{cmd}: done"),
                 })
@@ -162,21 +163,11 @@ impl App {
             return self.update(Msg::Objects(ObjectsMsg::GenSql(sess, table, generate_sql::Kind::Ddl)));
         };
         let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
-        let name = table.clone();
-        let end = if self.dialect(&sess) == Dialect::Fetch { "\n" } else { ";\n" }; // Oracle and Db2 reject a final `;`
+        let (name, d) = (table.clone(), self.dialect(&sess));
         Task::perform(
             blocking(move || {
-                let rs = with_conn(&conn, |c| c.execute(&sql, 1000))?;
-                // MySQL answers in a "Create Table" / "Create View" column among others.
-                let only = rs.columns.iter().position(|c| c.starts_with("Create "));
-                let row = |r: &Vec<Value>| -> String {
-                    r.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)).filter_map(|(_, v)| if let Value::Text(t) = v { Some(t.as_str()) } else { None }).collect()
-                };
-                let parts: Vec<String> = rs.rows.iter().map(|r| row(r).trim().trim_end_matches(';').to_string()).filter(|t| !t.is_empty()).collect();
-                if parts.is_empty() {
-                    return Err(format!("the database returned no definition for {name} (a privilege may be missing)"));
-                }
-                Ok(format!("{}{end}", parts.join(";\n\n")))
+                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                admin_sql::read_source(g.as_mut(), &sql, d, &name).map_err(|e| e.to_string())
             }),
             move |r| Msg::Objects(ObjectsMsg::DdlReady(sess.clone(), table.clone(), r)),
         )

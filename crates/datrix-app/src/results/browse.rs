@@ -48,18 +48,14 @@ impl App {
         let t = self.active_tab();
         let (Some(sess), Some(table)) = (&t.session, &t.table) else { return Task::none() };
         let Some(s) = self.session(sess) else { return Task::none() };
-        let sql = browse_table::count_sql(table, self.dialect(sess), &t.browse.filter);
+        let (table, d, filter) = (table.clone(), self.dialect(sess), t.browse.filter.clone());
         let conn = s.conn.clone();
         let cg = t.count_gen;
         self.status = "Counting rows...".into();
         Task::perform(
             blocking(move || {
-                with_conn(&conn, |c| c.execute(&sql, 1)).and_then(|rs| match rs.rows.first().and_then(|r| r.first()) {
-                    Some(Value::Int(n)) => Ok(*n as u64),
-                    Some(Value::Float(x)) => Ok(*x as u64),
-                    Some(Value::Text(s)) => s.trim().parse().map_err(|_| format!("unexpected count: {s}")),
-                    _ => Err("the database returned no count".to_string()),
-                })
+                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                browse_table::count(g.as_mut(), &table, d, &filter).map_err(|e| e.to_string())
             }),
             move |r| Msg::Results(ResultsMsg::Counted(id, cg, r)),
         )

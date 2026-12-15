@@ -1,6 +1,6 @@
 //! Delete one keyed row.
 
-use super::{begin_sql, ensure_one_row, run_one, where_pk};
+use super::{ensure_one_row, run_one, transaction, where_pk};
 use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet};
 use std::ops::RangeInclusive;
@@ -20,11 +20,11 @@ pub fn execute(conn: &mut dyn Connection, d: Dialect, table: &str, rows: &Result
 /// (ClickHouse...) they go one by one and the error says how many were deleted before the failure.
 pub fn execute_rows(conn: &mut dyn Connection, d: Dialect, table: &str, rows: &ResultSet, pks: &[&str], span: RangeInclusive<usize>, own_tx: bool) -> Result<()> {
     let first = *span.start();
-    let tx = own_tx && begin_sql(d).is_some_and(|b| conn.execute(b, 1).is_ok());
+    let tx = own_tx && transaction::begin(conn, d).unwrap_or(false);
     for row in span {
         if let Err(e) = execute(conn, d, table, rows, pks, row) {
             let kept = if tx {
-                let _ = conn.execute("ROLLBACK", 1);
+                let _ = transaction::end(conn, false);
                 "none were deleted".to_string()
             } else {
                 format!("{} before it were deleted", row - first)
@@ -32,8 +32,8 @@ pub fn execute_rows(conn: &mut dyn Connection, d: Dialect, table: &str, rows: &R
             return Err(format!("{e} (row {}; {kept})", row + 1).into());
         }
     }
-    if tx && let Err(e) = conn.execute("COMMIT", 1) {
-        let _ = conn.execute("ROLLBACK", 1); // never leave the transaction open
+    if tx && let Err(e) = transaction::end(conn, true) {
+        let _ = transaction::end(conn, false); // never leave the transaction open
         return Err(format!("{e} (commit failed; none were deleted)").into());
     }
     Ok(())
