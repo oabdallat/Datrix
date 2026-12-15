@@ -23,7 +23,9 @@ Support crate: `datrix-contract` holds the driver contract suite and the layer-r
 
 1. `datrix-core` depends on no workspace crate. `datrix-application` depends only on `datrix-core`.
    Adapters depend on the domain (and `plugin-api`), never on application or UI.
-2. The UI never builds SQL and never calls a `Connection` method directly. It calls a use case.
+2. The UI never builds SQL and never reads a query's result itself: that is a use case's job. It may call a
+   `Connection` read directly (`tables`, `columns`, `foreign_keys`, `objects`) and stream the user's own text,
+   since a use case that only forwards the call adds nothing.
 3. Dialect differences live in `core::Dialect`; capability differences in `core::Capabilities`.
    No `if driver == "mysql"` anywhere else.
 4. Database work runs on worker threads (`blocking()` in the UI); the UI thread only reduces messages.
