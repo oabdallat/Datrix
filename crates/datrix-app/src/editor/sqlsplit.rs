@@ -62,6 +62,10 @@ pub fn changes_schema(sql: &str, lang: &str) -> bool {
                 first.as_str(),
                 "del" | "unlink" | "rename" | "renamenx" | "copy" | "move" | "restore" | "set" | "setex" | "psetex" | "setnx" | "mset" | "msetnx" | "expire" | "pexpire"
                     | "expireat" | "pexpireat" | "persist" | "flushdb" | "flushall" | "swapdb"
+                    // The first item makes the key, taking the last one out removes it.
+                    | "append" | "incr" | "incrby" | "incrbyfloat" | "decr" | "decrby" | "setrange" | "setbit" | "getdel" | "getex" | "hset" | "hsetnx" | "hmset" | "hincrby" | "hdel"
+                    | "lpush" | "rpush" | "lpop" | "rpop" | "lrem" | "ltrim" | "lmove" | "rpoplpush" | "sadd" | "srem" | "spop" | "smove" | "zadd" | "zincrby" | "zrem" | "zpopmin"
+                    | "zpopmax" | "xadd" | "xtrim" | "pfadd" | "geoadd" | "json.set" | "json.del"
             )
         });
     }
@@ -349,6 +353,7 @@ select \"x;\"", "/* ; */ select 1"]);
         assert!(destructive("GET a\nflushall", "CMD").is_some() && destructive("FLUSHDB ASYNC", "CMD").is_some());
         assert!(destructive("SELECT 1", "CMD").is_none() && destructive("GET flushall", "CMD").is_none());
         assert!(changes_schema("SET a 1", "CMD") && changes_schema("GET x\nDEL a", "CMD") && changes_schema("CREATE TABLE t(a int)", "SQL") && changes_schema("EXEC sp_rename 'a', 'b';", "SQL"));
+        assert!(changes_schema("HSET h f v", "CMD") && changes_schema("rpush l 1", "CMD") && !changes_schema("HGETALL h", "CMD"));
         assert!(!changes_schema("GET a", "CMD") && !changes_schema("SELECT * FROM t", "SQL"));
         // SQL keeps looking at each statement's first word: a SET clause on its own line is no schema change.
         assert!(!changes_schema("UPDATE t\nSET a = 1\nWHERE id = 2", "SQL") && !changes_schema("SET search_path = x", "SQL"));

@@ -11,6 +11,7 @@ use crate::sidebar::{SidebarMsg, tree};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, meta, name_tip};
+use datrix_application::queries::key_commands;
 use datrix_core::{ColumnInfo, DbObject, TableInfo};
 use iced::mouse::Interaction;
 use iced::widget::text::{self};
@@ -180,7 +181,7 @@ impl App {
         let b = trow(
             ind,
             Some(open),
-            icon(kind_icon(kind), 14.0, Tone::Dim).into(),
+            icon(if key.starts_with("kp:") { Ico::Folder } else { kind_icon(kind) }, 14.0, Tone::Dim).into(),
             text(label.clone()).size(12.5).font(if is_schema { th::medium() } else { th::ui() }).style(if is_schema { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
             (count > 0).then(|| meta(count.to_string())),
         );
@@ -221,18 +222,27 @@ impl App {
         }
     }
 
+    /// [`name_tip`], but not over an open menu or dialog.
+    fn row_tip<'a>(&self, content: El<'a>, name: &str, room: f32) -> El<'a> {
+        if self.dialog_open() { content } else { name_tip(content, name, room) }
+    }
+
     /// Any other object. `label` replaces its name.
     fn object_row<'a>(&self, s: &Session, idx: usize, label: Option<String>, ind: f32) -> El<'a> {
         let o = &s.objects[idx];
         let key = format!("o:{}/{idx}", s.name);
         let name = label.unwrap_or_else(|| o.name.clone());
-        let full = name.clone();
+        let is_key = o.kind == "key";
+        // A key's type and expiry always show; its name gets the room that is left, and shows whole on hover.
+        let full = if is_key { o.name.clone() } else { name.clone() };
+        let about = if is_key { format!("{} \u{b7} {}", key_commands::kind_of(&o.detail), key_commands::ttl_of(&o.detail)) } else { o.detail.clone() };
         // The name comes first, as for tables: the detail drops its leading parts ("string · 42m" ->
         // "42m"), then goes, when it would not fit beside the name.
         let avail = self.sidebar.width - ind - 80.0;
         let fits = |d: &str| (name.chars().count() as f32 * 6.8) + (d.chars().count() as f32 * 6.0) <= avail;
-        let tail = o.detail.rsplit(" \u{b7} ").next().unwrap_or_default();
-        let detail = if fits(&o.detail) { o.detail.clone() } else if fits(tail) { tail.to_string() } else { String::new() };
+        let tail = about.rsplit(" \u{b7} ").next().unwrap_or_default();
+        let detail = if fits(&about) { about.clone() } else if is_key || fits(tail) { tail.to_string() } else { String::new() };
+        let room = if name == full { avail + 30.0 } else { 0.0 };
         let b = trow(
             ind,
             None,
@@ -240,7 +250,7 @@ impl App {
             text(name).size(12.5).wrapping(text::Wrapping::None).into(),
             (!detail.is_empty()).then(|| meta(detail)),
         );
-        let b = name_tip(b, &full, avail + 30.0);
+        let b = self.row_tip(b, &full, room);
         let active = self.sidebar.picked.as_deref() == Some(key.as_str());
         let menu = if o.kind == "key" { Target::Key(s.name.clone(), o.name.clone()) } else { Target::Object(s.name.clone(), o.clone()) };
         self.tree_item(key, b, active, menu).on_press(Msg::Objects(ObjectsMsg::OpenObject(s.name.clone(), idx))).interaction(Interaction::Pointer).into()
@@ -258,7 +268,7 @@ impl App {
             text(label.to_string()).size(12.5).wrapping(text::Wrapping::None).into(),
             sizes.bar(&t.name, label.chars().count(), self.sidebar.width - ind - 80.0),
         );
-        let b = name_tip(b, label, self.sidebar.width - ind - 50.0);
+        let b = self.row_tip(b, label, self.sidebar.width - ind - 50.0);
         let key = format!("t:{}/{}", s.name, t.name);
         let active = self.sidebar.picked.as_deref() == Some(key.as_str());
         col = col.push(

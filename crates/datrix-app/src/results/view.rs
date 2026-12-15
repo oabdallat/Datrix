@@ -54,7 +54,10 @@ impl App {
         match &tab.result {
             None if tab.running => empty("Running...", "Rows appear as they arrive."),
             None if tab.session.is_none() => empty("Not connected", "Pick a connection in the sidebar, or create one with New connection."),
-            None => empty("Ready", "Write a query and press Ctrl + Enter, or right-click a table in the sidebar."),
+            None => empty("Ready", match self.lang(tab.session.as_deref()) {
+                "CMD" => "Write a command and press Ctrl + Enter, or click a key in the sidebar.",
+                _ => "Write a query and press Ctrl + Enter, or right-click a table in the sidebar.",
+            }),
             Some(Err(e)) => container(scrollable(container(text(e.clone()).size(12.5)).padding([8, 12]).width(Fill).style(th::banner(false))).style(th::scroll)).padding(12).into(),
             Some(Ok(rs)) if rs.columns.is_empty() => empty("Statement executed", "It returned no rows."),
             Some(Ok(rs)) => {

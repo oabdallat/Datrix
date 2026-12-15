@@ -2,6 +2,7 @@
 //! shows (Databases, Schemas > tables / views / sequences / functions..., Administer). Pure data
 //! in, rows out, so the layout is testable without a window.
 
+use datrix_application::queries::key_commands::without_id;
 use datrix_core::{DbObject, TableInfo};
 use std::collections::BTreeSet;
 
@@ -176,11 +177,15 @@ fn key_rows(out: &mut Vec<Row>, objects: &[DbObject], idxs: Vec<usize>, prefix: 
             key_rows(out, objects, v, &p, depth + 1, group);
         }
     }
+    let plain: BTreeSet<&str> = leaves.iter().map(|&i| &objects[i].name[prefix.len()..]).collect();
     leaves.sort_by(|a, b| objects[*a].name.cmp(&objects[*b].name));
     out.extend(leaves.into_iter().map(|idx| {
         // A key named exactly like its folder (`user:` beside `user:1`) keeps its whole name instead of an empty one.
         let rest = &objects[idx].name[prefix.len()..];
-        Row::Key { idx, depth, label: if rest.is_empty() { objects[idx].name.clone() } else { rest.to_string() } }
+        // An id behind the name tells nothing apart here: keys that differ only in it have a folder. One may be named like the rest.
+        let short = without_id(rest);
+        let label = if short == rest || plain.contains(short) { rest } else { short };
+        Row::Key { idx, depth, label: if rest.is_empty() { objects[idx].name.clone() } else { label.to_string() } }
     }));
 }
 
@@ -245,10 +250,16 @@ pub fn visible_tables(tables: &[TableInfo], objects: &[DbObject], system: bool) 
     tables.iter().filter(|t| system || !is_system_table(&t.name, &f)).count()
 }
 
+/// A Redis / Valkey database: it has keys, or says that it has none (`current · 0 keys`).
+fn key_store(objects: &[DbObject]) -> bool {
+    let counts_keys = |d: &str| d.contains("current") && (d.ends_with(" keys") || d.ends_with(" key"));
+    objects.iter().any(|o| matches!(o.kind.as_str(), "key" | "keypage") || (o.kind == "database" && counts_keys(&o.detail)))
+}
+
 /// What a connection holds, for its sidebar count and the "Connected" line: its tables, or for a key-value store
 /// (keys, no tables) the keys of the current database (the driver's `current · N keys`, else the listed keys).
 pub fn summary(tables: &[TableInfo], objects: &[DbObject], system: bool) -> (usize, &'static str) {
-    if tables.is_empty() && objects.iter().any(|o| o.kind == "key" || o.kind == "keypage") {
+    if tables.is_empty() && key_store(objects) {
         let n = objects
             .iter()
             .find(|o| o.kind == "database" && o.detail.contains("current"))
@@ -285,6 +296,11 @@ pub fn default_open(tables: &[TableInfo], objects: &[DbObject]) -> BTreeSet<Stri
     // Schemas start folded, but a schema you open shows its tables right away.
     for s in schemas(tables, objects, true) {
         open.insert(format!("s:{s}/table"));
+    }
+    // A key-value store holds nothing but keys.
+    if key_store(objects) {
+        open.extend(["database".into(), "k:Key".into()]);
+        open.extend(objects.iter().filter(|o| o.kind == "database" && o.detail.contains("current")).map(|o| format!("d:{}", o.name)));
     }
     open
 }
@@ -413,7 +429,7 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
         // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
         let tabs: Vec<usize> = (0..tables.len()).filter(|&i| !tables[i].is_view && vis(i)).collect();
         // A key-value store or search server (keys or indices, no tables) gets no empty Tables folder.
-        let kv = tabs.is_empty() && objects.iter().any(|o| matches!(o.kind.as_str(), "key" | "docindex"));
+        let kv = tabs.is_empty() && (key_store(objects) || objects.iter().any(|o| o.kind == "docindex"));
         if !kv && group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
             out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
         }
@@ -423,7 +439,9 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
         }
         for k in PLAIN {
             let v = of_kind(k, None);
-            if !v.is_empty() && group(&mut out, format!("k:{k:?}"), k, v.len(), 0) {
+            // An empty key store keeps its heading: new keys are made from its menu.
+            let listed = !v.is_empty() || (k == Kind::Key && key_store(objects));
+            if listed && group(&mut out, format!("k:{k:?}"), k, v.len(), 0) {
                 if k == Kind::Key {
                     key_rows(&mut out, objects, v, "", 1, &group);
                     // "More keys...": the SCAN goes on where the list stopped.
@@ -550,6 +568,41 @@ mod tests {
         assert_eq!(labels(&rows(&[], &objs, &["k:Key".to_string(), "kp:user:".to_string()].into(), true, false, "")), ["Keys", "  user", "    user:", "    1"]);
         assert_eq!((key_prefix("kp:user:1:"), key_prefix("k:Key"), key_prefix("k:Index")), (Some("user:1:"), Some(""), None));
         assert_eq!((group_schema("s:a/b/table"), group_schema("s:audit"), group_schema("k:Role")), ("a/b", "", ""));
+    }
+
+    #[test]
+    fn an_id_after_the_name_of_a_lone_key_is_left_out() {
+        let id = "00000000-0000-0000-0000-000000000000";
+        let names = [format!("app:Mail:{id}"), format!("app:Geo:{id}"), "app:Geo".into(), format!("app:user:{id}"), format!("app:user:{}", id.replace('0', "a")), format!("lone:{id}"), "solo:1".into(), id.into()];
+        let objs: Vec<DbObject> = names.iter().map(|n| o("key", "", n)).collect();
+        let open: BTreeSet<String> = ["k:Key", "kp:app:", "kp:app:user:"].map(String::from).into();
+        let l = labels(&rows(&[], &objs, &open, true, false, ""));
+        let (zero, a) = (format!("      {id}"), format!("      {}", id.replace('0', "a")));
+        // The id stays where it tells keys apart.
+        let geo = format!("    Geo:{id}");
+        assert_eq!(l, ["Keys", "  app", "    user", &zero, &a, "    Geo", &geo, "    Mail", &format!("  {id}"), "  lone", "  solo:1"]);
+    }
+
+    #[test]
+    fn a_key_store_opens_on_its_keys() {
+        let mut db = o("database", "", "db3");
+        db.detail = "current \u{b7} 1 key".into();
+        let open = default_open(&[], &[o("database", "", "db0"), db, o("key", "", "a")]);
+        assert!(["database", "d:db3", "k:Key"].iter().all(|k| open.contains(*k)) && !open.contains("d:db0"), "{open:?}");
+    }
+
+    #[test]
+    fn an_empty_key_store_still_has_keys_and_no_tables() {
+        let mut db = o("database", "", "db3");
+        db.detail = "current \u{b7} 0 keys".into();
+        let objs = [db, o("tool", "", "Server Info")];
+        let open = default_open(&[], &objs);
+        assert_eq!(labels(&rows(&[], &objs, &open, false, false, "")), ["Keys"]);
+        assert!(open.contains("k:Key"));
+        assert_eq!(summary(&[], &objs, false), (0, "keys"));
+        let mut pg = o("database", "", "keys");
+        pg.detail = "current \u{b7} 7735 kB".into();
+        assert_eq!(labels(&rows(&[], &[pg], &BTreeSet::new(), false, false, "")), ["Tables"]);
     }
 
     #[test]
