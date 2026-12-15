@@ -10,17 +10,17 @@ use iced::{Center, Element, Fill, Theme};
 
 pub(crate) type El<'a> = Element<'a, Msg>;
 
-fn tipbox<'a>(s: &'static str) -> El<'a> {
+fn tipbox<'a>(s: impl text::IntoFragment<'a>) -> El<'a> {
     container(text(s).size(11)).padding([3, 8]).style(th::tip_box).into()
+}
+
+pub(crate) fn small_btn(i: Ico, m: Msg, danger: bool) -> button::Button<'static, Msg> {
+    button(container(icon(i, 14.0, if danger { Tone::Danger } else { Tone::Dim })).center(22.0)).on_press(m).padding(0).style(if danger { th::danger_ghost } else { th::ghost })
 }
 
 /// 22px icon-only button with a hover label.
 pub(crate) fn small<'a>(i: Ico, tip: &'static str, m: Msg, danger: bool) -> El<'a> {
-    let b = button(container(icon(i, 14.0, if danger { Tone::Danger } else { Tone::Dim })).center(22.0))
-        .on_press(m)
-        .padding(0)
-        .style(if danger { th::danger_ghost } else { th::ghost });
-    tooltip(b, tipbox(tip), tooltip::Position::Bottom).gap(4).into()
+    tooltip(small_btn(i, m, danger), tipbox(tip), tooltip::Position::Bottom).gap(4).into()
 }
 
 /// 24px toolbar button with a leading icon.
@@ -37,6 +37,14 @@ pub(crate) fn one_line<'a>(t: iced::widget::Text<'a, Theme>, max: f32) -> El<'a>
 /// A small hint bubble under a control.
 pub(crate) fn tip<'a>(content: impl Into<El<'a>>, hint: &'static str) -> El<'a> {
     tooltip(content, tipbox(hint), tooltip::Position::Bottom).gap(4).into()
+}
+
+/// A name that shows in full on hover when it is too long for its `room`, in px of 12.5px text.
+pub(crate) fn name_tip<'a>(content: impl Into<El<'a>>, name: &str, room: f32) -> El<'a> {
+    if name.chars().count() as f32 * 6.8 <= room {
+        return content.into();
+    }
+    tooltip(content, tipbox(name.to_string()), tooltip::Position::Bottom).gap(2).into()
 }
 
 /// 28px button with a leading icon (dialogs).
@@ -85,6 +93,9 @@ pub(crate) fn pick<'a, T: ToString + PartialEq + Clone + 'a>(opts: Vec<T>, sel: 
     pick_list(opts, Some(sel), m).padding([6, 10]).text_size(12.5).font(th::ui()).style(th::pick).menu_style(th::pick_menu).width(Fill).into()
 }
 
+/// The card of an open dialog. Tab stays inside it (see [`crate::window::FocusIn`]).
+pub(crate) const DIALOG_ID: &str = "datrix-dialog";
+
 /// A modal over a dimmed window: header (40px), optional tab row, scrolling body, pinned footer on the chrome tone.
 /// `foot_h` is the footer's height so the body gets the rest of the window.
 pub(crate) fn dialog<'a>(head: impl Into<El<'a>>, sub: Option<El<'a>>, body: impl Into<El<'a>>, footer: impl Into<El<'a>>, width: f32, win_h: f32, foot_h: f32) -> El<'a> {
@@ -96,7 +107,7 @@ pub(crate) fn dialog<'a>(head: impl Into<El<'a>>, sub: Option<El<'a>>, body: imp
     if let Some(s) = sub {
         card = card.push(container(s).padding([0, 16]).width(Fill).height(34)).push(th::hline());
     }
-    let card = container(card.push(scroll).push(th::hline()).push(foot)).width(Fill).max_width(width).style(th::dialog);
+    let card = container(card.push(scroll).push(th::hline()).push(foot)).id(DIALOG_ID).width(Fill).max_width(width).style(th::dialog);
     mouse_area(container(card).center(Fill).padding(24).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).into()
 }
 

@@ -11,30 +11,30 @@ use datrix_store::{OsKeyring, Store};
 
 /// An app that saves into its own temporary folder, removed at the end. Only SQLite connections are saved in these
 /// tests: they have no password, so the real keyring is never touched.
-struct Saving {
-    app: App,
+pub(super) struct Saving {
+    pub(super) app: App,
     w: Window,
-    dir: std::path::PathBuf,
+    pub(super) dir: std::path::PathBuf,
 }
 
 impl Saving {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("datrix-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Self { app: App::with_store(Ok(Self::store(&dir))), w: Window::open(), dir }
     }
 
-    fn store(dir: &std::path::Path) -> Store {
+    pub(super) fn store(dir: &std::path::Path) -> Store {
         Store::new(dir.join("c.json"), OsKeyring)
     }
 
     /// Handles the message and draws the result.
-    fn send(&mut self, msg: Msg) {
+    pub(super) fn send(&mut self, msg: Msg) {
         let ops = send(&mut self.app, msg);
         self.w.frames(&mut self.app, 0.0, ops);
     }
 
-    fn form(&mut self, msg: C) {
+    pub(super) fn form(&mut self, msg: C) {
         self.send(Msg::Connections(msg));
     }
 }
@@ -99,10 +99,11 @@ fn every_tab_of_a_server_connection_draws() {
     assert!(t.app.form.as_ref().is_some_and(|f| f.step == Step::Driver));
     t.form(C::ConfirmDriver);
     t.form(C::FormField("host".into(), "db.example".into()));
+    t.form(C::FormToggle("tls".into(), false));
     // Another way to the same database keeps what was typed.
     t.form(C::SetVariant("jdbc:postgresql".into()));
     let f = t.app.form.as_ref().unwrap();
-    assert_eq!((f.driver.as_str(), f.values["host"].as_str()), ("jdbc", "db.example"));
+    assert_eq!((f.driver.as_str(), f.values["host"].as_str(), f.values["tls"].as_str()), ("jdbc", "db.example", "off"));
     t.form(C::FormSsh(true));
     for tab in [FormTab::Ssh, FormTab::Tls, FormTab::Advanced, FormTab::General] {
         t.form(C::FormTab(tab));
@@ -136,4 +137,83 @@ fn settings_are_saved_as_they_change() {
     assert_eq!((ui.dark, ui.mode.as_str(), ui.scale), (false, "light", 1.3));
     t.send(Msg::Settings(SettingsMsg::Close));
     assert!(!t.app.settings.open);
+}
+
+#[test]
+fn save_and_connect_keeps_the_form_when_the_server_cannot_be_reached() {
+    let mut t = Saving::new("unreachable");
+    t.form(C::NewConn);
+    t.form(C::PickDriver("sqlite".into()));
+    t.form(C::ConfirmDriver);
+    t.form(C::FormName("broken".into()));
+    t.form(C::FormField("path".into(), "/no/such/folder/x.db".into()));
+    t.form(C::FormSaveConnect);
+    let f = t.app.form.as_ref().expect("the form stays open");
+    assert!(matches!(&f.note, Some(Err(_))) && f.name == "broken" && !f.busy);
+    assert!(t.app.saved.is_empty());
+    // Saving it all the same is a choice of its own.
+    t.form(C::FormSave);
+    assert!(t.app.form.is_none() && t.app.saved.len() == 1);
+}
+
+/// Text typed after the wizard's fields were walked through with Tab lands in the dialog.
+#[test]
+fn tab_stays_inside_the_dialog() {
+    let mut t = Saving::new("focus");
+    t.form(C::NewConn);
+    t.form(C::PickDriver("sqlite".into()));
+    t.form(C::ConfirmDriver);
+    for back in [false, true] {
+        let mut seen = std::collections::BTreeSet::new();
+        for i in 0..6 {
+            t.send(Msg::Window(crate::window::WindowMsg::FocusNext(back)));
+            let key = iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Character("q".into()),
+                modified_key: iced::keyboard::Key::Character("q".into()),
+                physical_key: iced::keyboard::key::Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified),
+                location: iced::keyboard::Location::Standard,
+                modifiers: Default::default(),
+                text: Some("q".into()),
+                repeat: false,
+            };
+            let typed = |a: &App| (a.form.as_ref().unwrap().name.len(), a.form.as_ref().unwrap().values["path"].len());
+            let before = typed(&t.app);
+            t.w.run(&mut t.app, vec![iced::Event::Keyboard(key)], vec![]);
+            let after = typed(&t.app);
+            assert!(t.app.sidebar.filter.is_empty(), "typed behind the dialog after {i} tabs");
+            assert_ne!(before, after, "no box has the focus after {i} tabs (back: {back})");
+            seen.insert(before.0 == after.0);
+        }
+        assert_eq!(seen.len(), 2, "Tab reaches both boxes");
+    }
+}
+
+#[test]
+fn removing_a_driver_asks_first() {
+    let mut t = Saving::new("remove");
+    let m = datrix_plugins::Manifest { id: "x".into(), name: "Test driver".into(), version: "1".into(), exe: String::new(), sha256: String::new(), fields: vec![] };
+    t.send(Msg::Drivers(DriversMsg::Show));
+    t.app.drivers.catalog = Some(Ok(Default::default()));
+    t.app.drivers.installed = vec![m];
+    t.app.drivers.filter = DrvFilter::Installed;
+    t.app.drivers.jdbc.clear();
+    let buttons = |t: &mut Saving| {
+        // Where a click opens the question: the row of the only driver.
+        let mut hits = vec![];
+        for y in (0..720).step_by(4) {
+            t.app.confirm = None;
+            t.w.mouse = iced::Point::new(1100.0, y as f32);
+            use iced::mouse::{Button, Event::*};
+            t.w.run(&mut t.app, vec![iced::Event::Mouse(ButtonPressed(Button::Left)), iced::Event::Mouse(ButtonReleased(Button::Left))], vec![]);
+            if t.app.confirm.as_ref().is_some_and(|c| c.text.contains("Test driver")) {
+                hits.push(y);
+            }
+        }
+        t.app.confirm = None;
+        hits
+    };
+    let before = buttons(&mut t);
+    assert!(!before.is_empty(), "Remove asks");
+    t.app.drivers.note = Some(Ok("Installed something".into()));
+    assert_eq!(buttons(&mut t), before, "a message does not move the list");
 }

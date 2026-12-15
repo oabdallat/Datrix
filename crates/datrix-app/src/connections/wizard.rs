@@ -27,6 +27,8 @@ impl App {
             driver: String::new(),
             note: None,
             busy: false,
+            test: 0,
+            save_after: false,
             folder: String::new(),
             step: Step::Pick,
             need_install: false,
@@ -40,7 +42,6 @@ impl App {
     }
 
     pub(super) fn pick_driver(&mut self, id: String) -> Task<Msg> {
-        let several = providers::PROVIDERS.iter().any(|p| p.id == id);
         let id = providers::default_pick(&id);
         let (driver, defaults) = self.pick_defaults(&id);
         let missing = self.driver_missing(&driver, &defaults);
@@ -48,7 +49,7 @@ impl App {
             f.driver = driver;
             f.note = None;
             f.values = defaults;
-            f.step = if several { Step::Driver } else { Step::Fields };
+            f.step = if providers::several(&id) { Step::Driver } else { Step::Fields };
             f.need_install = false;
             f.after = None;
         }
@@ -62,7 +63,7 @@ impl App {
         let old_defaults = self.pick_defaults(&providers::pick_of(&old_driver, &old_values)).1;
         let (driver, mut values) = self.pick_defaults(&pick);
         // Keep what was typed: connection details carry over, a port still at its default follows the driver.
-        for k in ["host", "database", "user", "password", "ssh_host", "ssh_port", "ssh_user", "ssh_key"] {
+        for k in ["host", "database", "user", "password", "tls", "verify", "ssh_host", "ssh_port", "ssh_user", "ssh_key"] {
             if let Some(v) = old_values.get(k).filter(|v| !v.is_empty()) {
                 values.insert(k.into(), v.clone());
             }
@@ -95,8 +96,7 @@ impl App {
     pub(super) fn form_back(&mut self) -> Task<Msg> {
         if let Some(f) = &mut self.form {
             let pick = providers::pick_of(&f.driver, &f.values);
-            let several = providers::provider_of(&pick).is_some();
-            f.step = if f.step == Step::Fields && several { Step::Driver } else { Step::Pick };
+            f.step = if f.step == Step::Fields && providers::several(&pick) { Step::Driver } else { Step::Pick };
             f.note = None;
             f.need_install = false;
             f.after = None;

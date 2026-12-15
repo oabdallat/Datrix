@@ -1,5 +1,6 @@
 //! Change one cell of a keyed row.
 
+use super::transaction::{Failed, atomic};
 use super::{ensure_one_row, run_one, where_pk};
 use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet};
@@ -25,6 +26,17 @@ pub fn execute(conn: &mut dyn Connection, d: Dialect, c: &EditCell) -> Result<()
     let sql = sql(c, d)?;
     ensure_one_row(conn, d, c.table, &where_pk(c.rows, c.pks, c.row, d)?)?;
     run_one(conn, d, &sql)
+}
+
+/// Writes several edits of one table, in this order, all-or-nothing (see [`atomic`]).
+pub fn execute_all(conn: &mut dyn Connection, d: Dialect, table: &str, edits: &[EditCell], in_user_tx: bool) -> std::result::Result<(), Failed> {
+    atomic(conn, d, table, in_user_tx, |conn, done| {
+        for c in edits {
+            execute(conn, d, c).map_err(|e| format!("{e} (row {}, column {})", c.row + 1, c.rows.columns.get(c.col).map_or("?", String::as_str)))?;
+            *done += 1;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]

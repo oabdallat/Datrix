@@ -30,6 +30,8 @@ impl App {
             values: full.options,
             note: None,
             busy: false,
+            test: 0,
+            save_after: false,
             step: Step::Fields,
             need_install,
             after: None,
@@ -39,6 +41,20 @@ impl App {
             clear_pw: false,
         });
         Task::batch([iced::widget::operation::focus(CONN_NAME), self.ensure_catalog()])
+    }
+
+    pub(super) fn duplicate_connection(&mut self, name: String) -> Task<Msg> {
+        let t = self.edit_connection(name.clone());
+        let free = std::iter::once(format!("{name} copy")).chain((2..).map(|n| format!("{name} copy {n}"))).find(|n| self.saved.iter().all(|c| c.name != *n));
+        if let Some(f) = self.form.as_mut().filter(|f| f.original.as_ref() == Some(&name)) {
+            f.original = None;
+            f.name = free.unwrap_or_default();
+            // There is no saved password to keep under the new name.
+            if f.pw_note.take().is_some() {
+                f.note = Some(Err(format!("The password of '{name}' could not be read: type it again.")));
+            }
+        }
+        t
     }
 
     pub(super) fn delete_connection(&mut self, name: String) -> Task<Msg> {
@@ -56,11 +72,12 @@ impl App {
     }
 
     pub(super) fn form_field(&mut self, k: String, v: String) -> Task<Msg> {
+        let number = k == "ssh_port" || self.form.as_ref().is_some_and(|f| self.fields_for(&f.driver, &f.values).iter().any(|s| s.key == k && s.kind == FieldKind::Number));
         if let Some(f) = &mut self.form {
             if !v.is_empty() {
                 f.clear_pw = false; // typing a new password replaces the clear request
             }
-            f.values.insert(k, v);
+            f.values.insert(k, if number { v.chars().filter(char::is_ascii_digit).collect() } else { v });
         }
         Task::none()
     }
@@ -70,7 +87,10 @@ impl App {
         if self.driver_missing(&cfg.driver, &cfg.options) {
             return self.need_driver(After::Test);
         }
+        let id = self.next_id;
+        self.next_id += 1;
         if let Some(f) = &mut self.form {
+            f.test = id;
             f.busy = true;
             f.note = None;
         }
@@ -81,8 +101,37 @@ impl App {
                 plugins::jdbc::prepare(&mut cfg.options)?;
                 reg.connect(&cfg).map(|_| ()).map_err(|e| e.to_string())
             }),
-            |v| Msg::Connections(ConnectionsMsg::TestDone(v)),
+            move |v| Msg::Connections(ConnectionsMsg::TestDone(id, v)),
         )
+    }
+
+    /// Tried first with the form still open: when it fails, what was typed is there to be corrected.
+    pub(super) fn save_and_connect(&mut self) -> Task<Msg> {
+        if self.form.as_ref().is_none_or(|f| f.busy) {
+            return Task::none();
+        }
+        let bad = self.form_config().and_then(|c| self.name_problem(&c.name));
+        let t = if bad.is_some() { Task::none() } else { self.test_connection() };
+        if let Some(f) = &mut self.form {
+            f.save_after = f.busy;
+            if let Some(e) = bad {
+                f.note = Some(Err(e));
+            }
+        }
+        t
+    }
+
+    pub(super) fn tested(&mut self, id: u64, r: Result<(), String>) -> Task<Msg> {
+        let Some(f) = self.form.as_mut().filter(|f| f.test == id) else { return Task::none() };
+        f.busy = false;
+        let save = std::mem::take(&mut f.save_after) && r.is_ok();
+        f.note = Some(r.map(|_| "Connection successful".to_string()));
+        if !save {
+            return Task::none();
+        }
+        let name = self.form_config().map(|c| c.name).unwrap_or_default();
+        let t = self.update(Msg::Connections(ConnectionsMsg::FormSave));
+        if self.form.is_none() { Task::batch([t, self.update(Msg::Sessions(SessionsMsg::Connect(name)))]) } else { t }
     }
 
     pub(super) fn clear_password(&mut self) -> Task<Msg> {

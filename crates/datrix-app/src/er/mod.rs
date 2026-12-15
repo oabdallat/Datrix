@@ -3,7 +3,7 @@
 mod diagram;
 
 use crate::app::{App, Msg};
-use crate::sessions::blocking;
+use crate::sessions::{blocking, take};
 use crate::sidebar::tree;
 use crate::theme as th;
 use crate::theme::txt as text;
@@ -62,7 +62,7 @@ impl App {
         self.er = Some(ErState { session: name.clone(), data: None, cache: Default::default() });
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = take(&conn)?;
                 let snap = schema_snapshot::load(g.as_mut(), &tables, diagram::MAX_TABLES).map_err(|e| e.to_string())?;
                 let skipped = snap.skipped;
                 let mut e = diagram::build(snap.tables, snap.fks);
@@ -84,7 +84,7 @@ impl App {
                 let note = if d.nodes.is_empty() {
                     "No tables.".to_string()
                 } else if d.fks.is_empty() {
-                    "No foreign keys found (some drivers, like ODBC and JDBC, cannot report them).".to_string()
+                    "No foreign keys found (ODBC drivers cannot report them).".to_string()
                 } else {
                     format!("{} tables, {} relationships. Round end = foreign key column, square end = referenced column.", d.nodes.len(), d.fks.len())
                 };

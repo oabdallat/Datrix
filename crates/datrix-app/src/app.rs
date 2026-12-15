@@ -126,7 +126,7 @@ impl App {
                 java: plugins::java::java_dir().and_then(|d| plugins::java::installed_java(&d)).map(|(d, _)| d),
                 ..Default::default()
             },
-            sidebar: sidebar::State::new(layout),
+            sidebar: sidebar::State::new(layout, ui.sidebar),
             editor: editor::State::default(),
             results: results::State::default(),
             menu: None,
@@ -155,7 +155,7 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, msg: Msg) -> Task<Msg> {
-        let before = self.active;
+        let (before, shown, status) = (self.active, self.grid_shown(), self.status.clone());
         let strip_before = self.strip_key();
         let streamed = if let Msg::Editor(EditorMsg::Stream(id, ..)) = &msg { Some(*id) } else { None };
         let mut t = self.update_inner(msg);
@@ -165,9 +165,13 @@ impl App {
             let more = if due { self.load_more(id) } else { Task::none() };
             t = Task::batch([t, more, self.load_fks(id)]);
         }
-        if self.active != before {
+        if self.active != before && self.status == status {
+            self.status = self.active_tab().state(); // it was about the other tab
+        }
+        if self.active != before || (self.grid_shown() && !shown) {
             // Every tab's grid is the same widget to iced: without this a tab takes over the last one's scroll
-            // offset, and a table tab would load rows until it got there.
+            // offset, and a table tab would load rows until it got there. And a grid that was not drawn for a while
+            // (a page or the messages in its place) starts at the top.
             let y = self.active_tab().scroll_y;
             t = Task::batch([t, iced::widget::operation::scroll_to(grid::BODY_ID, scrollable::AbsoluteOffset { x: None, y: Some(y) })]);
         }
@@ -181,6 +185,10 @@ impl App {
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         if matches!(msg, Msg::Edits(EditsMsg::EditKey | EditsMsg::StartEdit | EditsMsg::Apply(true) | EditsMsg::NullSel | EditsMsg::Paste)) && self.active_tab().refreshing() {
             self.status = "Refreshing the rows; edit them in a moment".into();
+            return Task::none();
+        }
+        // Keyboard shortcuts do not reach the tabs behind a dialog.
+        if matches!(msg, Msg::Tabs(TabsMsg::CloseActive | TabsMsg::NewTab)) && self.dialog_open() {
             return Task::none();
         }
         self.leave_pages(&msg);
@@ -208,13 +216,16 @@ impl App {
     fn leave_pages(&mut self, msg: &Msg) {
         if matches!(
             msg,
-            Msg::Drivers(DriversMsg::Show)
-                | Msg::Connections(ConnectionsMsg::NewConn | ConnectionsMsg::EditConn(_))
+            Msg::Connections(ConnectionsMsg::NewConn | ConnectionsMsg::EditConn(_))
                 | Msg::Sessions(SessionsMsg::Connect(_))
                 | Msg::Results(ResultsMsg::OpenTable(..))
                 | Msg::Tabs(TabsMsg::SelectTab(_) | TabsMsg::NewTab)
         ) {
             self.er = None;
+            self.settings.open = false;
+        }
+        // The Drivers page opens on top of a diagram, which is there again when it closes.
+        if matches!(msg, Msg::Drivers(DriversMsg::Show)) {
             self.settings.open = false;
         }
         if matches!(msg, Msg::Tabs(TabsMsg::SelectTab(_) | TabsMsg::NewTab) | Msg::Results(ResultsMsg::OpenTable(..)) | Msg::Sessions(SessionsMsg::Connect(_))) {
@@ -223,10 +234,10 @@ impl App {
     }
 
     pub(crate) fn view(&self) -> El<'_> {
-        let page: El = if let Some(e) = &self.er {
-            self.er_view(e)
-        } else if self.drivers.open {
+        let page: El = if self.drivers.open {
             self.plugins_view()
+        } else if let Some(e) = &self.er {
+            self.er_view(e)
         } else {
             self.workspace()
         };

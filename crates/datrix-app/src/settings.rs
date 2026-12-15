@@ -176,7 +176,7 @@ impl App {
     }
 
     pub(crate) fn save_ui(&mut self) {
-        let s = datrix_store::UiSettings { dark: self.settings.dark, mode: self.settings.mode.key().into(), look: self.settings.accent.key().into(), scale: self.settings.scale, window: self.window.placement };
+        let s = datrix_store::UiSettings { dark: self.settings.dark, mode: self.settings.mode.key().into(), look: self.settings.accent.key().into(), scale: self.settings.scale, window: self.window.placement, sidebar: Some(self.sidebar.width) };
         if let Some(Err(e)) = self.store.as_ref().map(|st| st.save_ui_settings(&s)) {
             self.status = format!("Could not save the appearance: {e}");
         }

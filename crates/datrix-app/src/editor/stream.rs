@@ -3,7 +3,7 @@
 use crate::app::{App, Msg};
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::results::grid;
-use datrix_application::commands::transaction;
+use crate::sessions::take_in_tx;
 use crate::tabs::model::Load;
 use datrix_application::queries::fetch_more;
 use datrix_core::{Batch, ResultSet, StreamEnd};
@@ -69,6 +69,8 @@ impl App {
         t.running = false;
         t.stop = None;
         t.hold = cancelled || r.is_err();
+        let lost_tx = std::mem::take(&mut t.lost_tx);
+        let said = t.said.take();
         let start = match std::mem::take(&mut t.load) {
             Load::Fresh => None,
             Load::Append(start) => Some(start),
@@ -81,20 +83,27 @@ impl App {
                     Ok(_) => None,
                 };
                 if let Some(why) = kept {
-                    self.status = why;
+                    self.status = said.map_or(why.clone(), |s| format!("{s} \u{b7} {why}"));
                     return Task::none();
                 }
                 t.swap_rows(rows, keep_selection);
                 Some(0)
             }
         };
-        match r {
+        let next = match r {
             Ok(end) => self.run_succeeded(id, end, start, cancelled),
             Err(e) => {
                 self.run_failed(id, e, cancelled);
                 Task::none()
             }
+        };
+        if let Some(s) = said {
+            self.status = format!("{s} \u{b7} {}", self.status);
         }
+        if cancelled && lost_tx {
+            self.status.push_str(" \u{b7} the open transaction was rolled back");
+        }
+        next
     }
 
     /// `start`: how many rows were there before this run, when it added to or replaced them.
@@ -180,14 +189,7 @@ impl App {
         // Manual commit: open the transaction before the first statement after a Commit / Rollback.
         // Not for rows read because the user scrolled: that must not leave a transaction open behind their back.
         let scrolled = self.tab(tab_id).is_some_and(|t| t.table.is_some()) && matches!(load, Load::Append(_) | Load::Replace { keep_selection: true, .. });
-        let begin = match self.session(&sess) {
-            _ if scrolled => None,
-            Some(s) if s.manual && !s.pending => Some(self.dialect(&sess)),
-            _ => None,
-        };
-        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess && !scrolled) {
-            s.pending = s.manual;
-        }
+        let (begin, in_tx) = if scrolled { (None, false) } else { self.enter_tx(&sess) };
         let stop = Arc::new(AtomicBool::new(false));
         let mut run = 0;
         self.status = if matches!(load, Load::Fresh) { "Running..." } else { "Loading rows..." }.into();
@@ -212,10 +214,7 @@ impl App {
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         std::thread::spawn(move || {
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(d) = begin {
-                    transaction::begin(g.as_mut(), d).map_err(|e| e.to_string())?;
-                }
+                let mut g = take_in_tx(&conn, begin, in_tx, &stop)?;
                 g.stream(&sql, asked, &mut |b| {
                     if stop.load(Ordering::Relaxed) || tx.blocking_send(StreamEvent::Batch(b)).is_err() {
                         std::ops::ControlFlow::Break(())

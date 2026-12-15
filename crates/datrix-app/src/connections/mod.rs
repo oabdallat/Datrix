@@ -8,7 +8,6 @@ mod wizard;
 mod wizard_view;
 
 use crate::app::{App, Msg};
-use crate::sessions::SessionsMsg;
 use datrix_core::ConnectionConfig;
 use iced::Task;
 use std::collections::BTreeMap;
@@ -26,6 +25,8 @@ pub(crate) enum ConnectionsMsg {
     NewConnIn(String),
     FormFolder(FolderOpt),
     EditConn(String),
+    /// The form of a new connection, filled in like this one.
+    DuplicateConn(String),
     DeleteConn(String),
     FormName(String),
     PickDriver(String),
@@ -40,11 +41,15 @@ pub(crate) enum ConnectionsMsg {
     FormSave,
     FormClearPw,
     FormTest,
-    TestDone(Result<(), String>),
+    /// (which test, its result): a form closed and opened again meanwhile must not take it.
+    TestDone(u64, Result<(), String>),
     FormCancel,
     Browse(String),
     BrowseCancelled,
 }
+
+/// A database of step 1: (id, name, installed, status line).
+type Tile = (String, String, bool, String);
 
 const CONN_NAME: &str = "conn-name";
 
@@ -55,6 +60,9 @@ pub(crate) struct Form {
     pub(crate) values: BTreeMap<String, String>,
     pub(crate) note: Option<Result<String, String>>,
     pub(crate) busy: bool,
+    /// The connection test under way, and whether to save and connect when it succeeds.
+    pub(crate) test: u64,
+    pub(crate) save_after: bool,
     pub(crate) folder: String,
     pub(crate) step: Step,
     /// The chosen driver is not installed: show the install prompt instead of failing.
@@ -126,8 +134,20 @@ impl std::fmt::Display for FolderOpt {
     }
 }
 
+/// The tile Continue takes: the picked one if the search still shows it, else the first match of what was typed.
+fn chosen(f: &Form, shown: &[Tile]) -> Option<String> {
+    let first = shown.first().filter(|_| !f.ui.search.trim().is_empty());
+    shown.iter().find(|o| f.ui.sel.as_ref() == Some(&o.0)).or(first).map(|o| o.0.clone())
+}
+
 impl App {
     pub(crate) fn update_connections(&mut self, msg: ConnectionsMsg) -> Task<Msg> {
+        // An error (or a success) was about the values before this change.
+        if matches!(msg, ConnectionsMsg::FormName(_) | ConnectionsMsg::FormField(..) | ConnectionsMsg::FormToggle(..) | ConnectionsMsg::FormSsh(_))
+            && let Some(f) = &mut self.form
+        {
+            f.note = None;
+        }
         match msg {
             ConnectionsMsg::FormTab(t) => {
                 if let Some(f) = &mut self.form {
@@ -148,19 +168,11 @@ impl App {
                 Task::none()
             }
             ConnectionsMsg::SelectDriver(id) => self.select_driver(id),
-            // The picked tile if the search still shows it, else the first match.
-            ConnectionsMsg::ContinueDriver => match self.form.as_ref().and_then(|f| {
-                let shown = self.pick_shown(f);
-                f.ui.sel.clone().filter(|s| shown.iter().any(|o| &o.0 == s)).or_else(|| shown.into_iter().next().map(|o| o.0))
-            }) {
+            ConnectionsMsg::ContinueDriver => match self.form.as_ref().and_then(|f| chosen(f, &self.pick_shown(f))) {
                 Some(id) => self.update(Msg::Connections(ConnectionsMsg::PickDriver(id))),
                 None => Task::none(),
             },
-            ConnectionsMsg::FormSaveConnect => {
-                let name = self.form_config().map(|c| c.name).unwrap_or_default();
-                let t = self.update(Msg::Connections(ConnectionsMsg::FormSave));
-                if self.form.is_none() && !name.is_empty() { Task::batch([t, self.update(Msg::Sessions(SessionsMsg::Connect(name)))]) } else { t }
-            }
+            ConnectionsMsg::FormSaveConnect => self.save_and_connect(),
             ConnectionsMsg::NewConn => self.new_connection(),
             ConnectionsMsg::NewConnIn(folder) => {
                 let t = self.update(Msg::Connections(ConnectionsMsg::NewConn));
@@ -176,6 +188,7 @@ impl App {
                 Task::none()
             }
             ConnectionsMsg::EditConn(name) => self.edit_connection(name),
+            ConnectionsMsg::DuplicateConn(name) => self.duplicate_connection(name),
             ConnectionsMsg::DeleteConn(name) => self.delete_connection(name),
             ConnectionsMsg::FormName(n) => {
                 if let Some(f) = &mut self.form {
@@ -206,13 +219,7 @@ impl App {
             }
             ConnectionsMsg::FormField(k, v) => self.form_field(k, v),
             ConnectionsMsg::FormTest => self.test_connection(),
-            ConnectionsMsg::TestDone(r) => {
-                if let Some(f) = &mut self.form {
-                    f.busy = false;
-                    f.note = Some(r.map(|_| "Connection successful".to_string()));
-                }
-                Task::none()
-            }
+            ConnectionsMsg::TestDone(id, r) => self.tested(id, r),
             ConnectionsMsg::FormSave => self.save_connection(),
             ConnectionsMsg::FormClearPw => self.clear_password(),
             ConnectionsMsg::FormCancel => {

@@ -4,6 +4,7 @@ use crate::app::{App, Msg};
 use crate::connections::providers;
 use crate::drivers::{DriversMsg, DrvFilter};
 use crate::icons::spinner;
+use crate::menu::MenuMsg;
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn, heading, input, mb, monogram, notice, section};
@@ -32,13 +33,19 @@ struct DRow {
     action: El<'static>,
 }
 
+/// Uninstalls after a question.
+fn remove(name: &str, msg: DriversMsg) -> Msg {
+    let text = format!("Remove {name}? Connections that use it cannot be opened until it is installed again.");
+    Msg::Menu(MenuMsg::Ask(text, "Remove", Box::new(Msg::Drivers(msg))))
+}
+
 /// "0.1.0 → 0.2.0"
 fn update_of(have: &str, new: &str) -> String {
     format!("{have} \u{2192} {new}")
 }
 
 /// Something installed that the current catalog does not list.
-fn unlisted(id: String, name: &str, kind: &'static str, version: &str, remove: Msg) -> DRow {
+fn unlisted(id: String, name: &str, kind: &'static str, version: &str, msg: DriversMsg) -> DRow {
     DRow {
         id,
         name: name.to_string(),
@@ -47,7 +54,7 @@ fn unlisted(id: String, name: &str, kind: &'static str, version: &str, remove: M
         version: version.to_string(),
         size: "\u{2014}".into(),
         st: St::Installed,
-        action: btn("Remove", Some(remove), th::subtle).into(),
+        action: btn("Remove", Some(remove(name, msg)), th::subtle).into(),
     }
 }
 
@@ -102,15 +109,6 @@ impl App {
         page = page
             .push(column![heading("Drivers & plugins"), text("Drivers run as separate, isolated processes. Only the ones you install are loaded. SQLite is built in.").size(12).style(th::t_dim)].spacing(3))
             .push(row![filters, input("Filter drivers", &self.drivers.search).on_input(|s| Msg::Drivers(DriversMsg::Search(s))).width(260)].spacing(10).align_y(Center));
-        if p.progress.is_some() {
-            page = page.push(container(self.progress_row()).padding(12).width(Fill).style(th::panel));
-        }
-        if let Some(n) = &p.note {
-            page = page.push(match n {
-                Ok(m) => notice(m.as_str(), true),
-                Err(m) => notice(m.as_str(), false),
-            });
-        }
         match &p.catalog {
             None => {
                 page = page.push(container(row![spinner(14.0, self.spin), text("Loading the driver catalog...").size(12.5).style(th::t_dim)].spacing(8).align_y(Center)).padding([6, 0]))
@@ -119,7 +117,20 @@ impl App {
             Some(Ok(_)) => {}
         }
         page = page.push(container(driver_table(rows, p.catalog.is_some())).style(th::panel).clip(true));
-        container(scrollable(container(page.max_width(1000)).padding(20).center_x(Fill)).style(th::scroll)).style(th::canvas).width(Fill).height(Fill).into()
+        // What an install is doing, and how it ended, goes below the list: above it, it would move the buttons under the mouse.
+        let mut foot = Column::new().spacing(8).max_width(960);
+        if p.progress.is_some() {
+            foot = foot.push(container(self.progress_row()).padding(12).width(Fill).style(th::panel));
+        }
+        if let Some(n) = &p.note {
+            foot = foot.push(match n {
+                Ok(m) => notice(m.as_str(), true),
+                Err(m) => notice(m.as_str(), false),
+            });
+        }
+        let pad = if p.progress.is_some() || p.note.is_some() { [10, 20] } else { [0, 20] };
+        let list = scrollable(container(page.max_width(1000)).padding(20).center_x(Fill)).style(th::scroll).height(Fill);
+        container(column![list, container(foot).padding(pad).center_x(Fill)]).style(th::canvas).width(Fill).height(Fill).into()
     }
 
     /// Everything in the catalog, then what is installed without being listed there.
@@ -134,10 +145,10 @@ impl App {
             let plugin = if self.registry.get("jdbc").is_none() { cat.plugins.iter().find(|e| e.id == "jdbc") } else { None };
             rows.extend(cat.jdbc.iter().map(|d| self.jdbc_row(d, plugin)));
             let gone = p.jdbc.iter().filter(|i| !cat.jdbc.iter().any(|d| d.id == i.id));
-            rows.extend(gone.map(|i| unlisted(format!("jdbc:{}", i.id), &i.name, "JDBC", &i.version, Msg::Drivers(DriversMsg::RemoveJdbc(i.id.clone())))));
+            rows.extend(gone.map(|i| unlisted(format!("jdbc:{}", i.id), &i.name, "JDBC", &i.version, DriversMsg::RemoveJdbc(i.id.clone()))));
         }
         let gone = p.installed.iter().filter(|m| !listed.iter().any(|e| e.id == m.id));
-        rows.extend(gone.map(|m| unlisted(m.id.clone(), &m.name, "Native", &m.version, Msg::Drivers(DriversMsg::RemovePlugin(m.id.clone())))));
+        rows.extend(gone.map(|m| unlisted(m.id.clone(), &m.name, "Native", &m.version, DriversMsg::RemovePlugin(m.id.clone()))));
         rows
     }
 
@@ -145,7 +156,7 @@ impl App {
         let p = &self.drivers;
         let have = p.installed.iter().find(|m| m.id == e.id);
         let (st, version, action): (St, String, El<'static>) = match have {
-            Some(m) if m.version == e.version => (St::Installed, m.version.clone(), btn("Remove", Some(Msg::Drivers(DriversMsg::RemovePlugin(e.id.clone()))), th::subtle).into()),
+            Some(m) if m.version == e.version => (St::Installed, m.version.clone(), btn("Remove", Some(remove(&e.name, DriversMsg::RemovePlugin(e.id.clone()))), th::subtle).into()),
             Some(m) => (St::Update, update_of(&m.version, &e.version), btn("Update", p.busy.is_none().then(|| Msg::Drivers(DriversMsg::InstallPlugin(e.clone()))), th::primary).into()),
             None => (St::Missing, e.version.clone(), btn(if p.busy.as_deref() == Some(&e.id) { "Installing..." } else { "Install" }, p.busy.is_none().then(|| Msg::Drivers(DriversMsg::InstallPlugin(e.clone()))), th::subtle).into()),
         };
@@ -155,7 +166,7 @@ impl App {
     fn java_row(&self, j: &plugins::JavaDef) -> DRow {
         let p = &self.drivers;
         let (st, version, action): (St, String, El<'static>) = match (&p.java, p.system_java) {
-            (Some(h), _) => (St::Installed, h.version.clone(), btn("Remove", p.busy.is_none().then_some(Msg::Drivers(DriversMsg::RemoveJava)), th::subtle).into()),
+            (Some(h), _) => (St::Installed, h.version.clone(), btn("Remove", p.busy.is_none().then(|| remove("the Java runtime", DriversMsg::RemoveJava)), th::subtle).into()),
             (None, true) => (St::Installed, "system".into(), Space::new().into()),
             (None, false) => (St::Missing, j.version.clone(), btn("Install", p.busy.is_none().then(|| Msg::Drivers(DriversMsg::InstallJava(Box::new(j.clone())))), th::subtle).into()),
         };
@@ -182,7 +193,7 @@ impl App {
             btn(if busy { "Installing..." } else { label }, msg, if primary { th::primary } else { th::subtle }).into()
         };
         let (st, version, action): (St, String, El<'static>) = match have {
-            Some(h) if h.version == d.version => (St::Installed, h.version.clone(), btn("Remove", Some(Msg::Drivers(DriversMsg::RemoveJdbc(d.id.clone()))), th::subtle).into()),
+            Some(h) if h.version == d.version => (St::Installed, h.version.clone(), btn("Remove", Some(remove(&d.name, DriversMsg::RemoveJdbc(d.id.clone()))), th::subtle).into()),
             Some(h) => (St::Update, update_of(&h.version, &d.version), go("Update", true)),
             None if java.is_some() || !(p.system_java || p.java.is_some()) => (St::NeedsJava, d.version.clone(), go("Install", false)),
             None => (St::Missing, d.version.clone(), go("Install", false)),

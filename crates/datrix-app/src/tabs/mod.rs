@@ -4,7 +4,10 @@ pub(crate) mod model;
 pub(crate) mod strip;
 
 use crate::app::{App, Msg};
+use crate::drivers::DriversMsg;
 use crate::editor::view::EDITOR_ID;
+use crate::er::ErMsg;
+use crate::menu::MenuMsg;
 use crate::results::TableView;
 use crate::tabs::model::{Browse, Load, Tab};
 use crate::tabs::strip::TABS_ID;
@@ -18,6 +21,10 @@ pub(crate) enum TabsMsg {
     CloseActive,
     NewTab,
     CloseTab(u64),
+    /// Close without asking.
+    CloseTabNow(u64),
+    /// The connection picked in the active tab's own toolbar.
+    UseSession(String),
     SelectTab(u64),
     /// The wheel turned over the tab strip.
     TabWheel(iced::mouse::ScrollDelta),
@@ -26,13 +33,30 @@ pub(crate) enum TabsMsg {
 impl App {
     pub(crate) fn update_tabs(&mut self, msg: TabsMsg) -> Task<Msg> {
         match msg {
+            // A page drawn over the tabs goes first.
+            TabsMsg::CloseActive if self.drivers.open => self.update(Msg::Drivers(DriversMsg::Close)),
+            TabsMsg::CloseActive if self.er.is_some() => self.update(Msg::Er(ErMsg::Close)),
             TabsMsg::CloseActive => {
                 let id = self.active;
                 self.update(Msg::Tabs(TabsMsg::CloseTab(id)))
             }
             TabsMsg::NewTab if !self.can_new_query() => Task::none(),
             TabsMsg::NewTab => self.new_tab(),
-            TabsMsg::CloseTab(id) => self.close_tab(id),
+            TabsMsg::CloseTab(id) => match self.tabs.iter().find(|t| t.id == id) {
+                Some(t) if t.typed && !t.editor.text().trim().is_empty() => {
+                    let text = format!("The SQL typed in '{}' is not saved anywhere. Close the tab and lose it?", t.title);
+                    self.update(Msg::Menu(MenuMsg::Ask(text, "Close tab", Box::new(Msg::Tabs(TabsMsg::CloseTabNow(id))))))
+                }
+                _ => self.close_tab(id),
+            },
+            TabsMsg::CloseTabNow(id) => self.close_tab(id),
+            TabsMsg::UseSession(name) => {
+                let id = self.active;
+                if !self.active_tab().running {
+                    self.set_session(id, &name);
+                }
+                Task::none()
+            }
             TabsMsg::SelectTab(id) => {
                 self.active = id;
                 Task::none()
@@ -117,6 +141,10 @@ impl App {
             import: None,
             run: 0,
             stop: None,
+            lost_tx: false,
+            typed: false,
+            top: 0.0,
+            insert_error: None,
             can_more: false,
             load: Load::Fresh,
             asked: 0,
@@ -133,6 +161,7 @@ impl App {
             browse: Browse::default(),
             count_gen: 0,
             changed: None,
+            said: None,
             queue: Default::default(),
             script: None,
         });
@@ -140,19 +169,29 @@ impl App {
         id
     }
 
-    /// Points a tab at a session. A tab showing a table keeps its session (its rows, keys and
-    /// refresh SQL belong to it); any other tab drops its stale result when the session changes.
+    /// A connection was picked in the sidebar: an empty or disconnected tab follows it. A tab showing a table keeps its
+    /// session (its rows, keys and refresh SQL belong to it), and so does one with a script or a result, which must not
+    /// end up running somewhere else.
     pub(crate) fn bind_session(&mut self, tab: u64, name: &str) {
         self.wanted = None;
         let Some(t) = self.tab(tab) else { return };
         if t.session.as_deref() == Some(name) {
             return;
         }
+        let own = t.session.as_deref().unwrap_or("another connection");
         if t.table.is_some() {
-            self.status = format!("This tab shows a table of {}; a new tab (Ctrl+T) uses {name}", t.session.as_deref().unwrap_or("another connection"));
-            self.wanted = Some(name.to_string());
-            return;
+            self.status = format!("This tab shows a table of {own}; a new tab (Ctrl+T) uses {name}");
+        } else if t.session.is_some() && (t.result.is_some() || t.running || !t.editor.text().trim().is_empty()) {
+            self.status = format!("This tab stays on {own}; a new tab (Ctrl+T) uses {name}");
+        } else {
+            return self.set_session(tab, name);
         }
+        self.wanted = Some(name.to_string());
+    }
+
+    /// Moves a tab to a session, without the result of the one before.
+    fn set_session(&mut self, tab: u64, name: &str) {
+        let Some(t) = self.tab(tab).filter(|t| t.session.as_deref() != Some(name)) else { return };
         t.session = Some(name.to_string());
         t.result = None;
         t.selected = None;

@@ -276,8 +276,10 @@ public class Sidecar {
                 } catch (Throwable t) {
                     // Errors such as ExceptionInInitializerError carry no text: the cause chain says what really failed.
                     String m = t.getMessage() != null ? t.getMessage() : t.toString();
-                    for (Throwable c = t.getCause(); c != null && c != c.getCause() && m.length() < 600; c = c.getCause())
-                        m += " <- " + (c.getMessage() != null ? c.getMessage() : c.toString());
+                    for (Throwable c = t.getCause(); c != null && c != c.getCause() && m.length() < 600; c = c.getCause()) {
+                        String cause = c.getMessage() != null ? c.getMessage() : c.toString();
+                        if (!m.contains(cause)) m += " <- " + cause; // drivers often wrap a cause and repeat its text
+                    }
                     send("ERR", m);
                 }
             });

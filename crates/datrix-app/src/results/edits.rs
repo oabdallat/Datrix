@@ -2,12 +2,17 @@
 
 use crate::app::{App, Msg};
 use crate::results::grid;
-use crate::sessions::{Conn, blocking};
+use crate::sessions::{blocking, take_in_tx};
 use datrix_application::commands::edit_cell::EditCell;
+use datrix_application::commands::transaction::{self, Failed};
 use datrix_application::commands::{edit_cell, insert_row};
 use datrix_application::queries::data_tools;
 use datrix_core::Connection;
 use iced::Task;
+use std::sync::atomic::AtomicBool;
+
+/// A staged cell edit: row, column, new value (`None` = NULL).
+pub(crate) type Staged = (usize, usize, Option<String>);
 
 #[derive(Debug, Clone)]
 pub(crate) enum EditsMsg {
@@ -20,7 +25,9 @@ pub(crate) enum EditsMsg {
     DiscardEdits,
     EditText(String),
     Apply(bool),
-    Applied(u64, bool, Result<(), String>),
+    /// A write finished: (tab, clear the selection, the cell edits it wrote; or why it failed and the ones that are
+    /// written nevertheless).
+    Applied(u64, bool, Result<Vec<Staged>, (String, Vec<Staged>)>),
     StartInsert,
     CancelInsert,
     InsertField(String, String),
@@ -74,8 +81,11 @@ impl App {
             }
             EditsMsg::InsertField(k, v) => {
                 let id = self.active;
-                if let Some(m) = self.tab(id).and_then(|t| t.inserting.as_mut()) {
-                    m.insert(k, v);
+                if let Some(t) = self.tab(id) {
+                    t.insert_error = None;
+                    if let Some(m) = &mut t.inserting {
+                        m.insert(k, v);
+                    }
                 }
                 Task::none()
             }
@@ -83,9 +93,8 @@ impl App {
                 let id = self.active;
                 let t = self.active_tab();
                 let (Some(table), Some(vals), Some(sess)) = (&t.table, &t.inserting, &t.session) else { return Task::none() };
-                let Some(s) = self.session(sess) else { return Task::none() };
-                let (d, table, vals) = (self.dialect(sess), table.clone(), vals.clone());
-                self.exec_one(id, s.conn.clone(), false, move |conn| insert_row::execute(conn, d, &table, &vals))
+                let (d, sess, table, vals) = (self.dialect(sess), sess.clone(), table.clone(), vals.clone());
+                self.exec_one(id, &sess, false, vec![], move |conn, in_tx| transaction::atomic(conn, d, &table, in_tx, |conn, _| insert_row::execute(conn, d, &table, &vals)))
             }
             EditsMsg::DeleteRow => self.delete_rows(),
             EditsMsg::NullSel => self.null_sel(),
@@ -148,17 +157,13 @@ impl App {
         let pks: Vec<String> =
             s.cols.get(table).into_iter().flatten().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
         // Key columns last, so a row's other cells are still found by its old key.
-        let mut edits: Vec<(usize, usize, Option<String>)> = t.pending.iter().map(|(&(r, c), v)| (r, c, v.clone())).collect();
+        let mut edits: Vec<Staged> = t.pending.iter().map(|(&(r, c), v)| (r, c, v.clone())).collect();
         edits.sort_by_key(|&(_, c, _)| rs.columns.get(c).is_some_and(|n| pks.contains(n)));
-        let (d, table, rs) = (self.dialect(sess), table.clone(), rs.clone());
-        self.exec_one(id, s.conn.clone(), false, move |conn| {
+        let (d, sess, table, rs) = (self.dialect(sess), sess.clone(), table.clone(), rs.clone());
+        self.exec_one(id, &sess, false, edits.clone(), move |conn, in_tx| {
             let pks: Vec<&str> = pks.iter().map(String::as_str).collect();
-            let total = edits.len();
-            for (done, (r, c, new)) in edits.into_iter().enumerate() {
-                edit_cell::execute(conn, d, &EditCell { table: &table, rows: &rs, pks: &pks, row: r, col: c, new: new.as_deref() })
-                    .map_err(|e| format!("{e} ({done} of {total} edits were already written; the rest are still staged)"))?;
-            }
-            Ok(())
+            let cells: Vec<EditCell> = edits.iter().map(|(r, c, new)| EditCell { table: &table, rows: &rs, pks: &pks, row: *r, col: *c, new: new.as_deref() }).collect();
+            edit_cell::execute_all(conn, d, &table, &cells, in_tx)
         })
     }
 
@@ -189,29 +194,41 @@ impl App {
         Task::none()
     }
 
-    fn applied(&mut self, id: u64, clear: bool, r: Result<(), String>) -> Task<Msg> {
+    fn applied(&mut self, id: u64, clear: bool, r: Result<Vec<Staged>, (String, Vec<Staged>)>) -> Task<Msg> {
         match r {
-            Ok(()) => {
+            Ok(written) => {
                 let Some(t) = self.tab(id) else { return Task::none() };
-                let n = t.pending.len();
+                let n = written.len();
                 t.confirm_delete = false;
                 t.inserting = None;
-                t.editing = None;
-                t.pending.clear();
+                t.insert_error = None;
                 if clear {
                     t.selected = None;
                 }
-                let done = t.changed.take();
-                self.status = match done {
+                let said = match t.changed.take() {
                     Some(m) => m,
                     None if n > 1 => format!("{n} cells changed"),
                     None => "1 row changed".into(),
                 };
+                if n > 0 && t.table.is_some() && !t.browse.keyed {
+                    // Without a key to sort by the database may hand out a changed row last, or not on this page at all.
+                    // shortcut: what a trigger or the column's type made of the value shows after the next refresh; read
+                    // the written rows back by their key if that confuses.
+                    t.show_written(written);
+                    self.status = said;
+                    return Task::none();
+                }
+                t.editing = None;
+                t.pending.clear();
+                t.said = Some(said.clone());
+                self.status = said;
                 self.rerun(id)
             }
-            Err(e) => {
+            Err((e, written)) => {
                 if let Some(t) = self.tab(id) {
                     t.changed = None;
+                    t.insert_error = t.inserting.is_some().then(|| e.clone());
+                    t.show_written(written); // and not undone
                 }
                 self.status = format!("Change failed: {e}");
                 Task::none()
@@ -286,19 +303,34 @@ impl App {
         Task::none()
     }
 
-    /// Runs a single-row write use case on a worker thread.
+    /// Runs a write use case on a worker thread, in the user's transaction when commit is manual. `f` is told whether it
+    /// is in one. `cells`: the edits it writes, in order.
     pub(super) fn exec_one(
         &mut self,
         tab: u64,
-        conn: Conn,
+        sess: &str,
         clear: bool,
-        f: impl FnOnce(&mut dyn Connection) -> datrix_application::Result<()> + Send + 'static,
+        cells: Vec<Staged>,
+        f: impl FnOnce(&mut dyn Connection, bool) -> Result<(), Failed> + Send + 'static,
     ) -> Task<Msg> {
+        let Some(conn) = self.session(sess).map(|s| s.conn.clone()) else { return Task::none() };
+        if self.refuse_busy(sess) {
+            let why = self.status.clone();
+            return self.applied(tab, clear, Err((why, vec![])));
+        }
+        let (begin, in_tx) = self.enter_tx(sess);
         Task::perform(
-            blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
-                f(g.as_mut()).map_err(|e| e.to_string())
-            }),
+            async move {
+                let run = blocking(move || {
+                    let mut g = take_in_tx(&conn, begin, in_tx, &AtomicBool::new(false))?;
+                    Ok(f(g.as_mut(), in_tx))
+                });
+                match run.await {
+                    Ok(Ok(())) => Ok(cells),
+                    Ok(Err(e)) => Err((e.error, cells.into_iter().take(e.kept).collect())),
+                    Err(e) => Err((e, vec![])),
+                }
+            },
             move |r| Msg::Edits(EditsMsg::Applied(tab, clear, r)),
         )
     }

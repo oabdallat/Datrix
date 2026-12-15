@@ -11,7 +11,7 @@ use crate::results::{ResTab, ResultsMsg, grid};
 use crate::tabs::model::Tab;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, empty, sbtn, section, small, tip};
+use crate::widgets::{El, empty, sbtn, section, small, small_btn, tip};
 use datrix_application::queries::data_tools;
 use datrix_core::{ColumnInfo, ResultSet};
 use iced::widget::text::{self};
@@ -120,19 +120,20 @@ impl App {
                 let label = if tab.table.is_some() { "Load more".to_string() } else { format!("Fetch more (+{ROW_LIMIT})") };
                 strip = strip.push(sbtn(Ico::Download, Tone::Ink, label, Some(Msg::Editor(EditorMsg::FetchMore)), th::subtle)).push(Space::new().width(6));
             }
+            let menu = self.menu.is_some();
             strip = if self.narrow_page() {
                 // 22px icon buttons: a snapped half-screen window has no room for the labelled ones.
                 strip
                     .push(small(Ico::Eye, "Show the selected cell's whole value \u{b7} F7", Msg::Results(ResultsMsg::TogglePanel), false))
                     .push(small(Ico::Layers, "Show one row as a form", Msg::Results(ResultsMsg::ToggleRecord), false))
-                    .push(small(Ico::Export, "Save the rows as CSV, JSON, TSV, SQL or Markdown", Msg::Menu(MenuMsg::Open(Target::Export)), false))
+                    .push(export_button(small_btn(Ico::Export, Msg::Menu(MenuMsg::Open(Target::Export)), false), menu))
             } else {
                 strip
                     .push(tip(sbtn(Ico::Eye, Tone::Ink, "Value", Some(Msg::Results(ResultsMsg::TogglePanel)), if tab.panel { th::primary } else { th::subtle }), "Show the selected cell's whole value \u{b7} F7"))
                     .push(Space::new().width(6))
                     .push(tip(sbtn(Ico::Layers, Tone::Ink, "Record", Some(Msg::Results(ResultsMsg::ToggleRecord)), if tab.record { th::primary } else { th::subtle }), "Show one row as a form"))
                     .push(Space::new().width(6))
-                    .push(tip(sbtn(Ico::Export, Tone::Ink, "Export", Some(Msg::Menu(MenuMsg::Open(Target::Export))), th::subtle), "Save the rows as CSV, JSON, TSV, SQL or Markdown"))
+                    .push(export_button(sbtn(Ico::Export, Tone::Ink, "Export", Some(Msg::Menu(MenuMsg::Open(Target::Export))), th::subtle), menu))
             };
         }
         column![container(strip).height(32).padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 0.0 }).width(Fill).align_y(Center).style(th::strip), th::hline()].into()
@@ -180,6 +181,11 @@ impl App {
         }
         scrollable(col).style(th::scroll).width(Fill).height(Fill).into()
     }
+}
+
+/// Without its hint while a menu is open: that would cover the first items.
+fn export_button<'a>(b: button::Button<'a, Msg>, menu_open: bool) -> El<'a> {
+    if menu_open { b.into() } else { tip(b, "Save the rows as CSV, JSON, TSV, SQL or Markdown") }
 }
 
 /// The cell being edited and the buttons for staged edits.

@@ -34,7 +34,8 @@ pub(crate) enum EditorMsg {
     HintKey(hints::HintKey),
     /// Columns read for autocomplete: (session, table, result).
     HintCols(String, String, Result<Vec<ColumnInfo>, String>),
-    Caret(Option<Point>),
+    /// Where the caret was drawn, and how far the text is scrolled (None: not known from the caret).
+    Caret(Option<Point>, Option<f32>),
 }
 
 /// What the SQL editors of all tabs share; the text itself belongs to its tab.
@@ -42,6 +43,8 @@ pub(crate) struct State {
     /// Height in px, and the drag in progress (start y, start height).
     pub(crate) height: f32,
     pub(crate) split: Option<(f32, f32)>,
+    /// The editor had the focus when a divider was grabbed: it gets it back when the divider is let go.
+    pub(crate) refocus: bool,
     /// The next Run script skips the destructive-command question (the user just answered it).
     pub(crate) script_confirmed: bool,
     /// The open suggestion list, and where the caret was last drawn (None without focus).
@@ -51,7 +54,7 @@ pub(crate) struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { height: 236.0, split: None, script_confirmed: false, hints: None, caret: None }
+        Self { height: 236.0, split: None, refocus: false, script_confirmed: false, hints: None, caret: None }
     }
 }
 
@@ -61,6 +64,7 @@ impl App {
             EditorMsg::SplitStart => {
                 self.window.cursor = cursor_now();
                 self.editor.split = Some((self.window.cursor.y, self.editor.height));
+                self.editor.refocus = self.editor.caret.is_some();
                 Task::none()
             }
             EditorMsg::RunConfirmed(id, sql) => self.run_confirmed(id, sql),
@@ -86,7 +90,11 @@ impl App {
             EditorMsg::HintKey(k) => self.hint_key(k),
             EditorMsg::Suggest => self.suggest(true),
             EditorMsg::HintCols(sess, table, r) => self.hint_cols(sess, table, r),
-            EditorMsg::Caret(p) => {
+            EditorMsg::Caret(p, top) => {
+                let id = self.active;
+                if let (Some(top), Some(t)) = (top, self.tab(id)) {
+                    t.top = top;
+                }
                 self.caret_moved(p);
                 Task::none()
             }

@@ -12,6 +12,9 @@ use std::sync::atomic::Ordering;
 impl App {
     /// Runs a statement the user confirmed (FLUSHALL...): (tab, statement).
     pub(super) fn run_confirmed(&mut self, id: u64, sql: String) -> Task<Msg> {
+        if self.tab(id).and_then(|t| t.session.clone()).is_some_and(|s| self.refuse_busy(&s)) {
+            return Task::none();
+        }
         if let Some(t) = self.tab(id) {
             t.queue.clear();
             t.script = None;
@@ -72,7 +75,6 @@ impl App {
         {
             return self.update(Msg::Menu(MenuMsg::Ask(format!("{what} Run the script?"), "Run", Box::new(Msg::Editor(EditorMsg::RunScriptConfirmed)))));
         }
-        let Some(t) = self.tab(id) else { return Task::none() };
         let rest = if lang == "REST" { sqlsplit::requests(&text) } else { vec![] };
         // A command console runs line by line, a REST console request by request; SQL statement by statement.
         let mut list: std::collections::VecDeque<String> = if lang == "CMD" {
@@ -83,6 +85,10 @@ impl App {
             sqlsplit::statements(&text).into_iter().map(|(a, b)| text[a..b].to_string()).collect()
         };
         let Some(first) = list.pop_front() else { return Task::none() };
+        if self.tab(id).and_then(|t| t.session.clone()).is_some_and(|s| self.refuse_busy(&s)) {
+            return Task::none();
+        }
+        let Some(t) = self.tab(id) else { return Task::none() };
         t.table = None;
         t.editing = None;
         t.inserting = None;
@@ -106,6 +112,14 @@ impl App {
         self.start_stream(id, base, page, Load::Append(have), ROW_LIMIT)
     }
 
+    /// One connection runs one statement at a time. Another would wait unseen and run later, perhaps after the user gave
+    /// up on it, so it is refused: true, with the reason in the status bar. (Pages of a table are short: those wait.)
+    pub(crate) fn refuse_busy(&mut self, sess: &str) -> bool {
+        let Some(t) = self.tabs.iter().find(|t| t.running && t.table.is_none() && t.session.as_deref() == Some(sess)) else { return false };
+        self.status = format!("Not run: '{}' is still running on {sess}. Wait for it or press Stop", t.title);
+        true
+    }
+
     pub(super) fn cancel_run(&mut self) -> Task<Msg> {
         let id = self.active;
         if let Some(t) = self.tab(id).filter(|t| t.awaits_columns()) {
@@ -118,9 +132,18 @@ impl App {
         if let Some(f) = &t.stop {
             f.store(true, Ordering::Relaxed);
         }
-        // Stops a statement that is still thinking (no rows yet); network I/O, so off-thread.
-        if let Some(c) = t.session.as_deref().and_then(|n| self.session(n)).and_then(|s| s.cancel.clone()) {
-            std::thread::spawn(move || c());
+        let sess = t.session.clone();
+        // Stops a statement that is still thinking (no rows yet). Not on a thread of its own: it only ends the plugin's
+        // process, and one that came late would hit the next statement.
+        if let Some(s) = self.sessions.iter_mut().find(|s| Some(&s.name) == sess.as_ref())
+            && let Some(c) = s.cancel.clone()
+        {
+            c();
+            // It closes the connection (see `Connection::reopen`), which rolls back what was open.
+            let lost = std::mem::take(&mut s.pending);
+            if let Some(t) = self.tab(id) {
+                t.lost_tx |= lost;
+            }
         }
         self.status = "Cancelling...".into();
         Task::none()

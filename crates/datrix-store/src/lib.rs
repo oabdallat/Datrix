@@ -118,6 +118,8 @@ pub struct UiSettings {
     pub scale: f32,
     /// Where the window was when Datrix last closed (none: centered at the default size).
     pub window: Option<WindowState>,
+    /// Width of the sidebar in UI units.
+    pub sidebar: Option<f32>,
 }
 
 /// The window's normal (not maximized) rectangle in screen points, and whether it was maximized.
@@ -133,7 +135,7 @@ pub struct WindowState {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.15, window: None }
+        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.15, window: None, sidebar: None }
     }
 }
 
@@ -346,8 +348,9 @@ mod tests {
         let store = Store::new(dir.join("c.json"), Mem::default());
         assert!(store.ui_settings().dark, "dark by default");
         let w = WindowState { x: Some(10.0), y: Some(20.0), width: 900.0, height: 600.0, maximized: true };
-        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3, window: Some(w) }).unwrap();
+        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3, window: Some(w), sidebar: Some(300.0) }).unwrap();
         assert_eq!(store.ui_settings().window, Some(w));
+        assert_eq!(store.ui_settings().sidebar, Some(300.0));
         assert!(!store.ui_settings().dark);
         assert_eq!(store.ui_settings().look, "coral");
         assert_eq!(store.ui_settings().scale, 1.3);

@@ -2,6 +2,8 @@
 
 mod browsing;
 mod dialogs;
+mod polish;
+mod safety;
 mod scripts;
 mod suggestions;
 mod tab_strip;

@@ -7,6 +7,18 @@ use datrix_core::FieldKind;
 use iced::Task;
 
 impl App {
+    /// Why the form's connection cannot be saved under `name`.
+    pub(super) fn name_problem(&self, name: &str) -> Option<String> {
+        let original = self.form.as_ref().and_then(|f| f.original.as_deref());
+        if name.is_empty() {
+            Some("Give the connection a name".into())
+        } else if original != Some(name) && self.saved.iter().any(|c| c.name == name) {
+            Some("A connection with that name already exists".into())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn save_connection(&mut self) -> Task<Msg> {
         let Some(cfg) = self.form_config() else { return Task::none() };
         if self.driver_missing(&cfg.driver, &cfg.options) {
@@ -56,10 +68,8 @@ impl App {
             Some(e)
         } else if renaming_pending {
             Some("This connection has uncommitted changes: commit or roll them back before renaming it".to_string())
-        } else if cfg.name.is_empty() {
-            Some("Give the connection a name".to_string())
-        } else if original.as_deref() != Some(&cfg.name) && self.saved.iter().any(|c| c.name == cfg.name) {
-            Some("A connection with that name already exists".to_string())
+        } else if let Some(e) = self.name_problem(&cfg.name) {
+            Some(e)
         } else {
             match &self.store {
                 None => Some("Saved connections are unavailable on this system".to_string()),

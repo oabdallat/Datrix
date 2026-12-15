@@ -2,7 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::editor::stream::MAX_ROWS;
-use crate::sessions::{Conn, blocking};
+use crate::sessions::{Conn, blocking, take};
 use datrix_application::commands::import_csv;
 use datrix_application::queries::data_tools::CopyFmt;
 use datrix_application::queries::{browse_table, data_tools, export_result};
@@ -86,7 +86,7 @@ impl App {
             _ => Ok(shown),
         };
         let table = t.table.clone().unwrap_or_else(|| "results".to_string());
-        self.save_rows(fmt, table, "results".into(), d, source)
+        self.save_rows(fmt, table.clone(), table, d, source)
     }
 
     /// Asks where, then writes rows to a file: a loaded result, or every row of a table view (read only after the
@@ -110,7 +110,7 @@ impl App {
                 blocking(move || {
                     let (rs, capped) = match source {
                         Err((conn, tb, filter, order)) => {
-                            let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut g = take(&conn)?;
                             let rs = browse_table::read_all(g.as_mut(), &tb, d, &filter, &order, MAX_ROWS).map_err(|e| e.to_string())?;
                             let capped = rs.truncated;
                             (rs, capped)

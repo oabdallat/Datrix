@@ -79,7 +79,7 @@ pub fn commands(text: &str) -> Vec<&str> {
     text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("--")).collect()
 }
 
-/// Why a statement deserves a second look before it runs: one that wipes a whole Redis / Valkey database or
+/// Why a statement deserves a second look before it runs: a DELETE or UPDATE without WHERE; one that wipes a whole Redis / Valkey database or
 /// server, or stops the server; on an Elasticsearch / OpenSearch console (`lang` "REST") one that deletes whole
 /// indices or every document a query matches. None for everything else.
 pub fn destructive(sql: &str, lang: &str) -> Option<&'static str> {
@@ -97,6 +97,21 @@ pub fn destructive(sql: &str, lang: &str) -> Option<&'static str> {
                 _ => None,
             }
         });
+    }
+    if lang == "SQL" {
+        // shortcut: a WHERE anywhere in the statement counts, also one in a subquery; parse it if that lets too much by.
+        let all = statements(sql).iter().find_map(|&(a, b)| {
+            let words = code_words(&sql[a..b]);
+            match words.first().map(String::as_str) {
+                _ if words.iter().any(|w| w == "where") => None,
+                Some("delete") => Some("This DELETE has no WHERE, so it can remove every row of the table."),
+                Some("update") => Some("This UPDATE has no WHERE, so it can change every row of the table."),
+                _ => None,
+            }
+        });
+        if all.is_some() {
+            return all;
+        }
     }
     sql.lines().find_map(|l| match code_words(l).first().map(String::as_str) {
         Some("flushall") => Some("FLUSHALL deletes every key in every database of this server."),
@@ -342,7 +357,12 @@ select \"x;\"", "/* ; */ select 1"]);
         assert!(destructive("DELETE /logs/_doc/1", "REST").is_none() && destructive("DELETE /_search/scroll", "REST").is_none());
         assert!(destructive("DELETE /_all", "REST").is_some() && destructive("delete /_data_stream/logs-app", "REST").is_some() && destructive("DELETE /*?expand_wildcards=all", "REST").is_some());
         assert!(destructive("DELETE /_index_template/t", "REST").is_none());
-        assert!(destructive("DELETE FROM t", "SQL").is_none() && destructive("DELETE /x", "SQL").is_none());
+        for all in ["DELETE FROM t", "SELECT 1; update t set a = 'no where'", "-- all of it\nDELETE FROM t -- where"] {
+            assert!(destructive(all, "SQL").is_some(), "{all}");
+        }
+        for some in ["DELETE FROM t WHERE a = 1", "UPDATE t SET a = 1\nwhere b = 2", "INSERT INTO t VALUES ('delete')", "EXPLAIN DELETE FROM t", "SELECT 1"] {
+            assert!(destructive(some, "SQL").is_none(), "{some}");
+        }
         assert!(changes_schema("PUT /logs", "REST") && !changes_schema("GET /logs/_search\n{\"query\": {}}", "REST") && !changes_schema("SELECT 1", "REST"));
         assert_eq!(commands("GET a\n\n# note\n  SET k \"a\\\"; b\"  \n-- x"), ["GET a", "SET k \"a\\\"; b\""]);
     }

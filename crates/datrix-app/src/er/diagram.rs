@@ -1,4 +1,4 @@
-//! Entity-relationship diagram: tables as boxes, foreign keys as curves from the FK column to the
+//! Entity-relationship diagram: tables as boxes, foreign keys as lines from the FK column to the
 //! referenced column. Layout is computed once on load; drawing is cached on a canvas.
 
 use datrix_core::{ColumnInfo, ForeignKey};
@@ -13,12 +13,19 @@ const CHAR_W: f32 = 7.2;
 const GAP_X: f32 = 90.0;
 const GAP_Y: f32 = 50.0;
 const PAD: f32 = 30.0;
+/// How far from the tables the middle of the lines in a gap runs.
+const LANE_X: f32 = 20.0;
+const LANE_Y: f32 = 15.0;
 
 pub struct Node {
     pub name: String,
     pub cols: Vec<ColumnInfo>,
     pub pos: Point,
     pub size: Size,
+    /// Where lines pass the table: x in the gap right of its column of tables, and left of it, and y below its row.
+    right: f32,
+    left: f32,
+    below: f32,
 }
 
 pub struct Er {
@@ -85,14 +92,17 @@ pub fn build(tables: Vec<(String, Vec<ColumnInfo>)>, fks: Vec<ForeignKey>) -> Er
     let x_of = |c: usize| PAD + col_w[..c].iter().map(|w| w + GAP_X).sum::<f32>();
     let y_of = |r: usize| PAD + row_h[..r].iter().map(|h| h + GAP_Y).sum::<f32>();
     let mut pos = vec![Point::ORIGIN; names.len()];
+    let mut gaps = vec![(0.0, 0.0, 0.0); names.len()];
     for &(i, c, r) in &cells {
         pos[i] = Point::new(x_of(c), y_of(r));
+        gaps[i] = (x_of(c) + col_w[c] + LANE_X, x_of(c) - GAP_X + LANE_X, y_of(r) + row_h[r] + LANE_Y);
     }
     let size = Size::new(x_of(per_row) - GAP_X + PAD, y_of(rows) - GAP_Y + PAD);
     let nodes = tables
         .into_iter()
         .zip(pos.into_iter().zip(sizes))
-        .map(|((name, cols), (pos, size))| Node { name, cols, pos, size })
+        .zip(gaps)
+        .map(|(((name, cols), (pos, size)), (right, left, below))| Node { name, cols, pos, size, right, left, below })
         .collect();
     Er { nodes, fks, size: Size::new(size.width.max(400.0), size.height.max(300.0)), skipped }
 }
@@ -100,6 +110,30 @@ pub fn build(tables: Vec<(String, Vec<ColumnInfo>)>, fks: Vec<ForeignKey>) -> Er
 impl Er {
     fn node(&self, name: &str) -> Option<&Node> {
         self.nodes.iter().find(|n| n.name == name)
+    }
+
+    /// Corners of the line of foreign key `i`, from its column to the referenced one. It only runs in the gaps between
+    /// the tables, so it never crosses one.
+    fn route(&self, i: usize) -> Option<Vec<Point>> {
+        let k = &self.fks[i];
+        let (a, b) = (self.node(&k.table)?, self.node(&k.ref_table)?);
+        let row_y = |n: &Node, col: Option<&String>| {
+            let i = col.and_then(|c| n.cols.iter().position(|x| &x.name == c)).unwrap_or(0);
+            n.pos.y + HEAD_H + i as f32 * ROW_H + ROW_H / 2.0
+        };
+        let (ay, by) = (row_y(a, k.columns.first()), row_y(b, k.ref_columns.first()));
+        let aside = (i % 5) as f32 * 4.0 - 8.0; // lines in the same gap lie beside each other
+        // Out of the side that faces the other table (tables in one column: both on the right).
+        let (sx, g1) = if b.pos.x >= a.pos.x { (a.pos.x + a.size.width, a.right) } else { (a.pos.x, a.left) };
+        let (ex, g2) = if b.pos.x > a.pos.x { (b.pos.x, b.left) } else { (b.pos.x + b.size.width, b.right) };
+        let g2 = if (g1 - g2).abs() < 1.0 { g1 } else { g2 }; // the same gap, up to rounding
+        let mut v = vec![Point::new(sx, ay), Point::new(g1 + aside, ay)];
+        if g1 != g2 {
+            let y = a.below.min(b.below) + aside;
+            v.extend([Point::new(g1 + aside, y), Point::new(g2 + aside, y)]);
+        }
+        v.extend([Point::new(g2 + aside, by), Point::new(ex, by)]);
+        Some(v)
     }
 }
 
@@ -116,31 +150,18 @@ impl<M> canvas::Program<M> for View<'_> {
         let (text_c, dim_c, line_c, fill_c, head_c, accent) = (k.ink, k.line, k.accent, k.panel, k.side, k.accent);
         let g = self.cache.draw(renderer, bounds.size(), |f: &mut Frame| {
             // Relationships under the boxes.
-            for k in &self.er.fks {
-                let (Some(a), Some(b)) = (self.er.node(&k.table), self.er.node(&k.ref_table)) else { continue };
-                let row_y = |n: &Node, col: Option<&String>| {
-                    let i = col.and_then(|c| n.cols.iter().position(|x| &x.name == c)).unwrap_or(0);
-                    n.pos.y + HEAD_H + i as f32 * ROW_H + ROW_H / 2.0
-                };
-                let (ay, by) = (row_y(a, k.columns.first()), row_y(b, k.ref_columns.first()));
-                let (acx, bcx) = (a.pos.x + a.size.width / 2.0, b.pos.x + b.size.width / 2.0);
-                let overlap = a.pos.x < b.pos.x + b.size.width && b.pos.x < a.pos.x + a.size.width;
-                // (start x, direction out of the start box, end x, direction out of the end box)
-                let (sx, sd, ex, ed) = if overlap {
-                    (a.pos.x + a.size.width, 1.0, b.pos.x + b.size.width, 1.0)
-                } else if acx < bcx {
-                    (a.pos.x + a.size.width, 1.0, b.pos.x, -1.0)
-                } else {
-                    (a.pos.x, -1.0, b.pos.x + b.size.width, 1.0)
-                };
-                let reach = if overlap { 70.0 } else { 45.0 };
+            for pts in (0..self.er.fks.len()).filter_map(|i| self.er.route(i)) {
+                let (first, last) = (pts[0], pts[pts.len() - 1]);
                 let path = Path::new(|pb| {
-                    pb.move_to(Point::new(sx, ay));
-                    pb.bezier_curve_to(Point::new(sx + sd * reach, ay), Point::new(ex + ed * reach, by), Point::new(ex, by));
+                    pb.move_to(first);
+                    for w in pts.windows(2).skip(1) {
+                        pb.arc_to(w[0], w[1], 6.0);
+                    }
+                    pb.line_to(last);
                 });
                 f.stroke(&path, Stroke::default().with_color(line_c).with_width(1.6));
-                f.fill(&Path::circle(Point::new(sx, ay), 3.5), line_c); // many side
-                f.fill(&Path::rectangle(Point::new(ex - 3.5, by - 3.5), Size::new(7.0, 7.0)), line_c); // one side
+                f.fill(&Path::circle(first, 3.5), line_c); // many side
+                f.fill(&Path::rectangle(Point::new(last.x - 3.5, last.y - 3.5), Size::new(7.0, 7.0)), line_c); // one side
             }
             for n in &self.er.nodes {
                 let shape = Path::rounded_rectangle(n.pos, n.size, 6.0.into());
@@ -196,6 +217,27 @@ mod tests {
                     || a.pos.y + a.size.height <= b.pos.y
                     || b.pos.y + b.size.height <= a.pos.y;
                 assert!(apart, "{} overlaps {}", a.name, b.name);
+            }
+        }
+    }
+
+    #[test]
+    fn lines_never_cross_a_table() {
+        let names: Vec<String> = (0..12).map(|i| format!("t{i}")).collect();
+        let tables = names.iter().enumerate().map(|(i, n)| (n.clone(), (0..1 + i % 5).map(|c| col(if c == 0 { "id" } else { "another_column" })).collect())).collect();
+        let all = names.iter().flat_map(|a| names.iter().map(|b| fk(a, b))).collect();
+        let er = build(tables, all);
+        assert_eq!(er.fks.len(), 144);
+        for i in 0..er.fks.len() {
+            let pts = er.route(i).unwrap();
+            for w in pts.windows(2) {
+                assert!(w[0].x == w[1].x || w[0].y == w[1].y, "lines run straight");
+                let (x0, x1, y0, y1) = (w[0].x.min(w[1].x), w[0].x.max(w[1].x), w[0].y.min(w[1].y), w[0].y.max(w[1].y));
+                assert!(x0 > 0.0 && y0 > 0.0 && x1 < er.size.width && y1 < er.size.height, "{pts:?}");
+                for n in &er.nodes {
+                    let apart = x1 <= n.pos.x || x0 >= n.pos.x + n.size.width || y1 <= n.pos.y || y0 >= n.pos.y + n.size.height;
+                    assert!(apart, "{:?} crosses {}", er.fks[i], n.name);
+                }
             }
         }
     }

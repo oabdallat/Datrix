@@ -1,7 +1,7 @@
 //! What each right-click menu offers.
 
 use crate::app::{App, Msg};
-use crate::connections::ConnectionsMsg;
+use crate::connections::{ConnectionsMsg, FolderOpt};
 use crate::er::ErMsg;
 use crate::icons::Ico;
 use crate::menu::{MenuMsg, Mi, Target, danger, exports, groups, item, sub, table_name};
@@ -41,9 +41,10 @@ impl App {
             Target::Conn(n) => self.connection_menu(n),
             Target::Export => {
                 let mut v = exports(|v| Msg::Transfer(TransferMsg::Export(v)));
-                if self.active_tab().table.is_some() {
+                if let Some(t) = Some(self.active_tab()).filter(|t| t.table.is_some()) {
                     v.push(Mi::Sep);
-                    v.push(Mi::Sub(Ico::Database, "Every row of the table", exports(|v| Msg::Transfer(TransferMsg::ExportAll(v)))));
+                    let all = if t.browse.filter.trim().is_empty() { "Every row of the table" } else { "Every row the filter finds" };
+                    v.push(Mi::Sub(Ico::Database, all, exports(|v| Msg::Transfer(TransferMsg::ExportAll(v)))));
                 }
                 v
             }
@@ -99,6 +100,10 @@ impl App {
         }
         v.push(Mi::Sep);
         v.push(item(Ico::Edit, "Edit connection", Msg::Connections(ConnectionsMsg::EditConn(n.to_string()))));
+        v.push(item(Ico::Copy, "Duplicate", Msg::Connections(ConnectionsMsg::DuplicateConn(n.to_string()))));
+        let here = self.sidebar.layout.folder_of(n);
+        let folders = std::iter::once("").chain(self.sidebar.layout.folders.iter().map(String::as_str)).filter(|f| *f != here);
+        v.extend(sub(Ico::Folder, "Move to folder", folders.map(|f| item(Ico::Folder, FolderOpt(f.to_string()).to_string(), Msg::Sidebar(SidebarMsg::MoveConn(n.to_string(), f.to_string())))).collect()));
         v.push(Mi::Sep);
         v.push(danger(
             Ico::Trash,
@@ -184,7 +189,7 @@ impl App {
     }
 
     /// Redis and Elasticsearch: commands instead of SQL, no tables to create or diagram.
-    pub(super) fn console(&self, s: &str) -> bool {
+    pub(crate) fn console(&self, s: &str) -> bool {
         matches!(self.flavor(s), "redis" | "elastic")
     }
 

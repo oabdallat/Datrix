@@ -49,3 +49,35 @@ fn a_destructive_script_runs_only_after_yes() {
     send(&mut app, Msg::Menu(MenuMsg::ConfirmYes));
     assert!(app.status.starts_with("Script stopped at statement 2 of 2:"), "{}", app.status); // SQLite has no FLUSHALL
 }
+
+#[test]
+fn line_numbers_follow_the_text() {
+    use super::Window;
+    use crate::editor::view::EDITOR_LH;
+    use iced::widget::text_editor::{Action, Motion};
+    let text = (1..=60).map(|n| format!("-- line {n}")).collect::<Vec<_>>().join("\n");
+    let mut app = editor(&text);
+    let mut w = Window::open();
+    w.mouse = iced::Point::new(700.0, 200.0); // over the editor
+    w.frames(&mut app, 0.0, vec![]);
+    assert_eq!(app.active_tab().top, 0.0);
+    w.frames(&mut app, 2.0, vec![]); // iced turns 4 lines per step
+    assert_eq!(app.active_tab().top, 8.0 * EDITOR_LH, "without the focus");
+    let ops = {
+        use iced::mouse::{Button, Event::*};
+        w.run(&mut app, vec![iced::Event::Mouse(ButtonPressed(Button::Left)), iced::Event::Mouse(ButtonReleased(Button::Left))], vec![]);
+        vec![]
+    };
+    w.frames(&mut app, 1.0, ops);
+    assert_eq!(app.active_tab().top, 12.0 * EDITOR_LH, "with it");
+    // The end: the last line ends where the text area does.
+    w.frames(&mut app, 100.0, vec![]);
+    let end = 60.0 * EDITOR_LH - (app.editor.height - 16.0);
+    assert!((app.active_tab().top - end).abs() < 1.0, "{} is not {end}", app.active_tab().top);
+    send(&mut app, Msg::Editor(EditorMsg::Edit(Action::Move(Motion::DocumentStart))));
+    w.frames(&mut app, 0.0, vec![]);
+    assert_eq!(app.active_tab().top, 0.0);
+    send(&mut app, Msg::Editor(EditorMsg::Edit(Action::Move(Motion::DocumentEnd))));
+    w.frames(&mut app, 0.0, vec![]);
+    assert!((app.active_tab().top - end).abs() < 1.0);
+}

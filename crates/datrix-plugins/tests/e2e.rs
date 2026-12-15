@@ -89,6 +89,16 @@ fn signed_install_connect_isolate_and_tamper() {
     assert!(end.truncated && seen < 1200);
     assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1, "plugin still answers after an early stop");
 
+    // Cancel ends the process; the connection can be opened again, and cancelled again.
+    let cancel = c.canceller().unwrap();
+    assert!(!c.reopen().unwrap());
+    for _ in 0..2 {
+        cancel();
+        assert!(c.execute("SELECT 1", 1).is_err());
+        assert!(c.reopen().unwrap());
+        assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1);
+    }
+
     // Crash isolation: kill the plugin process; the host survives and reports an error.
     #[cfg(windows)]
     let _ = std::process::Command::new("taskkill").args(["/F", "/IM", "datrix-plugin-postgres.exe"]).output();

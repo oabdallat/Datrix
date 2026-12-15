@@ -2,7 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::results::transfer::TransferMsg;
-use crate::sessions::{blocking, with_conn};
+use crate::sessions::{blocking, take_in_tx, with_conn};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn};
@@ -10,6 +10,7 @@ use datrix_application::commands::import_csv;
 use iced::widget::{container, row};
 use iced::{Center, Fill, Task};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 impl App {
     pub(super) fn pick_import(&mut self) -> Task<Msg> {
@@ -63,12 +64,15 @@ impl App {
         };
         let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
         let bs = self.dialect(&sess);
-        // Manual-commit mode with work already pending: the import uses a savepoint inside it.
-        let in_tx = self.session(&sess).is_some_and(|s| s.pending);
+        // Manual commit: the import is a savepoint inside the user's transaction.
+        if self.refuse_busy(&sess) {
+            return Task::none();
+        }
+        let (begin, in_tx) = self.enter_tx(&sess);
         self.status = format!("Importing {} rows...", p.rows.len());
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = take_in_tx(&conn, begin, in_tx, &AtomicBool::new(false))?;
                 import_csv::run(g.as_mut(), &table, &p, bs, in_tx)
             }),
             move |r| Msg::Transfer(TransferMsg::ImportDone(id, r)),
@@ -80,7 +84,9 @@ impl App {
         t.import = None;
         match r {
             Ok((n, atomic)) => {
-                self.status = format!("Imported {n} rows{}", if atomic { "" } else { " (this driver has no transactions)" });
+                let said = format!("Imported {n} rows{}", if atomic { "" } else { " (this driver has no transactions)" });
+                t.said = Some(said.clone());
+                self.status = said;
                 self.rerun(id)
             }
             Err(e) => {

@@ -148,7 +148,7 @@ impl<'a> Suggest<'a> {
             let related = |k: &'a datrix_core::ForeignKey| if k.table == table { Some(k.ref_table.as_str()) } else if k.ref_table == table { Some(k.table.as_str()) } else { None };
             let others: BTreeSet<&str> = st.schema.fks.iter().filter_map(related).collect();
             for o in others {
-                let name = o.split('.').map(|p| quoted(d, p)).collect::<Vec<_>>().join(".");
+                let name = o.splitn(2, '.').map(|p| quoted(d, p)).collect::<Vec<_>>().join(".");
                 // Follow the statement's own style: aliases where it uses them (a self-join needs one).
                 let a = (f.aliased || scope.iter().any(|f| same(&f.shown, last(o)))).then(|| alias(d, o, scope));
                 let shown = a.clone().unwrap_or_else(|| quoted(d, last(o)));
@@ -320,7 +320,7 @@ impl<'a> Suggest<'a> {
         let b = &mut self.b;
         if kinds.contains(&"view") {
             for (t, _) in self.st.schema.tables.iter().filter(|(t, sys)| t.is_view && !sys) {
-                let insert = t.name.split('.').map(|p| b.name(p)).collect::<Vec<_>>().join(".");
+                let insert = t.name.splitn(2, '.').map(|p| b.name(p)).collect::<Vec<_>>().join(".");
                 b.push(fit(&t.name, &b.typed), 0, Kind::View, &t.name, insert, "view");
             }
         }

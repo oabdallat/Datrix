@@ -14,7 +14,7 @@ use thiserror::Error;
 pub enum Error {
     #[error("connection failed: {0}")]
     Connect(String),
-    #[error("query failed: {0}")]
+    #[error("{0}")]
     Query(String),
     #[error("unknown driver: {0}")]
     UnknownDriver(String),
@@ -241,9 +241,9 @@ impl Dialect {
             _ => format!("DELETE FROM {table} WHERE {wh}"),
         }
     }
-    /// `schema.table` is quoted part by part.
+    /// `schema.table` is quoted part by part; any further dot belongs to the table's name.
     pub fn quote_table(self, t: &str) -> String {
-        t.split('.').map(|p| self.quote_ident(p)).collect::<Vec<_>>().join(".")
+        t.splitn(2, '.').map(|p| self.quote_ident(p)).collect::<Vec<_>>().join(".")
     }
     pub fn quote_str(self, s: &str) -> String {
         let s = s.replace('\'', "''");
@@ -283,10 +283,10 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn for_driver(id: &str) -> Self {
-        // ODBC and JDBC expose no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
+        // ODBC exposes no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
         match id {
             "redis" | "elastic" => Capabilities { transactions: false, foreign_keys: false },
-            _ => Capabilities { transactions: true, foreign_keys: !matches!(id, "odbc" | "jdbc") },
+            _ => Capabilities { transactions: true, foreign_keys: id != "odbc" },
         }
     }
 }
@@ -362,6 +362,11 @@ pub trait Connection: Send {
     /// A handle that interrupts a running statement from another thread, if the driver can.
     fn canceller(&self) -> Option<Canceller> {
         None
+    }
+    /// Opens the connection again if cancelling closed it; true when that was needed. Whatever was open with it (a
+    /// transaction, temporary tables) is gone, so this is only for the start of a piece of work, never inside one.
+    fn reopen(&mut self) -> Result<bool> {
+        Ok(false)
     }
     fn tables(&mut self) -> Result<Vec<TableInfo>>;
     /// Everything else worth browsing (schemas, sequences, functions, roles...). Best effort:
@@ -500,7 +505,7 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
             FieldSpec::new("password", "Password", Password, ""),
             // Only offered for drivers that have a switch for it (see `datrix_plugins::jdbc::tls_off_suffix`).
             FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
-            FieldSpec::new("url", "JDBC URL override (empty = built from the fields above)", Text, ""),
+            FieldSpec::new("url", "JDBC URL override (empty = built from the General page)", Text, ""),
             FieldSpec::new("driver_class", "Driver class override", Text, ""),
             FieldSpec::new("jars", "Extra jar path(s), ';' separated", File, ""),
             FieldSpec::new("java", "Java executable", Text, "java"),
@@ -578,6 +583,7 @@ mod tests {
         assert_eq!(Dialect::SqlServer.limited("FROM t", 5), "SELECT TOP 5 * FROM t");
         assert_eq!(Dialect::Fetch.limited("FROM t", 5), "SELECT * FROM t FETCH FIRST 5 ROWS ONLY");
         assert!(Dialect::Fetch.page("SELECT 1", 10, 5).ends_with("OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY"));
-        assert!(!Capabilities::for_driver("odbc").foreign_keys);
+        assert!(!Capabilities::for_driver("odbc").foreign_keys && Capabilities::for_driver("jdbc").foreign_keys);
+        assert_eq!(Dialect::Postgres.quote_table("qa.Odd.Name"), "\"qa\".\"Odd.Name\"");
     }
 }

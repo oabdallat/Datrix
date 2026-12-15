@@ -303,7 +303,8 @@ impl Connection for RedisConn {
         let keyspace: String = redis::cmd("INFO").arg("keyspace").query(&mut self.c).unwrap_or_default();
         for i in 0..count.max(self.db + 1) {
             let keys = keyspace.lines().find_map(|l| l.strip_prefix(&format!("db{i}:keys="))).and_then(|r| r.split(',').next()).unwrap_or("0");
-            let detail = if i == self.db { format!("current · {keys} keys") } else { format!("{keys} keys") };
+            let keys = format!("{keys} {}", if keys == "1" { "key" } else { "keys" });
+            let detail = if i == self.db { format!("current · {keys}") } else { keys };
             out.push(DbObject::new("database", "", &format!("db{i}"), &detail, ""));
         }
         // Keys: SCAN pages until the cap, then TYPE and PTTL of all of them in one round trip.

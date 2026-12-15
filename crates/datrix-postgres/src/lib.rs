@@ -66,6 +66,10 @@ fn q(e: impl std::error::Error) -> Error {
 fn chain(e: &dyn std::error::Error) -> String {
     let mut m = e.to_string();
     let mut src = e.source();
+    if let Some(x) = src.filter(|_| m == "db error") {
+        m = x.to_string();
+        src = x.source();
+    }
     while let Some(x) = src {
         m.push_str(&format!(": {x}"));
         src = x.source();
@@ -92,6 +96,8 @@ fn convert(ty: Option<&Type>, s: Option<&str>) -> Value {
         Some(t) if *t == Type::FLOAT4 || *t == Type::FLOAT8 => {
             s.parse().map(Value::Float).unwrap_or_else(|_| Value::Text(s.into()))
         }
+        // The server writes t and f.
+        Some(t) if *t == Type::BOOL => Value::Text(if s == "t" { "true" } else { "false" }.into()),
         _ => Value::Text(s.into()),
     }
 }
@@ -305,6 +311,9 @@ mod tests {
                 .collect(),
         };
         let mut c = PostgresDriver.connect(&cfg).unwrap();
+        let e = c.execute("SELECT * FROM no_such_table", 1).unwrap_err().to_string();
+        assert!(e.starts_with("ERROR: relation"), "{e}");
+        assert_eq!(c.execute("SELECT 1 = 1, 1 = 2", 1).unwrap().rows[0], [Value::Text("true".into()), Value::Text("false".into())]);
         c.execute("DROP TABLE IF EXISTS t_dx; CREATE TABLE t_dx(id int primary key, n text)", 10).unwrap();
         assert_eq!(c.execute("INSERT INTO t_dx SELECT g, 'x'||g FROM generate_series(1,50) g", 10).unwrap().affected, Some(50));
         let rs = c.execute("SELECT * FROM t_dx ORDER BY id", 10).unwrap();
