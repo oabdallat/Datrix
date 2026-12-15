@@ -2,17 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::sessions::{SessionsMsg, blocking, with_conn};
-use datrix_core::Dialect;
 use iced::Task;
-
-/// Statement that opens a transaction, or None when the database starts one implicitly (Oracle, Db2).
-pub(crate) fn begin_sql(d: Dialect) -> Option<&'static str> {
-    match d {
-        Dialect::SqlServer => Some("BEGIN TRANSACTION"),
-        Dialect::Fetch => None,
-        _ => Some("BEGIN"),
-    }
-}
 
 impl App {
     /// Toolbar: manual (true) or automatic commit for a connection.

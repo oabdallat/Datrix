@@ -2,7 +2,6 @@
 
 use crate::app::{App, Msg};
 use crate::results::edits::EditsMsg;
-use crate::sessions::transactions::begin_sql;
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, dbtn, dialog, dinput, dlg_title};
@@ -58,9 +57,8 @@ impl App {
         let pks: Vec<String> =
             s.cols.get(table).into_iter().flatten().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
         let (d, table, rs) = (self.dialect(sess), table.clone(), rs.clone());
-        // A block of rows is all-or-nothing, unless the session already holds a manual transaction
-        // (the user's Commit/Rollback decides) or the database has no explicit BEGIN (Oracle, Db2).
-        let own_tx = if last > first && !s.manual { begin_sql(d) } else { None };
+        // A block of rows is all-or-nothing, unless the session already holds a manual transaction.
+        let own_tx = last > first && !s.manual;
         let conn = s.conn.clone();
         let count = last - first + 1;
         if let Some(t) = self.tab(id) {
@@ -68,24 +66,7 @@ impl App {
         }
         self.exec_one(id, conn, true, move |conn| {
             let pks: Vec<&str> = pks.iter().map(String::as_str).collect();
-            // A database without transactions (ClickHouse...) refuses BEGIN: then the rows go one by one.
-            let tx = own_tx.is_some_and(|b| conn.execute(b, 1).is_ok());
-            for row in first..=last {
-                if let Err(e) = delete_row::execute(conn, d, &table, &rs, &pks, row) {
-                    let kept = if tx {
-                        let _ = conn.execute("ROLLBACK", 1);
-                        "none were deleted".to_string()
-                    } else {
-                        format!("{} before it were deleted", row - first)
-                    };
-                    return Err(format!("{e} (row {}; {kept})", row + 1).into());
-                }
-            }
-            if tx && let Err(e) = conn.execute("COMMIT", 1) {
-                let _ = conn.execute("ROLLBACK", 1); // never leave the transaction open
-                return Err(format!("{e} (commit failed; none were deleted)").into());
-            }
-            Ok(())
+            delete_row::execute_rows(conn, d, &table, &rs, &pks, first..=last, own_tx)
         })
     }
 
