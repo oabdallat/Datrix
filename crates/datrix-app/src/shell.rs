@@ -52,9 +52,19 @@ impl App {
         .spacing(4)
         .align_y(Center);
         if let Some(s) = &sess {
+            t = t
+                .push(container(Space::new()).width(7).height(7).style(th::dot(true)))
+                .push(one_line(text(s.clone()).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 }))
+                .push(small(Ico::Refresh, "Refresh the schema", Msg::Sessions(SessionsMsg::RefreshConn(s.clone())), false))
+                .push(small(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(s.clone())), true));
+            if !self.console(s) {
+                t = t.push(small(Ico::Er, "ER diagram", Msg::Er(ErMsg::Show(s.clone())), false));
+            }
+            // Last, so that nothing moves when they come and go with the tab or a transaction opens.
             // ClickHouse and Redis have no transactions: Commit / Rollback / Manual would only fail there.
             if self.dialect(s) != Dialect::ClickHouse && self.caps(s).transactions {
                 t = t
+                    .push(div())
                     .push(tip(sbtn(Ico::Check, Tone::Ok, label("Commit"), pending.then(|| Msg::Sessions(SessionsMsg::Commit(s.clone()))), th::ghost), "Commit the open transaction"))
                     .push(tip(sbtn(Ico::Undo, Tone::Warn, label("Rollback"), pending.then(|| Msg::Sessions(SessionsMsg::Rollback(s.clone()))), th::ghost), "Roll back the open transaction"))
                     .push(tip(
@@ -67,14 +77,7 @@ impl App {
                 if pending {
                     t = t.push(text("Transaction open").size(11.5).style(th::t_warn));
                 }
-                t = t.push(div());
             }
-            t = t
-                .push(container(Space::new()).width(7).height(7).style(th::dot(true)))
-                .push(one_line(text(s.clone()).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 }))
-                .push(small(Ico::Refresh, "Refresh the schema", Msg::Sessions(SessionsMsg::RefreshConn(s.clone())), false))
-                .push(small(Ico::Er, "ER diagram", Msg::Er(ErMsg::Show(s.clone())), false))
-                .push(small(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(s.clone())), true));
         } else {
             t = t.push(text("Not connected").size(12).style(th::t_faint));
         }

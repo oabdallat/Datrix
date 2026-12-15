@@ -11,30 +11,30 @@ use datrix_store::{OsKeyring, Store};
 
 /// An app that saves into its own temporary folder, removed at the end. Only SQLite connections are saved in these
 /// tests: they have no password, so the real keyring is never touched.
-struct Saving {
-    app: App,
+pub(super) struct Saving {
+    pub(super) app: App,
     w: Window,
-    dir: std::path::PathBuf,
+    pub(super) dir: std::path::PathBuf,
 }
 
 impl Saving {
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("datrix-app-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         Self { app: App::with_store(Ok(Self::store(&dir))), w: Window::open(), dir }
     }
 
-    fn store(dir: &std::path::Path) -> Store {
+    pub(super) fn store(dir: &std::path::Path) -> Store {
         Store::new(dir.join("c.json"), OsKeyring)
     }
 
     /// Handles the message and draws the result.
-    fn send(&mut self, msg: Msg) {
+    pub(super) fn send(&mut self, msg: Msg) {
         let ops = send(&mut self.app, msg);
         self.w.frames(&mut self.app, 0.0, ops);
     }
 
-    fn form(&mut self, msg: C) {
+    pub(super) fn form(&mut self, msg: C) {
         self.send(Msg::Connections(msg));
     }
 }

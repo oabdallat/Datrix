@@ -1,5 +1,6 @@
 //! What one tab holds: its SQL, its rows, the selection and the edits staged on them.
 
+use crate::results::edits::Staged;
 use crate::results::{TableView, grid};
 use datrix_application::commands::import_csv;
 use datrix_core::{ResultSet, Value};
@@ -95,6 +96,8 @@ pub(crate) struct Tab {
     pub(crate) count_gen: u32,
     /// What the last write did, for the status line ("3 rows deleted"); the generic message is used when empty.
     pub(crate) changed: Option<String>,
+    /// The same, kept until the rows are read again, so that the row count does not replace it.
+    pub(crate) said: Option<String>,
     /// Find-in-results text; Enter jumps to the next cell containing it.
     pub(crate) find: String,
     /// Statements of a running script still to go, and (done, total).
@@ -155,6 +158,35 @@ impl Tab {
         self.confirm_delete = false; // the armed "click again" was about the old rows
         self.scroll_y = self.scroll_y.min((rows.rows.len() as f32 * grid::ROW_H - self.view_h).max(0.0));
         self.result = Some(Ok(Arc::new(rows)));
+    }
+
+    /// Cells that are written now: shown as loaded, no longer staged.
+    pub(crate) fn show_written(&mut self, cells: Vec<Staged>) {
+        for (r, c, new) in cells {
+            if let Some(Ok(rs)) = self.result.as_mut()
+                && let Some(cell) = Arc::make_mut(rs).rows.get_mut(r).and_then(|row| row.get_mut(c))
+            {
+                *cell = match (&*cell, &new) {
+                    (_, None) => Value::Null,
+                    (Value::Int(_), Some(s)) if s.parse::<i64>().is_ok_and(|n| n.to_string() == *s) => Value::Int(s.parse().unwrap_or_default()),
+                    (_, Some(s)) => Value::Text(s.clone()),
+                };
+            }
+            // Not when it was changed again meanwhile.
+            if self.pending.get(&(r, c)) == Some(&new) {
+                self.pending.remove(&(r, c));
+            }
+        }
+    }
+
+    /// What the status bar says about the tab when it comes to the front.
+    pub(crate) fn state(&self) -> String {
+        match &self.result {
+            _ if self.running => "Running...".into(),
+            Some(Ok(rs)) if !rs.columns.is_empty() => format!("{} row(s) \u{b7} {} ms", rs.rows.len(), rs.elapsed_ms),
+            Some(Err(_)) => "Error".into(),
+            _ => "Ready".into(),
+        }
     }
 
     /// Text of a cell as loaded (NULL shows as empty).

@@ -6,11 +6,12 @@ use crate::drivers::DriversMsg;
 use crate::icons::{Ico, Tone, icon, spinner};
 use crate::menu::{MenuMsg, Target};
 use crate::settings::SettingsMsg;
+use crate::sessions::Session;
 use crate::sidebar::folders::FOLDER_INPUT;
 use crate::sidebar::{Drag, SidebarMsg, tree};
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, btn, input, meta, monogram, section, small};
+use crate::widgets::{El, btn, input, meta, monogram, section, small, name_tip};
 use datrix_core::ConnectionConfig;
 use iced::widget::text::{self};
 use iced::widget::{Column, Space, button, column, container, mouse_area, row, scrollable};
@@ -86,7 +87,7 @@ impl App {
         } else {
             // A filter flattens the tree: every matching connection and the matching tables of live ones.
             let needle = self.sidebar.filter.trim().to_lowercase();
-            for c in self.saved.iter().filter(|c| c.name.to_lowercase().contains(&needle) || self.session(&c.name).is_some_and(|s| tree::user_tables(&s.tables, &s.objects).any(|t| t.name.to_lowercase().contains(&needle)))) {
+            for c in self.saved.iter().filter(|c| c.name.to_lowercase().contains(&needle) || self.found_in(&c.name, &needle)) {
                 col = self.conn_row(col, c, 0, active_sess);
             }
         }
@@ -140,18 +141,28 @@ impl App {
             .into()
     }
 
+    /// The sidebar filter matches something in an open database of this connection.
+    fn found_in(&self, conn: &str, needle: &str) -> bool {
+        let of = |s: &Session| s.name == conn || s.name.strip_prefix(conn).is_some_and(|r| r.starts_with(" / "));
+        self.sessions.iter().any(|s| of(s) && self.filter_hits(s, needle))
+    }
+
     /// A connection row and, when it is live and unfolded, its schema tree.
     fn conn_row<'a>(&'a self, mut col: Column<'a, Msg>, c: &'a ConnectionConfig, depth: u8, active_sess: Option<&str>) -> Column<'a, Msg> {
         let connected = self.session(&c.name);
         let is_active = active_sess == Some(c.name.as_str());
-        let shut = self.sidebar.shut_conns.contains(&c.name);
+        let needle = self.sidebar.filter.trim().to_lowercase();
+        let found = self.found_in(&c.name, &needle);
+        let shut = self.sidebar.shut_conns.contains(&c.name) && !found;
+        let count = |s: &Session| if found { tree::hits(&s.tables, &s.objects, self.sidebar.show_system, &needle) } else { tree::summary(&s.tables, &s.objects, self.sidebar.show_system).0 };
         let body = trow(
             8.0 + f32::from(depth) * 14.0,
             connected.is_some().then_some(!shut),
             monogram(&self.pick(c), connected.is_some()), // a catalog JDBC or ODBC connection shows its database's logo
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
-            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(tree::summary(&s.tables, &s.objects, self.sidebar.show_system).0.to_string())) },
+            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(count(s).to_string())) },
         );
+        let body = name_tip(body, &c.name, self.sidebar.width - f32::from(depth) * 14.0 - 100.0);
         col = col.push(self.rowbox(format!("c:{}", c.name), Target::Conn(c.name.clone()), body, is_active, false));
         if let Some(s) = connected.filter(|_| !shut) {
             col = self.session_rows(col, s, &c.name, depth, false);

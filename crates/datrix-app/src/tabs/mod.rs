@@ -34,8 +34,8 @@ impl App {
     pub(crate) fn update_tabs(&mut self, msg: TabsMsg) -> Task<Msg> {
         match msg {
             // A page drawn over the tabs goes first.
-            TabsMsg::CloseActive if self.er.is_some() => self.update(Msg::Er(ErMsg::Close)),
             TabsMsg::CloseActive if self.drivers.open => self.update(Msg::Drivers(DriversMsg::Close)),
+            TabsMsg::CloseActive if self.er.is_some() => self.update(Msg::Er(ErMsg::Close)),
             TabsMsg::CloseActive => {
                 let id = self.active;
                 self.update(Msg::Tabs(TabsMsg::CloseTab(id)))
@@ -161,6 +161,7 @@ impl App {
             browse: Browse::default(),
             count_gen: 0,
             changed: None,
+            said: None,
             queue: Default::default(),
             script: None,
         });

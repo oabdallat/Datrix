@@ -24,6 +24,14 @@ struct Spec<'a> {
 }
 
 impl Spec<'_> {
+    /// Height of the General page, which the other pages keep so that the dialog does not jump.
+    fn height(&self, f: &Form) -> f32 {
+        let fields = self.fields.iter().filter(|s| !is_toggle(s) && !self.advanced(s)).count();
+        // Name and folder; host and port share a row, but there is a URL below.
+        let rows = 2 + fields + usize::from(self.preset.is_some()) + usize::from(f.original.is_some() && self.provider.is_some_and(|p| p.id != "sqlite"));
+        rows as f32 * 39.0
+    }
+
     fn has(&self, key: &str) -> bool {
         self.fields.iter().any(|s| s.key == key)
     }
@@ -60,13 +68,18 @@ fn frow<'a>(name: &str, field: El<'a>) -> El<'a> {
     row![container(text(name.to_string()).size(12).style(th::t_dim)).width(96).align_x(iced::alignment::Horizontal::Right), field].spacing(14).align_y(Center).into()
 }
 
+/// Enter in a text box does what the main button does.
+fn submit(f: &Form) -> Msg {
+    Msg::Connections(if f.original.is_some() { ConnectionsMsg::FormSave } else { ConnectionsMsg::FormSaveConnect })
+}
+
 fn hint<'a>(s: &'static str) -> El<'a> {
     text(s).size(11.5).style(th::t_faint).into()
 }
 
 fn field_input<'a>(f: &Form, key: &'static str, kind: FieldKind) -> El<'a> {
     let val = f.values.get(key).cloned().unwrap_or_default();
-    let inp = dinput("", &val).secure(kind == FieldKind::Password).on_input(move |v| Msg::Connections(ConnectionsMsg::FormField(key.to_string(), v))).width(Fill);
+    let inp = dinput("", &val).secure(kind == FieldKind::Password).on_input(move |v| Msg::Connections(ConnectionsMsg::FormField(key.to_string(), v))).on_submit(submit(f)).width(Fill);
     if kind == FieldKind::File { row![inp, dbtn("Browse", Some(Msg::Connections(ConnectionsMsg::Browse(key.to_string()))), th::subtle)].spacing(6).into() } else { inp.into() }
 }
 
@@ -131,6 +144,7 @@ impl App {
             }
             _ => self.general_fields(f, &spec),
         };
+        col = Column::new().spacing(10).push(row![col.width(Fill), Space::new().height(spec.height(f))]);
         // Test result and the install prompt sit under the fields, indented to the field column.
         let indent = |e: El<'a>| -> El<'a> { container(e).padding(Padding { top: 4.0, right: 0.0, bottom: 0.0, left: 110.0 }).into() };
         if !spec.installed {
@@ -167,7 +181,7 @@ impl App {
         head
             .push(monogram(spec.provider.map_or(f.driver.as_str(), |p| p.id), false))
             .push(text(format!("{} connection", self.driver_name(f, spec))).size(13).font(th::semibold()))
-            .push(text(if f.original.is_some() { "Editing" } else if spec.provider.is_some() { "Step 3 of 3" } else { "Step 2 of 2" }).size(11.5).style(th::t_faint))
+            .push(text(if f.original.is_some() { "Editing" } else if providers::several(&spec.pick) { "Step 3 of 3" } else { "Step 2 of 2" }).size(11.5).style(th::t_faint))
             .push(Space::new().width(Fill))
             .push(small(Ico::Close, "Close \u{b7} Esc", Msg::Connections(ConnectionsMsg::FormCancel), false))
     }
@@ -190,7 +204,7 @@ impl App {
         let server = spec.server();
         let mut col = Column::new()
             .spacing(10)
-            .push(frow("Name", dinput("e.g. Production DB", &f.name).id(CONN_NAME).on_input(|s| Msg::Connections(ConnectionsMsg::FormName(s))).width(Fill).into()))
+            .push(frow("Name", dinput("e.g. Production DB", &f.name).id(CONN_NAME).on_input(|s| Msg::Connections(ConnectionsMsg::FormName(s))).on_submit(submit(f)).width(Fill).into()))
             .push(frow("Folder", pick(folders, FolderOpt(f.folder.clone()), |v| Msg::Connections(ConnectionsMsg::FormFolder(v)))))
             .push(th::hline());
         if let Some(p) = spec.provider.filter(|p| p.id != "sqlite" && f.original.is_some()) {
@@ -205,8 +219,8 @@ impl App {
             col = col.push(frow(
                 spec.label("host"),
                 row![
-                    dinput("", &host).on_input(|v| Msg::Connections(ConnectionsMsg::FormField("host".into(), v))).width(Fill),
-                    container(dinput("", &port).font(th::mono()).on_input(|v| Msg::Connections(ConnectionsMsg::FormField("port".into(), v)))).width(80),
+                    dinput("", &host).on_input(|v| Msg::Connections(ConnectionsMsg::FormField("host".into(), v))).on_submit(submit(f)).width(Fill),
+                    container(dinput("", &port).font(th::mono()).on_input(|v| Msg::Connections(ConnectionsMsg::FormField("port".into(), v))).on_submit(submit(f))).width(80),
                 ]
                 .spacing(8)
                 .into(),

@@ -84,7 +84,9 @@ impl App {
         t.import = None;
         match r {
             Ok((n, atomic)) => {
-                self.status = format!("Imported {n} rows{}", if atomic { "" } else { " (this driver has no transactions)" });
+                let said = format!("Imported {n} rows{}", if atomic { "" } else { " (this driver has no transactions)" });
+                t.said = Some(said.clone());
+                self.status = said;
                 self.rerun(id)
             }
             Err(e) => {

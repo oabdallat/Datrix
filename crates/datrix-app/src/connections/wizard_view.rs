@@ -1,7 +1,7 @@
 //! Views of the new-connection steps and the driver install prompts.
 
 use crate::app::{App, Msg};
-use crate::connections::{ConnectionsMsg, DriverKind, Form, providers};
+use crate::connections::{ConnectionsMsg, DriverKind, Form, Tile, chosen, providers};
 use crate::drivers::{DriversMsg, jdbc_preset};
 use crate::icons::logo;
 use crate::theme as th;
@@ -26,10 +26,10 @@ pub(super) const DRIVER_SEARCH: &str = "driver-search";
 
 impl App {
     /// The step-1 tiles after the search box and kind filter: (id, name, installed, status line).
-    pub(super) fn pick_shown(&self, f: &Form) -> Vec<(String, String, bool, String)> {
+    pub(super) fn pick_shown(&self, f: &Form) -> Vec<Tile> {
         let catalog = self.drivers.catalog.as_ref().and_then(|c| c.as_ref().ok());
         // (id, name, installed, status line): one tile per database; its drivers are chosen on the next step.
-        let mut opts: Vec<(String, String, bool, String)> = providers::PROVIDERS
+        let mut opts: Vec<Tile> = providers::PROVIDERS
             .iter()
             .map(|p| {
                 let ready = providers::visible(p, "").any(|v| !self.pick_missing(v.pick));
@@ -67,7 +67,7 @@ impl App {
     pub(super) fn pick_view<'a>(&'a self, f: &'a Form) -> El<'a> {
         let shown = self.pick_shown(f);
 
-        let tile = |o: &(String, String, bool, String)| -> El<'a> {
+        let tile = |o: &Tile| -> El<'a> {
             let on = f.ui.sel.as_deref() == Some(o.0.as_str());
             let big: El = match logo(&o.0, 20.0) {
                 Some(l) => container(l).center(32).style(th::mono_tile).into(),
@@ -122,8 +122,7 @@ impl App {
             text("Not listed? Use ODBC, or point Datrix at a JDBC jar.").size(11.5).style(th::t_faint),
             Space::new().width(Fill),
             dbtn("Cancel", Some(Msg::Connections(ConnectionsMsg::FormCancel)), th::subtle),
-            // With nothing picked, Continue (and Enter in the search box) takes the first match.
-            dbtn("Continue", (!shown.is_empty()).then_some(Msg::Connections(ConnectionsMsg::ContinueDriver)), th::primary),
+            dbtn("Continue", chosen(f, &shown).map(|_| Msg::Connections(ConnectionsMsg::ContinueDriver)), th::primary),
         ]
         .spacing(8)
         .align_y(Center);

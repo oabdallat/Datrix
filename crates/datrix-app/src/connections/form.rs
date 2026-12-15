@@ -43,6 +43,20 @@ impl App {
         Task::batch([iced::widget::operation::focus(CONN_NAME), self.ensure_catalog()])
     }
 
+    pub(super) fn duplicate_connection(&mut self, name: String) -> Task<Msg> {
+        let t = self.edit_connection(name.clone());
+        let free = std::iter::once(format!("{name} copy")).chain((2..).map(|n| format!("{name} copy {n}"))).find(|n| self.saved.iter().all(|c| c.name != *n));
+        if let Some(f) = self.form.as_mut().filter(|f| f.original.as_ref() == Some(&name)) {
+            f.original = None;
+            f.name = free.unwrap_or_default();
+            // There is no saved password to keep under the new name.
+            if f.pw_note.take().is_some() {
+                f.note = Some(Err(format!("The password of '{name}' could not be read: type it again.")));
+            }
+        }
+        t
+    }
+
     pub(super) fn delete_connection(&mut self, name: String) -> Task<Msg> {
         if let (Some(store), Some(cfg)) = (&self.store, self.saved.iter().find(|c| c.name == name)) {
             let fields = self.fields_for(&cfg.driver, &cfg.options);
@@ -58,11 +72,12 @@ impl App {
     }
 
     pub(super) fn form_field(&mut self, k: String, v: String) -> Task<Msg> {
+        let number = k == "ssh_port" || self.form.as_ref().is_some_and(|f| self.fields_for(&f.driver, &f.values).iter().any(|s| s.key == k && s.kind == FieldKind::Number));
         if let Some(f) = &mut self.form {
             if !v.is_empty() {
                 f.clear_pw = false; // typing a new password replaces the clear request
             }
-            f.values.insert(k, v);
+            f.values.insert(k, if number { v.chars().filter(char::is_ascii_digit).collect() } else { v });
         }
         Task::none()
     }
@@ -92,6 +107,9 @@ impl App {
 
     /// Tried first with the form still open: when it fails, what was typed is there to be corrected.
     pub(super) fn save_and_connect(&mut self) -> Task<Msg> {
+        if self.form.as_ref().is_none_or(|f| f.busy) {
+            return Task::none();
+        }
         let bad = self.form_config().and_then(|c| self.name_problem(&c.name));
         let t = if bad.is_some() { Task::none() } else { self.test_connection() };
         if let Some(f) = &mut self.form {

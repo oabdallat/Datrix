@@ -102,7 +102,7 @@ impl App {
             let v = &vals[k];
             let key = k.clone();
             let field = dinput("(default)", v).on_input(move |x| Msg::Edits(EditsMsg::InsertField(key.clone(), x))).on_submit(Msg::Edits(EditsMsg::DoInsert));
-            let meta = cols.and_then(|c| c.iter().find(|x| &x.name == k)).map(|x| format!("{}{}{}", x.data_type, if x.primary_key { " \u{b7} primary key" } else { "" }, if x.nullable { "" } else { " \u{b7} required" })).unwrap_or_default();
+            let meta = cols.and_then(|c| c.iter().find(|x| &x.name == k)).map(|x| format!("{}{}{}", x.data_type, if x.primary_key { " \u{b7} primary key" } else { "" }, if x.nullable { "" } else { " \u{b7} not null" })).unwrap_or_default();
             c = c.push(
                 column![
                     row![text(k.as_str()).size(12).font(th::medium()).style(th::t_dim), text(meta).size(10.5).font(th::mono()).style(th::t_faint)].spacing(8).align_y(Center),

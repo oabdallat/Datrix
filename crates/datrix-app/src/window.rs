@@ -2,6 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::connections::{ConnectionsMsg, Step};
+use crate::editor::view::EDITOR_ID;
 use crate::menu::MenuMsg;
 use crate::platform::{on_screen, set_big_icon};
 use crate::results::edits::EditsMsg;
@@ -140,6 +141,7 @@ impl App {
             }
             // Step 2 of the wizard has no text box: Enter (not F2) means Continue.
             WindowMsg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::Connections(ConnectionsMsg::ConfirmDriver)),
+            WindowMsg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Pick) => self.update(Msg::Connections(ConnectionsMsg::ContinueDriver)),
             WindowMsg::EnterKey => self.update(Msg::Edits(EditsMsg::EditKey)),
             // iced's own order is the whole window, also what is behind a dialog.
             WindowMsg::FocusNext(back) if self.form.is_some() || self.dialog_open() => iced_runtime::task::effect(iced_runtime::Action::widget(FocusIn::new(back))),
@@ -231,12 +233,19 @@ impl App {
         if let Some(t) = self.tab(id) {
             t.editing = None;
             t.inserting = None;
+            t.confirm_delete = false;
         }
         Task::none()
     }
 
     fn mouse_up(&mut self) -> Task<Msg> {
+        if self.sidebar.resize.is_some() {
+            self.save_ui(); // its new width
+        }
         (self.editor.split, self.sidebar.resize, self.results.col_drag) = (None, None, None);
+        if std::mem::take(&mut self.editor.refocus) {
+            return iced::widget::operation::focus(EDITOR_ID);
+        }
         let Some(d) = self.sidebar.drag.take() else { return Task::none() };
         let over = self.sidebar.hover.clone();
         if d.live {

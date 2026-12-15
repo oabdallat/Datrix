@@ -1,0 +1,182 @@
+//! Small things that were wrong in the full click-through (DTX-136).
+
+use super::dialogs::Saving;
+use super::{Window, browsing, rows, send};
+use crate::app::{App, Msg};
+use crate::connections::{ConnectionsMsg as C, Step};
+use crate::drivers::DriversMsg;
+use crate::editor::EditorMsg;
+use crate::er::ErMsg;
+use crate::menu::{MenuMsg, Target};
+use crate::results::ResultsMsg;
+use crate::results::edits::EditsMsg;
+use crate::results::transfer::TransferMsg;
+use crate::sidebar::SidebarMsg;
+use crate::tabs::TabsMsg;
+use crate::window::WindowMsg;
+use datrix_application::commands::import_csv;
+use iced::keyboard::{self, key::Named};
+use std::sync::Arc;
+
+fn edit(app: &mut App, r: usize, c: usize, text: &str) {
+    send(app, Msg::Results(ResultsMsg::SelectCell(r, c)));
+    send(app, Msg::Edits(EditsMsg::StartEdit));
+    send(app, Msg::Edits(EditsMsg::EditText(text.into())));
+    send(app, Msg::Edits(EditsMsg::SaveEdits));
+}
+
+#[test]
+fn an_edited_row_stays_where_it_is_without_a_single_key() {
+    let mut app = browsing(&["CREATE TABLE t(a INT, b INT, PRIMARY KEY(a, b)) WITHOUT ROWID", "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)"], "t");
+    edit(&mut app, 0, 0, "9");
+    assert_eq!(rows(&app), ["9", "2", "3"]);
+    assert!(app.active_tab().pending.is_empty() && app.status.contains("1 row changed"), "{}", app.status);
+    // The next edit finds the row by its new key.
+    edit(&mut app, 0, 1, "7");
+    assert!(app.active_tab().pending.is_empty(), "{}", app.status);
+    send(&mut app, Msg::Results(ResultsMsg::OpenTable("m".into(), "t".into())));
+    assert_eq!(rows(&app), ["2", "3", "9"]);
+}
+
+#[test]
+fn what_a_write_did_is_still_there_after_the_rows_are_read_again() {
+    let mut app = browsing(&["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)", "INSERT INTO t VALUES (1, 'x')"], "t");
+    edit(&mut app, 0, 1, "y");
+    assert!(app.status.contains("1 row changed"), "{}", app.status);
+    let parsed = import_csv::parse_for_table("id,a\n2,b\n3,c\n", &["id".into(), "a".into()]).unwrap();
+    let id = app.active;
+    send(&mut app, Msg::Transfer(TransferMsg::ImportParsed(id, Ok(Some(Arc::new(parsed))))));
+    send(&mut app, Msg::Transfer(TransferMsg::DoImport));
+    assert_eq!(rows(&app).len(), 3);
+    assert!(app.status.contains("Imported 2 rows"), "{}", app.status);
+    send(&mut app, Msg::Editor(EditorMsg::FetchMore));
+    edit(&mut app, 0, 1, "z");
+    assert!(!app.status.contains("Imported"), "{}", app.status);
+}
+
+#[test]
+fn the_status_bar_belongs_to_the_tab_on_screen() {
+    let mut app = browsing(&["CREATE TABLE t(a INT)", "INSERT INTO t VALUES (1), (2)"], "t");
+    let table = app.active;
+    app.add_tab("q".into(), "SELECT 1", Some("m".into()));
+    let query = app.active;
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert!(app.status.starts_with("1 row"), "{}", app.status);
+    send(&mut app, Msg::Tabs(TabsMsg::SelectTab(table)));
+    assert!(app.status.starts_with("2 row"), "{}", app.status);
+    send(&mut app, Msg::Tabs(TabsMsg::SelectTab(query)));
+    assert!(app.status.starts_with("1 row"), "{}", app.status);
+}
+
+#[test]
+fn escape_disarms_delete() {
+    let mut app = browsing(&["CREATE TABLE t(a INTEGER PRIMARY KEY)", "INSERT INTO t VALUES (1)"], "t");
+    send(&mut app, Msg::Results(ResultsMsg::SelectCell(0, 0)));
+    send(&mut app, Msg::Edits(EditsMsg::DeleteRow));
+    send(&mut app, Msg::Window(WindowMsg::Escape));
+    send(&mut app, Msg::Edits(EditsMsg::DeleteRow));
+    assert_eq!(rows(&app), ["1"]);
+}
+
+#[test]
+fn the_editor_keeps_the_focus() {
+    let mut app = browsing(&["CREATE TABLE t(a INT)"], "t");
+    app.add_tab("q".into(), "SELECT 1", Some("m".into()));
+    let mut w = Window::open();
+    let ops = send(&mut app, Msg::Tabs(TabsMsg::NewTab));
+    w.frames(&mut app, 0.0, ops);
+    assert!(app.editor.caret.is_some());
+    let key = keyboard::Key::Named(Named::Escape);
+    let escape = keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Escape),
+        location: keyboard::Location::Standard,
+        modifiers: Default::default(),
+        text: None,
+        repeat: false,
+    };
+    w.run(&mut app, vec![iced::Event::Keyboard(escape)], vec![]);
+    assert!(app.editor.caret.is_some(), "after Escape");
+    // A press outside takes it away; letting go of a divider gives it back.
+    for start in [Msg::Editor(EditorMsg::SplitStart), Msg::Sidebar(SidebarMsg::SideStart)] {
+        send(&mut app, start);
+        w.mouse = iced::Point::new(700.0, 600.0);
+        let press = iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left);
+        w.run(&mut app, vec![iced::Event::Mouse(press)], vec![]);
+        assert!(app.editor.caret.is_none());
+        let ops = send(&mut app, Msg::Window(WindowMsg::GlobalUp));
+        w.run(&mut app, vec![], ops);
+        assert!(app.editor.caret.is_some(), "after dragging a divider");
+    }
+}
+
+#[test]
+fn the_drivers_page_does_not_close_the_diagram() {
+    let mut app = browsing(&["CREATE TABLE t(a INT)"], "t");
+    send(&mut app, Msg::Er(ErMsg::Show("m".into())));
+    send(&mut app, Msg::Drivers(DriversMsg::Show));
+    assert!(app.drivers.open);
+    send(&mut app, Msg::Tabs(TabsMsg::CloseActive));
+    assert!(!app.drivers.open && app.er.is_some(), "Ctrl+W closes the page on top");
+    send(&mut app, Msg::Tabs(TabsMsg::CloseActive));
+    assert!(app.er.is_none() && !app.home);
+}
+
+#[test]
+fn the_wizard_waits_for_a_choice() {
+    let mut t = Saving::new("wizard");
+    let step = |t: &Saving| t.app.form.as_ref().unwrap().step;
+    t.form(C::NewConn);
+    t.form(C::ContinueDriver);
+    assert!(step(&t) == Step::Pick, "nothing is picked");
+    t.form(C::SelectDriver("postgres".into()));
+    t.send(Msg::Window(WindowMsg::EnterKey));
+    assert!(step(&t) == Step::Driver, "Enter continues");
+    t.form(C::FormBack);
+    t.form(C::PickDriver("redis".into()));
+    assert!(step(&t) == Step::Fields, "there is only one way to reach Redis");
+    t.form(C::FormField("port".into(), "63x79".into()));
+    t.form(C::FormField("host".into(), "h0st".into()));
+    let f = t.app.form.as_mut().unwrap();
+    assert_eq!((f.values["port"].as_str(), f.values["host"].as_str()), ("6379", "h0st"));
+    f.note = Some(Err("old".into()));
+    t.form(C::FormName("n".into()));
+    assert!(t.app.form.as_ref().unwrap().note.is_none(), "the old error goes");
+    t.form(C::FormBack);
+    assert!(step(&t) == Step::Pick);
+}
+
+#[test]
+fn a_connection_is_duplicated_and_moved_from_its_menu() {
+    let mut t = Saving::new("duplicate");
+    t.form(C::NewConn);
+    t.form(C::PickDriver("sqlite".into()));
+    t.form(C::FormField("path".into(), "/tmp/x.db".into()));
+    t.form(C::FormName("a".into()));
+    t.form(C::FormSave);
+    for name in ["a copy", "a copy 2"] {
+        t.form(C::DuplicateConn("a".into()));
+        assert_eq!(t.app.form.as_ref().unwrap().name, name);
+        t.form(C::FormSave);
+    }
+    t.send(Msg::Sidebar(SidebarMsg::NewFolder(String::new())));
+    t.send(Msg::Sidebar(SidebarMsg::FolderName("work".into())));
+    t.send(Msg::Sidebar(SidebarMsg::FolderOk));
+    t.send(Msg::Menu(MenuMsg::Open(Target::Conn("a copy".into()))));
+    t.send(Msg::Sidebar(SidebarMsg::MoveConn("a copy".into(), "work".into())));
+    let store = Saving::store(&t.dir);
+    let saved = store.list().unwrap();
+    assert_eq!(saved.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a", "a copy", "a copy 2"]);
+    assert!(saved.iter().all(|c| c.options["path"] == "/tmp/x.db"));
+    assert_eq!((store.layout().unwrap().folder_of("a copy"), store.layout().unwrap().folder_of("a")), ("work", ""));
+}
+
+#[test]
+fn the_sidebar_width_is_remembered() {
+    let mut t = Saving::new("width");
+    t.send(Msg::Sidebar(SidebarMsg::SideStart));
+    t.app.sidebar.width = 333.0;
+    t.send(Msg::Window(WindowMsg::GlobalUp));
+    assert_eq!(App::with_store(Ok(Saving::store(&t.dir))).sidebar.width, 333.0);
+}

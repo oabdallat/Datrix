@@ -10,7 +10,7 @@ use crate::sidebar::view::{tree_row, trow};
 use crate::sidebar::{SidebarMsg, tree};
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, meta};
+use crate::widgets::{El, meta, name_tip};
 use datrix_core::{ColumnInfo, DbObject, TableInfo};
 use iced::mouse::Interaction;
 use iced::widget::text::{self};
@@ -138,25 +138,26 @@ fn indent(depth: u8) -> f32 {
 }
 
 impl App {
+    /// Something in this session's tree matches the sidebar filter.
+    pub(super) fn filter_hits(&self, s: &Session, needle: &str) -> bool {
+        !needle.is_empty() && tree::hits(&s.tables, &s.objects, self.sidebar.show_system, needle) > 0
+    }
+
     /// Rows of one session's tree. `base` is the saved connection's name, `extra` indents a tree
     /// nested under a database row, and `body` leaves out the Databases list.
     pub(super) fn session_rows<'a>(&'a self, mut col: Column<'a, Msg>, s: &'a Session, base: &str, extra: u8, body: bool) -> Column<'a, Msg> {
+        // A connection found by its own name shows its tree as it is.
         let needle = self.sidebar.filter.trim().to_lowercase();
+        let needle = if self.filter_hits(s, &needle) { needle.as_str() } else { "" };
         let sizes = Sizes::new(&s.objects);
-        for r in tree::rows(&s.tables, &s.objects, &s.nodes, !body, self.sidebar.show_system) {
+        for r in tree::rows(&s.tables, &s.objects, &s.nodes, !body, self.sidebar.show_system, needle) {
             col = match r {
                 tree::Row::Group { key, kind, label, count, depth, open } => col.push(self.group_row(s, key, kind, label, count, open, indent(depth + extra))),
                 tree::Row::Item { idx, depth } if s.objects[idx].kind == "database" => self.database_rows(col, s, idx, base, depth, extra),
                 tree::Row::Item { idx, depth } => col.push(self.object_row(s, idx, None, indent(depth + extra))),
                 // An object row shown under its own label (its name inside its `:` folder).
                 tree::Row::Key { idx, depth, label } => col.push(self.object_row(s, idx, Some(label), indent(depth + extra))),
-                tree::Row::Table { idx, depth } => {
-                    let t = &s.tables[idx];
-                    if !needle.is_empty() && !t.name.to_lowercase().contains(&needle) {
-                        continue;
-                    }
-                    self.table_rows(col, s, t, &sizes, indent(depth + extra))
-                }
+                tree::Row::Table { idx, depth } => self.table_rows(col, s, &s.tables[idx], &sizes, indent(depth + extra)),
             };
         }
         col
@@ -198,7 +199,12 @@ impl App {
         let cur = o.detail.contains("current");
         let derived = format!("{base} / {}", o.name);
         let nested = if cur { Some(s) } else { self.session(&derived) };
-        let unfolded = if cur { s.nodes.contains(&format!("d:{}", o.name)) } else { nested.is_some() && !self.sidebar.shut_conns.contains(&derived) };
+        let needle = self.sidebar.filter.trim().to_lowercase();
+        let hit = nested.is_some_and(|n| self.filter_hits(n, &needle));
+        if !needle.is_empty() && !hit && self.filter_hits(s, &needle) {
+            return col; // the match is in another database
+        }
+        let unfolded = hit || if cur { s.nodes.contains(&format!("d:{}", o.name)) } else { nested.is_some() && !self.sidebar.shut_conns.contains(&derived) };
         let b = trow(
             indent(depth + extra),
             Some(unfolded),
@@ -220,6 +226,7 @@ impl App {
         let o = &s.objects[idx];
         let key = format!("o:{}/{idx}", s.name);
         let name = label.unwrap_or_else(|| o.name.clone());
+        let full = name.clone();
         // The name comes first, as for tables: the detail drops its leading parts ("string · 42m" ->
         // "42m"), then goes, when it would not fit beside the name.
         let avail = self.sidebar.width - ind - 80.0;
@@ -233,6 +240,7 @@ impl App {
             text(name).size(12.5).wrapping(text::Wrapping::None).into(),
             (!detail.is_empty()).then(|| meta(detail)),
         );
+        let b = name_tip(b, &full, avail + 30.0);
         let active = self.sidebar.picked.as_deref() == Some(key.as_str());
         let menu = if o.kind == "key" { Target::Key(s.name.clone(), o.name.clone()) } else { Target::Object(s.name.clone(), o.clone()) };
         self.tree_item(key, b, active, menu).on_press(Msg::Objects(ObjectsMsg::OpenObject(s.name.clone(), idx))).interaction(Interaction::Pointer).into()
@@ -250,6 +258,7 @@ impl App {
             text(label.to_string()).size(12.5).wrapping(text::Wrapping::None).into(),
             sizes.bar(&t.name, label.chars().count(), self.sidebar.width - ind - 80.0),
         );
+        let b = name_tip(b, label, self.sidebar.width - ind - 50.0);
         let key = format!("t:{}/{}", s.name, t.name);
         let active = self.sidebar.picked.as_deref() == Some(key.as_str());
         col = col.push(

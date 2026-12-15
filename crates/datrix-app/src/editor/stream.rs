@@ -70,6 +70,7 @@ impl App {
         t.stop = None;
         t.hold = cancelled || r.is_err();
         let lost_tx = std::mem::take(&mut t.lost_tx);
+        let said = t.said.take();
         let start = match std::mem::take(&mut t.load) {
             Load::Fresh => None,
             Load::Append(start) => Some(start),
@@ -82,7 +83,7 @@ impl App {
                     Ok(_) => None,
                 };
                 if let Some(why) = kept {
-                    self.status = why;
+                    self.status = said.map_or(why.clone(), |s| format!("{s} \u{b7} {why}"));
                     return Task::none();
                 }
                 t.swap_rows(rows, keep_selection);
@@ -96,6 +97,9 @@ impl App {
                 Task::none()
             }
         };
+        if let Some(s) = said {
+            self.status = format!("{s} \u{b7} {}", self.status);
+        }
         if cancelled && lost_tx {
             self.status.push_str(" \u{b7} the open transaction was rolled back");
         }

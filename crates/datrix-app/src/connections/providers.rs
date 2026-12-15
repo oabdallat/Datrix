@@ -98,6 +98,11 @@ pub fn visible<'a>(p: &'a Provider, cur_pick: &'a str) -> impl Iterator<Item = &
     p.variants.iter().filter(move |v| v.pick == cur_pick || v.pick.strip_prefix("odbc:").is_none_or(|id| odbc_driver(id).is_some()))
 }
 
+/// There is a choice of drivers for the database of this pick, so the wizard asks.
+pub fn several(pick: &str) -> bool {
+    provider_of(pick).is_some_and(|p| visible(p, pick).count() > 1)
+}
+
 /// Driver id of a pick, plus the option that selects its preset: `jdbc:oracle` is the generic JDBC plugin
 /// with `jdbc_driver=oracle`, `odbc:sqlserver` the ODBC plugin with `odbc_provider=sqlserver`.
 pub fn split_pick(pick: &str) -> (String, Option<(&'static str, String)>) {

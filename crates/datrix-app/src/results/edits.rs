@@ -7,9 +7,8 @@ use datrix_application::commands::edit_cell::EditCell;
 use datrix_application::commands::transaction::{self, Failed};
 use datrix_application::commands::{edit_cell, insert_row};
 use datrix_application::queries::data_tools;
-use datrix_core::{Connection, Value};
+use datrix_core::Connection;
 use iced::Task;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 /// A staged cell edit: row, column, new value (`None` = NULL).
@@ -26,8 +25,9 @@ pub(crate) enum EditsMsg {
     DiscardEdits,
     EditText(String),
     Apply(bool),
-    /// A write finished: (tab, clear the selection, why it failed and the cell edits that are written nevertheless).
-    Applied(u64, bool, Result<(), (String, Vec<Staged>)>),
+    /// A write finished: (tab, clear the selection, the cell edits it wrote; or why it failed and the ones that are
+    /// written nevertheless).
+    Applied(u64, bool, Result<Vec<Staged>, (String, Vec<Staged>)>),
     StartInsert,
     CancelInsert,
     InsertField(String, String),
@@ -194,40 +194,41 @@ impl App {
         Task::none()
     }
 
-    fn applied(&mut self, id: u64, clear: bool, r: Result<(), (String, Vec<Staged>)>) -> Task<Msg> {
+    fn applied(&mut self, id: u64, clear: bool, r: Result<Vec<Staged>, (String, Vec<Staged>)>) -> Task<Msg> {
         match r {
-            Ok(()) => {
+            Ok(written) => {
                 let Some(t) = self.tab(id) else { return Task::none() };
-                let n = t.pending.len();
+                let n = written.len();
                 t.confirm_delete = false;
                 t.inserting = None;
                 t.insert_error = None;
-                t.editing = None;
-                t.pending.clear();
                 if clear {
                     t.selected = None;
                 }
-                let done = t.changed.take();
-                self.status = match done {
+                let said = match t.changed.take() {
                     Some(m) => m,
                     None if n > 1 => format!("{n} cells changed"),
                     None => "1 row changed".into(),
                 };
+                if n > 0 && t.table.is_some() && !t.browse.keyed {
+                    // Without a key to sort by the database may hand out a changed row last, or not on this page at all.
+                    // shortcut: what a trigger or the column's type made of the value shows after the next refresh; read
+                    // the written rows back by their key if that confuses.
+                    t.show_written(written);
+                    self.status = said;
+                    return Task::none();
+                }
+                t.editing = None;
+                t.pending.clear();
+                t.said = Some(said.clone());
+                self.status = said;
                 self.rerun(id)
             }
             Err((e, written)) => {
                 if let Some(t) = self.tab(id) {
                     t.changed = None;
                     t.insert_error = t.inserting.is_some().then(|| e.clone());
-                    // Written and not undone: shown as loaded, no longer staged.
-                    for (r, c, new) in written {
-                        if let Some(Ok(rs)) = t.result.as_mut()
-                            && let Some(cell) = Arc::make_mut(rs).rows.get_mut(r).and_then(|row| row.get_mut(c))
-                        {
-                            *cell = new.map_or(Value::Null, Value::Text);
-                        }
-                        t.pending.remove(&(r, c));
-                    }
+                    t.show_written(written); // and not undone
                 }
                 self.status = format!("Change failed: {e}");
                 Task::none()
@@ -325,7 +326,7 @@ impl App {
                     Ok(f(g.as_mut(), in_tx))
                 });
                 match run.await {
-                    Ok(Ok(())) => Ok(()),
+                    Ok(Ok(())) => Ok(cells),
                     Ok(Err(e)) => Err((e.error, cells.into_iter().take(e.kept).collect())),
                     Err(e) => Err((e, vec![])),
                 }

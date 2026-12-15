@@ -25,6 +25,8 @@ pub(crate) enum ConnectionsMsg {
     NewConnIn(String),
     FormFolder(FolderOpt),
     EditConn(String),
+    /// The form of a new connection, filled in like this one.
+    DuplicateConn(String),
     DeleteConn(String),
     FormName(String),
     PickDriver(String),
@@ -45,6 +47,9 @@ pub(crate) enum ConnectionsMsg {
     Browse(String),
     BrowseCancelled,
 }
+
+/// A database of step 1: (id, name, installed, status line).
+type Tile = (String, String, bool, String);
 
 const CONN_NAME: &str = "conn-name";
 
@@ -129,8 +134,20 @@ impl std::fmt::Display for FolderOpt {
     }
 }
 
+/// The tile Continue takes: the picked one if the search still shows it, else the first match of what was typed.
+fn chosen(f: &Form, shown: &[Tile]) -> Option<String> {
+    let first = shown.first().filter(|_| !f.ui.search.trim().is_empty());
+    shown.iter().find(|o| f.ui.sel.as_ref() == Some(&o.0)).or(first).map(|o| o.0.clone())
+}
+
 impl App {
     pub(crate) fn update_connections(&mut self, msg: ConnectionsMsg) -> Task<Msg> {
+        // An error (or a success) was about the values before this change.
+        if matches!(msg, ConnectionsMsg::FormName(_) | ConnectionsMsg::FormField(..) | ConnectionsMsg::FormToggle(..) | ConnectionsMsg::FormSsh(_))
+            && let Some(f) = &mut self.form
+        {
+            f.note = None;
+        }
         match msg {
             ConnectionsMsg::FormTab(t) => {
                 if let Some(f) = &mut self.form {
@@ -151,11 +168,7 @@ impl App {
                 Task::none()
             }
             ConnectionsMsg::SelectDriver(id) => self.select_driver(id),
-            // The picked tile if the search still shows it, else the first match.
-            ConnectionsMsg::ContinueDriver => match self.form.as_ref().and_then(|f| {
-                let shown = self.pick_shown(f);
-                f.ui.sel.clone().filter(|s| shown.iter().any(|o| &o.0 == s)).or_else(|| shown.into_iter().next().map(|o| o.0))
-            }) {
+            ConnectionsMsg::ContinueDriver => match self.form.as_ref().and_then(|f| chosen(f, &self.pick_shown(f))) {
                 Some(id) => self.update(Msg::Connections(ConnectionsMsg::PickDriver(id))),
                 None => Task::none(),
             },
@@ -175,6 +188,7 @@ impl App {
                 Task::none()
             }
             ConnectionsMsg::EditConn(name) => self.edit_connection(name),
+            ConnectionsMsg::DuplicateConn(name) => self.duplicate_connection(name),
             ConnectionsMsg::DeleteConn(name) => self.delete_connection(name),
             ConnectionsMsg::FormName(n) => {
                 if let Some(f) = &mut self.form {

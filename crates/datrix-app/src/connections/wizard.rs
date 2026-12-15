@@ -42,7 +42,6 @@ impl App {
     }
 
     pub(super) fn pick_driver(&mut self, id: String) -> Task<Msg> {
-        let several = providers::PROVIDERS.iter().any(|p| p.id == id);
         let id = providers::default_pick(&id);
         let (driver, defaults) = self.pick_defaults(&id);
         let missing = self.driver_missing(&driver, &defaults);
@@ -50,7 +49,7 @@ impl App {
             f.driver = driver;
             f.note = None;
             f.values = defaults;
-            f.step = if several { Step::Driver } else { Step::Fields };
+            f.step = if providers::several(&id) { Step::Driver } else { Step::Fields };
             f.need_install = false;
             f.after = None;
         }
@@ -97,8 +96,7 @@ impl App {
     pub(super) fn form_back(&mut self) -> Task<Msg> {
         if let Some(f) = &mut self.form {
             let pick = providers::pick_of(&f.driver, &f.values);
-            let several = providers::provider_of(&pick).is_some();
-            f.step = if f.step == Step::Fields && several { Step::Driver } else { Step::Pick };
+            f.step = if f.step == Step::Fields && providers::several(&pick) { Step::Driver } else { Step::Pick };
             f.note = None;
             f.need_install = false;
             f.after = None;

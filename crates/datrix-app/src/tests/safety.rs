@@ -120,7 +120,7 @@ fn a_stopped_connection_works_again_without_its_transaction() {
 
 #[test]
 fn a_busy_connection_takes_no_second_statement() {
-    let mut app = mortal("DELETE FROM t");
+    let mut app = mortal("DELETE FROM t WHERE a > 0");
     let first = app.active;
     let sleeping = app.update(Msg::Editor(EditorMsg::RunConfirmed(first, "sleep".into())));
     for msg in [EditorMsg::Run, EditorMsg::RunScript] {
@@ -128,7 +128,7 @@ fn a_busy_connection_takes_no_second_statement() {
         assert!(app.status.contains("still running"), "{}", app.status);
     }
     // From another tab of the same connection neither.
-    app.add_tab("other".into(), "DELETE FROM t", Some("m".into()));
+    app.add_tab("other".into(), "DELETE FROM t WHERE a > 0", Some("m".into()));
     send(&mut app, Msg::Editor(EditorMsg::Run));
     assert!(app.status.contains("still running") && !app.active_tab().running, "{}", app.status);
     send(&mut app, Msg::Tabs(TabsMsg::SelectTab(first)));

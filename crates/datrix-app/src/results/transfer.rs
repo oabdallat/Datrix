@@ -86,7 +86,7 @@ impl App {
             _ => Ok(shown),
         };
         let table = t.table.clone().unwrap_or_else(|| "results".to_string());
-        self.save_rows(fmt, table, "results".into(), d, source)
+        self.save_rows(fmt, table.clone(), table, d, source)
     }
 
     /// Asks where, then writes rows to a file: a loaded result, or every row of a table view (read only after the

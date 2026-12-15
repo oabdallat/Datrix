@@ -22,6 +22,8 @@ pub(crate) enum SidebarMsg {
     ClickTable(String, String),
     ToggleSystem,
     SideStart,
+    /// Put a connection into a folder ("" = top level).
+    MoveConn(String, String),
     ToggleNode(String, String),
     ToggleTable(String, String),
     NewFolder(String),
@@ -67,11 +69,15 @@ pub(crate) struct State {
     pub(crate) show_system: bool,
 }
 
+fn place_label(folder: &str) -> String {
+    if folder.is_empty() { "the top level".to_string() } else { format!("'{folder}'") }
+}
+
 impl State {
-    pub(crate) fn new(layout: Layout) -> Self {
+    pub(crate) fn new(layout: Layout, width: Option<f32>) -> Self {
         Self {
             filter: String::new(),
-            width: SIDEBAR_W,
+            width: width.unwrap_or(SIDEBAR_W).clamp(SIDEBAR_MIN, SIDEBAR_MAX),
             resize: None,
             hover: None,
             drag: None,
@@ -120,6 +126,7 @@ impl App {
             SidebarMsg::SideStart => {
                 self.window.cursor = cursor_now();
                 self.sidebar.resize = Some((self.window.cursor.x, self.sidebar.width));
+                self.editor.refocus = self.editor.caret.is_some();
                 Task::none()
             }
             SidebarMsg::ToggleNode(sess, key) => {
@@ -128,6 +135,10 @@ impl App {
                 {
                     s.nodes.insert(key);
                 }
+                Task::none()
+            }
+            SidebarMsg::MoveConn(name, folder) => {
+                self.move_conn(&name, &folder);
                 Task::none()
             }
             SidebarMsg::ToggleTable(sess, table) => self.toggle_table(sess, table),
@@ -181,6 +192,16 @@ impl App {
         Task::none()
     }
 
+    fn move_conn(&mut self, name: &str, dest: &str) {
+        if self.sidebar.layout.folder_of(name) == dest {
+            return;
+        }
+        self.sidebar.layout.place(name, dest);
+        self.status = format!("Moved {name} to {}", place_label(dest));
+        self.sidebar.collapsed.remove(dest);
+        self.save_layout();
+    }
+
     /// Finishes a sidebar drag: `key` is the dragged row, `over` the row under the cursor.
     pub(crate) fn drop_row(&mut self, key: &str, over: Option<&str>) {
         // Empty space in the list (no row under the cursor) is the top level; a connection means
@@ -194,15 +215,9 @@ impl App {
             },
             None => return,
         };
-        let label = if dest.is_empty() { "the top level".to_string() } else { format!("'{dest}'") };
+        let label = place_label(&dest);
         match key.split_once(':') {
-            Some(("c", name)) => {
-                if self.sidebar.layout.folder_of(name) == dest {
-                    return;
-                }
-                self.sidebar.layout.place(name, &dest);
-                self.status = format!("Moved {name} to {label}");
-            }
+            Some(("c", name)) => return self.move_conn(name, &dest),
             Some(("f", path)) => match self.sidebar.layout.move_folder(path, &dest) {
                 Ok(new) => {
                     if new != path {

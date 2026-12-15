@@ -43,6 +43,8 @@ pub(crate) struct State {
     /// Height in px, and the drag in progress (start y, start height).
     pub(crate) height: f32,
     pub(crate) split: Option<(f32, f32)>,
+    /// The editor had the focus when a divider was grabbed: it gets it back when the divider is let go.
+    pub(crate) refocus: bool,
     /// The next Run script skips the destructive-command question (the user just answered it).
     pub(crate) script_confirmed: bool,
     /// The open suggestion list, and where the caret was last drawn (None without focus).
@@ -52,7 +54,7 @@ pub(crate) struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { height: 236.0, split: None, script_confirmed: false, hints: None, caret: None }
+        Self { height: 236.0, split: None, refocus: false, script_confirmed: false, hints: None, caret: None }
     }
 }
 
@@ -62,6 +64,7 @@ impl App {
             EditorMsg::SplitStart => {
                 self.window.cursor = cursor_now();
                 self.editor.split = Some((self.window.cursor.y, self.editor.height));
+                self.editor.refocus = self.editor.caret.is_some();
                 Task::none()
             }
             EditorMsg::RunConfirmed(id, sql) => self.run_confirmed(id, sql),

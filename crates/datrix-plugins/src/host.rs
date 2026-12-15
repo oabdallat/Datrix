@@ -357,7 +357,7 @@ mod tests {
     fn bare_strips_only_its_own_kind() {
         assert_eq!(bare("query failed: boom".into(), "query failed: "), "boom");
         assert_eq!(bare("connection failed: reset".into(), "query failed: "), "connection failed: reset");
-        assert_eq!(Error::Query(bare("query failed: boom".into(), "query failed: ")).to_string(), "query failed: boom");
+        assert_eq!(Error::Query(bare("query failed: boom".into(), "query failed: ")).to_string(), "boom");
     }
 
     #[test]

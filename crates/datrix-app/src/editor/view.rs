@@ -25,13 +25,13 @@ pub(crate) fn hint_key(k: Named, listing: bool) -> Option<Msg> {
     use hints::HintKey as H;
     let key = match k {
         Named::Tab => H::Tab, // an indent without a list
+        Named::Escape => return Some(Msg::Noop), // the app's Escape closes the list or dialog; the editor keeps its focus
         _ if !listing => return None,
         Named::Enter => H::Enter,
         Named::ArrowUp => H::Up,
         Named::ArrowDown => H::Down,
         Named::PageUp => H::PageUp,
         Named::PageDown => H::PageDown,
-        Named::Escape => return Some(Msg::Noop), // the app's Escape closes the list; the editor keeps its focus
         _ => return None,
     };
     Some(Msg::Editor(EditorMsg::HintKey(key)))

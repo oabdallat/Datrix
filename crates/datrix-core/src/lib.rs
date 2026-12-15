@@ -14,7 +14,7 @@ use thiserror::Error;
 pub enum Error {
     #[error("connection failed: {0}")]
     Connect(String),
-    #[error("query failed: {0}")]
+    #[error("{0}")]
     Query(String),
     #[error("unknown driver: {0}")]
     UnknownDriver(String),
@@ -505,7 +505,7 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
             FieldSpec::new("password", "Password", Password, ""),
             // Only offered for drivers that have a switch for it (see `datrix_plugins::jdbc::tls_off_suffix`).
             FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
-            FieldSpec::new("url", "JDBC URL override (empty = built from the fields above)", Text, ""),
+            FieldSpec::new("url", "JDBC URL override (empty = built from the General page)", Text, ""),
             FieldSpec::new("driver_class", "Driver class override", Text, ""),
             FieldSpec::new("jars", "Extra jar path(s), ';' separated", File, ""),
             FieldSpec::new("java", "Java executable", Text, "java"),
