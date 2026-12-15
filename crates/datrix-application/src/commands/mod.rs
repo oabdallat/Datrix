@@ -5,6 +5,7 @@ pub mod delete_row;
 pub mod edit_cell;
 pub mod import_csv;
 pub mod insert_row;
+pub mod transaction;
 
 use crate::Result;
 use datrix_core::{Connection, Dialect, ResultSet, Value};

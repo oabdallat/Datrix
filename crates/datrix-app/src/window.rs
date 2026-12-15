@@ -1,0 +1,204 @@
+//! The window itself: size and place, quitting, and the mouse and keys that belong to no widget.
+
+use crate::app::{App, Msg};
+use crate::connections::{ConnectionsMsg, Step};
+use crate::menu::MenuMsg;
+use crate::platform::{on_screen, set_big_icon};
+use crate::results::edits::EditsMsg;
+use crate::sessions::SessionsMsg;
+use crate::sidebar::{SIDEBAR_MAX, SIDEBAR_MIN, SidebarMsg};
+use iced::{Point, Size, Task, keyboard};
+
+#[derive(Debug, Clone)]
+pub(crate) enum WindowMsg {
+    Close,
+    Monitor(Option<Size>),
+    Cursor(Point),
+    Resized(Size),
+    GlobalUp,
+    Escape,
+    Tick,
+    /// Quit without asking.
+    CloseNow,
+    /// The window moved: its new spot is the one to reopen at (unless it moved because it was maximized).
+    Moved,
+    /// Window position for a size taken at that moment (`true`: then save and close).
+    Placed(Option<Point>, Size, bool),
+    /// ...and whether it is maximized.
+    Track(Option<Point>, Size, bool, bool),
+    /// Shift / Ctrl state, for clicks that extend a selection.
+    Mods(keyboard::Modifiers),
+    /// Enter outside text boxes: continues the wizard's driver step, else edits the selected cell.
+    EnterKey,
+    /// Tab / Shift+Tab outside the SQL editor: next / previous text box (dialogs, wizard, filters).
+    FocusNext(bool),
+}
+
+/// The window and the mouse in it.
+pub(crate) struct State {
+    pub(crate) size: Size,
+    pub(crate) cursor: Point,
+    pub(crate) mods: keyboard::Modifiers,
+    /// The first window size arrived and was checked against the screen.
+    pub(crate) fitted: bool,
+    /// The window's normal rectangle (screen points) and maximized flag, saved on close.
+    pub(crate) placement: Option<datrix_store::WindowState>,
+}
+
+impl App {
+    pub(crate) fn update_window(&mut self, msg: WindowMsg) -> Task<Msg> {
+        match msg {
+            WindowMsg::Close => self.ask_quit(),
+            WindowMsg::Moved => {
+                let s = self.window.size;
+                iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, false)))
+            }
+            // Close: the window's rectangle and state as it is now, then save and close.
+            WindowMsg::CloseNow => {
+                let s = self.window.size;
+                iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, true)))
+            }
+            // Asked in this order (size when the event fired, then position, then maximized), a maximize at
+            // any point in between shows up in the last answer and the rectangle is not taken.
+            WindowMsg::Placed(p, s, closing) => iced::window::oldest().and_then(iced::window::is_maximized).map(move |m| Msg::Window(WindowMsg::Track(p, s, m, closing))),
+            WindowMsg::Track(p, s, maxed, closing) => self.track_window(p, s, maxed, closing),
+            WindowMsg::Cursor(p) => self.cursor_moved(p),
+            WindowMsg::Resized(s) => self.window_resized(s),
+            WindowMsg::Monitor(m) => match m {
+                // Both sizes are in UI units; 48 leaves room for a taskbar.
+                Some(m) if self.window.size.width > m.width || self.window.size.height > m.height - 48.0 => iced::window::oldest().and_then(|id| iced::window::maximize(id, true)),
+                _ => Task::none(),
+            },
+            WindowMsg::Escape if self.hints_open() => {
+                self.editor.hints = None;
+                Task::none()
+            }
+            WindowMsg::Escape => self.escape(),
+            WindowMsg::GlobalUp => self.mouse_up(),
+            WindowMsg::Tick => {
+                self.spin = (self.spin + 0.9) % std::f32::consts::TAU;
+                Task::none()
+            }
+            // Step 2 of the wizard has no text box: Enter (not F2) means Continue.
+            WindowMsg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::Connections(ConnectionsMsg::ConfirmDriver)),
+            WindowMsg::EnterKey => self.update(Msg::Edits(EditsMsg::EditKey)),
+            // ponytail: iced's focus order is the whole widget tree, so Tab past a dialog's last box can reach
+            // one behind it; scope it to the top layer if that bites.
+            WindowMsg::FocusNext(back) => if back { iced::widget::operation::focus_previous() } else { iced::widget::operation::focus_next() },
+            WindowMsg::Mods(m) => {
+                self.window.mods = m;
+                Task::none()
+            }
+        }
+    }
+
+    fn ask_quit(&mut self) -> Task<Msg> {
+        let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
+        if pending.is_empty() {
+            return self.update(Msg::Window(WindowMsg::CloseNow));
+        }
+        self.update(Msg::Menu(MenuMsg::Ask(
+            format!("{} has uncommitted changes. Quitting rolls them back. Cancel, then use Commit in the toolbar to keep them.", pending.join(", ")),
+            "Roll back and quit",
+            Box::new(Msg::Window(WindowMsg::CloseNow)),
+        )))
+    }
+
+    /// ...and whether it is maximized.
+    fn track_window(&mut self, p: Option<Point>, s: Size, maxed: bool, closing: bool) -> Task<Msg> {
+        if maxed {
+            // Keep the normal rectangle from before maximizing (centered default if never seen).
+            let d = Size::new(1180.0 * self.settings.scale, 720.0 * self.settings.scale);
+            self.window.placement.get_or_insert(datrix_store::WindowState { x: None, y: None, width: d.width, height: d.height, maximized: true }).maximized = true;
+        } else if let Some(p) = p.filter(|p| p.x > -10_000.0 && s.width >= 1.0) {
+            // (A minimized window reports 0x0 at (-32000, -32000): not a place to come back to.)
+            self.window.placement = Some(datrix_store::WindowState { x: Some(p.x), y: Some(p.y), width: s.width * self.settings.scale, height: s.height * self.settings.scale, maximized: false });
+        }
+        if !closing {
+            return Task::none();
+        }
+        self.save_ui();
+        iced::window::oldest().and_then(iced::window::close)
+    }
+
+    fn cursor_moved(&mut self, p: Point) -> Task<Msg> {
+        self.window.cursor = p;
+        if let Some((y0, h0)) = self.editor.split {
+            self.editor.height = (h0 + p.y - y0).clamp(80.0, (self.window.size.height - 260.0).max(120.0));
+        }
+        if let Some((x0, w0)) = self.sidebar.resize {
+            self.sidebar.width = (w0 + p.x - x0).clamp(SIDEBAR_MIN, SIDEBAR_MAX);
+        }
+        if let Some((c, x0, w0)) = self.results.col_drag {
+            let id = self.active;
+            if let Some(w) = self.tab(id).and_then(|t| t.widths.get_mut(c)) {
+                *w = (w0 + p.x - x0).clamp(48.0, 900.0);
+            }
+        }
+        if let Some(d) = self.sidebar.drag.as_mut().filter(|d| !d.live)
+            && (p.x - d.start.x).hypot(p.y - d.start.y) > 6.0
+        {
+            d.live = true;
+        }
+        Task::none()
+    }
+
+    fn window_resized(&mut self, s: Size) -> Task<Msg> {
+        self.window.size = s;
+        // Every resize while not maximized updates the rectangle to reopen at.
+        let track = iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, false)));
+        if std::mem::replace(&mut self.window.fitted, true) {
+            return track;
+        }
+        let icon = iced::window::oldest().and_then(|id| iced::window::run(id, set_big_icon)).discard();
+        // A saved spot on a monitor that is gone would open the window out of sight.
+        let rescue = iced::window::oldest().and_then(|id| iced::window::run(id, on_screen).then(move |on| if on { Task::none() } else { iced::window::move_to(id, Point::new(40.0, 40.0)) }));
+        // The default (first run, Medium / Large) or a saved size can outgrow this screen.
+        let fit = iced::window::oldest().and_then(iced::window::monitor_size).map(|v| Msg::Window(WindowMsg::Monitor(v)));
+        Task::batch([track, icon, rescue, fit])
+    }
+
+    fn escape(&mut self) -> Task<Msg> {
+        if self.menu.is_none() && self.confirm.is_none() {
+            // Esc closes the topmost dialog.
+            if self.settings.open {
+                self.settings.open = false;
+            } else if self.form.is_some() {
+                self.form = None;
+            }
+        }
+        (self.menu, self.sidebar.drag, self.confirm) = (None, None, None);
+        let id = self.active;
+        if let Some(t) = self.tab(id) {
+            t.editing = None;
+            t.inserting = None;
+        }
+        Task::none()
+    }
+
+    fn mouse_up(&mut self) -> Task<Msg> {
+        (self.editor.split, self.sidebar.resize, self.results.col_drag) = (None, None, None);
+        let Some(d) = self.sidebar.drag.take() else { return Task::none() };
+        let over = self.sidebar.hover.clone();
+        if d.live {
+            self.drop_row(&d.key, over.as_deref());
+            self.sidebar.hover = None;
+            Task::none()
+        } else if over.as_deref() == Some(d.key.as_str()) {
+            self.sidebar.picked = Some(d.key.clone());
+            match d.key.split_once(':') {
+                Some(("c", name)) => {
+                    // A live connection's row also folds / unfolds its tables.
+                    if self.session(name).is_some() && !self.sidebar.shut_conns.remove(name) {
+                        self.sidebar.shut_conns.insert(name.to_string());
+                    }
+                    self.update(Msg::Sessions(SessionsMsg::Connect(name.to_string())))
+                }
+                Some(("f", path)) => self.update(Msg::Sidebar(SidebarMsg::ToggleFolder(path.to_string()))),
+                _ => Task::none(),
+            }
+        } else {
+            Task::none()
+        }
+    }
+}

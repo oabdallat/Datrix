@@ -20,3 +20,6 @@ tar = "0.4.46"
 thiserror = "2.0.21"
 ureq = "3.5.2"
 zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
+
+[lints]
+workspace = true

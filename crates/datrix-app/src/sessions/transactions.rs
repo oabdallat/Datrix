@@ -1,0 +1,51 @@
+//! Manual commit mode.
+
+use crate::app::{App, Msg};
+use crate::sessions::{SessionsMsg, blocking};
+use datrix_application::commands::transaction;
+use iced::Task;
+
+impl App {
+    /// Toolbar: manual (true) or automatic commit for a connection.
+    pub(super) fn tx_mode(&mut self, sess: String, manual: bool) -> Task<Msg> {
+        let driver = self.saved_of(&sess).map(|c| c.driver.clone()).unwrap_or_default();
+        if manual && self.registry.get(&driver).is_some_and(|d| !d.capabilities().transactions) {
+            self.status = format!("{sess} has no transactions: every command takes effect at once");
+            return Task::none();
+        }
+        let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
+        s.manual = manual;
+        if !manual && s.pending {
+            return self.update(Msg::Sessions(SessionsMsg::Commit(sess))); // leaving manual mode commits, like DBeaver
+        }
+        self.status = format!("{sess}: {} commit", if manual { "manual" } else { "auto" });
+        Task::none()
+    }
+
+    pub(super) fn tx_done(&mut self, sess: String, what: &'static str, r: Result<(), String>) -> Task<Msg> {
+        match r {
+            Ok(()) => {
+                if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
+                    s.pending = false;
+                }
+                self.status = format!("{what} ({sess})");
+            }
+            Err(e) => self.status = format!("{what} failed: {e}"),
+        }
+        Task::none()
+    }
+
+    /// Commits or rolls back the session's open transaction, if it has one.
+    pub(super) fn end_transaction(&mut self, sess: String, commit: bool) -> Task<Msg> {
+        let Some(s) = self.session(&sess).filter(|s| s.pending) else { return Task::none() };
+        let what = if commit { "Committed" } else { "Rolled back" };
+        let conn = s.conn.clone();
+        Task::perform(
+            blocking(move || {
+                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                transaction::end(g.as_mut(), commit).map_err(|e| e.to_string())
+            }),
+            move |r| Msg::Sessions(SessionsMsg::TxDone(sess.clone(), what, r)),
+        )
+    }
+}

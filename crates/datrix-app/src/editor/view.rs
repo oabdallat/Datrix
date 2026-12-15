@@ -1,0 +1,88 @@
+//! View of the SQL editor: line numbers, text and the splitter below it.
+
+use crate::app::{App, Msg};
+use crate::editor::{EditorMsg, hints};
+use crate::tabs::model::Tab;
+use crate::theme as th;
+use crate::theme::txt as text;
+use crate::widgets::El;
+use iced::keyboard::key::Named;
+use iced::widget::{Column, Space, column, container, mouse_area, row, text_editor};
+use iced::{Center, Fill, Padding, keyboard};
+
+/// Editor line height in px (design: 20px for the 12px editor font).
+pub(crate) const EDITOR_LH: f32 = 20.0;
+
+/// The SQL editor, focused when a query tab opens.
+pub(crate) const EDITOR_ID: &str = "datrix-sql-editor";
+
+pub(crate) fn focused(kp: &text_editor::KeyPress) -> bool {
+    matches!(kp.status, text_editor::Status::Focused { .. })
+}
+
+/// Keys the suggestion list takes from the editor while it is open (`listing`).
+pub(crate) fn hint_key(k: Named, listing: bool) -> Option<Msg> {
+    use hints::HintKey as H;
+    let key = match k {
+        Named::Tab => H::Tab, // an indent without a list
+        _ if !listing => return None,
+        Named::Enter => H::Enter,
+        Named::ArrowUp => H::Up,
+        Named::ArrowDown => H::Down,
+        Named::PageUp => H::PageUp,
+        Named::PageDown => H::PageDown,
+        Named::Escape => return Some(Msg::Noop), // the app's Escape closes the list; the editor keeps its focus
+        _ => return None,
+    };
+    Some(Msg::Editor(EditorMsg::HintKey(key)))
+}
+
+impl App {
+    /// Line numbers, the text and the suggestion popup's anchor.
+    pub(crate) fn editor_pane<'a>(&'a self, tab: &'a Tab) -> El<'a> {
+        let lines = tab.editor.line_count().max(1);
+        let cur = tab.editor.cursor().position.line;
+        let visible = ((self.editor.height - 8.0) / EDITOR_LH).floor().max(1.0) as usize;
+        let mut nums = Column::new().padding(Padding { top: 8.0, right: 0.0, bottom: 0.0, left: 0.0 });
+        for n in 0..lines.max(visible).min(visible + 1) {
+            let real = n < lines;
+            nums = nums.push(
+                container(text(if real { (n + 1).to_string() } else { String::new() }).size(11.5).font(th::mono()).style(if n == cur { th::t_dim } else { th::t_faint }))
+                    .width(48)
+                    .height(EDITOR_LH)
+                    .padding(Padding { top: 0.0, right: 16.0, bottom: 0.0, left: 0.0 })
+                    .align_x(iced::alignment::Horizontal::Right)
+                    .align_y(Center),
+            );
+        }
+        let hl = column![Space::new().height(8.0 + cur as f32 * EDITOR_LH), container(Space::new()).width(Fill).height(EDITOR_LH).style(th::cur_line)];
+        let listing = self.hints_open();
+        let editor = text_editor(&tab.editor)
+            .id(EDITOR_ID)
+            .on_action(|v| Msg::Editor(EditorMsg::Edit(v)))
+            .font(th::mono())
+            .size(12)
+            .line_height(iced::widget::text::LineHeight::Absolute(EDITOR_LH.into()))
+            .padding(Padding { top: 8.0, right: 12.0, bottom: 8.0, left: 0.0 })
+            .style(th::editor)
+            .highlight("sql", if self.settings.dark { iced::highlighter::Theme::Base16Ocean } else { iced::highlighter::Theme::InspiredGitHub })
+            .key_binding(move |kp| match kp.key.as_ref() {
+                keyboard::Key::Named(Named::Enter) if kp.modifiers.command() => Some(text_editor::Binding::Custom(Msg::Editor(EditorMsg::Run))),
+                keyboard::Key::Character(c) if kp.modifiers.alt() && c == "x" => Some(text_editor::Binding::Custom(Msg::Editor(EditorMsg::RunScript))),
+                keyboard::Key::Named(Named::Space) | keyboard::Key::Character(" ") if focused(&kp) && kp.modifiers.control() => Some(text_editor::Binding::Custom(Msg::Editor(EditorMsg::Suggest))),
+                keyboard::Key::Named(k) if focused(&kp) && kp.modifiers.is_empty() && hint_key(k, listing).is_some() => hint_key(k, listing).map(text_editor::Binding::Custom),
+                _ => text_editor::Binding::from_key_press(kp),
+            })
+            .height(Fill);
+        let stack = iced::widget::stack![row![nums, self.watch_caret(editor)], hl];
+        container(stack).height(self.editor.height).width(Fill).clip(true).style(th::canvas).into()
+    }
+
+    /// 4px splitter: drag it to resize the editor.
+    pub(crate) fn editor_splitter(&self) -> El<'_> {
+        mouse_area(container(column![container(Space::new()).width(Fill).height(1).style(th::divider), Space::new().height(2), container(Space::new()).width(Fill).height(1).style(th::divider)]).height(4).width(Fill).style(th::chrome))
+            .on_press(Msg::Editor(EditorMsg::SplitStart))
+            .interaction(iced::mouse::Interaction::ResizingVertically)
+            .into()
+    }
+}

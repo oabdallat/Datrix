@@ -4,7 +4,8 @@
 //! `flavor` is the database family: `sqlite`, `postgres`, `mysql`, `sqlserver`, `oracle`, `clickhouse`,
 //! `db2` (anything else gets generic ANSI text).
 
-use datrix_core::{DbObject, Dialect};
+use crate::Result;
+use datrix_core::{Connection, DbObject, Dialect, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Admin {
@@ -367,6 +368,23 @@ pub fn rebuild_sql(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static s
     })
 }
 
+/// Runs a [`source_query`] and joins what it returns into one script: one statement per row, each ending in `;`
+/// except on Oracle and Db2, which reject a final `;`.
+pub fn read_source(conn: &mut dyn Connection, sql: &str, d: Dialect, name: &str) -> Result<String> {
+    let rs = conn.execute(sql, 1000)?;
+    // MySQL answers in a "Create Table" / "Create View" column among others.
+    let only = rs.columns.iter().position(|c| c.starts_with("Create "));
+    let row = |r: &Vec<Value>| -> String {
+        r.iter().enumerate().filter(|(i, _)| only.is_none_or(|o| o == *i)).filter_map(|(_, v)| if let Value::Text(t) = v { Some(t.as_str()) } else { None }).collect()
+    };
+    let parts: Vec<String> = rs.rows.iter().map(|r| row(r).trim().trim_end_matches(';').to_string()).filter(|t| !t.is_empty()).collect();
+    if parts.is_empty() {
+        return Err(format!("the database returned no definition for {name} (a privilege may be missing)").into());
+    }
+    let end = if d == Dialect::Fetch { "\n" } else { ";\n" };
+    Ok(format!("{}{end}", parts.join(";\n\n")))
+}
+
 /// How to read the stored definition of a table or view; a row's columns are parts of one text. None when the
 /// database keeps none Datrix can read (a table's is then rebuilt from its columns, see `generate_sql`).
 pub fn source_query(flavor: &str, d: Dialect, o: &DbObject) -> Option<String> {
@@ -560,5 +578,19 @@ mod tests {
             assert!(!c.objects().unwrap().iter().any(|o| o.name.starts_with("ctxm")), "{fl}: something was left behind");
         }
         let _ = std::fs::remove_file(file);
+    }
+
+    #[test]
+    fn reads_a_stored_definition_into_one_script() {
+        use datrix_core::{ConnectionConfig, Driver};
+        let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+        let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
+        c.execute("CREATE TABLE t(id INTEGER)", 1).unwrap();
+        c.execute("CREATE INDEX t_id ON t(id)", 1).unwrap();
+        let sql = source_query("sqlite", Dialect::Ansi, &relation("t", false)).unwrap();
+        let ddl = read_source(c.as_mut(), &sql, Dialect::Ansi, "t").unwrap();
+        assert!(ddl.starts_with("CREATE TABLE t(id INTEGER);\n\nCREATE INDEX t_id ON t(id);"), "{ddl}");
+        let none = source_query("sqlite", Dialect::Ansi, &relation("gone", false)).unwrap();
+        assert!(read_source(c.as_mut(), &none, Dialect::Ansi, "gone").unwrap_err().to_string().contains("no definition for gone"));
     }
 }

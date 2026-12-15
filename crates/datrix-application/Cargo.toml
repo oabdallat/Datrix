@@ -14,3 +14,6 @@ tracing = "0.1"
 datrix-sqlite = { path = "../datrix-sqlite" }
 datrix-postgres = { path = "../datrix-postgres" }
 datrix-mysql = { path = "../datrix-mysql" }
+
+[lints]
+workspace = true

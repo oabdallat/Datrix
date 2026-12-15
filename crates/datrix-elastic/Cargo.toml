@@ -14,3 +14,6 @@ ureq = "3.5.2"
 [[bin]]
 name = "datrix-plugin-elastic"
 path = "src/main.rs"
+
+[lints]
+workspace = true

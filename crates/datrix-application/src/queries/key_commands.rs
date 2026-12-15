@@ -1,7 +1,8 @@
 //! Console commands for one Redis / Valkey key, offered on the sidebar's key menu. Each opens in a tab for the user
 //! to review and run (Delete is run by the app after a confirm).
 
-use datrix_core::redis_quote;
+use crate::Result;
+use datrix_core::{Connection, redis_quote};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyAction {
@@ -72,6 +73,11 @@ pub fn command(action: KeyAction, k: &str, kind: &str) -> String {
         KeyAction::Rename => format!("RENAMENX {k} {}_renamed\"", k.strip_suffix('"').unwrap_or(k)),
         KeyAction::Delete => format!("UNLINK {k}"),
     }
+}
+
+/// Runs a key command from the menu (Delete only after a confirm); the count of keys it changed, if the server says.
+pub fn run(conn: &mut dyn Connection, cmd: &str) -> Result<Option<u64>> {
+    Ok(conn.execute(cmd, 1)?.affected)
 }
 
 /// A new string key under `prefix` (the key folder's menu).

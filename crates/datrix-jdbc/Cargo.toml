@@ -10,3 +10,6 @@ datrix-plugin-api = { path = "../datrix-plugin-api" }
 [[bin]]
 name = "datrix-plugin-jdbc"
 path = "src/main.rs"
+
+[lints]
+workspace = true
