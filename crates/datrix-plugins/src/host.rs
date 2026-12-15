@@ -4,6 +4,7 @@ use datrix_core::*;
 use datrix_plugin_api::{read_frame, write_frame, Request, Response, WireField, MIN_PROTOCOL, OBJECTS_PROTOCOL, PROTOCOL, STREAM_PROTOCOL};
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::Duration;
@@ -132,18 +133,18 @@ const HANDSHAKE: Duration = Duration::from_secs(30);
 /// The bool says whether the deadline fired.
 fn with_deadline<T>(child: &Arc<Mutex<Child>>, limit: Duration, f: impl FnOnce() -> T) -> (T, bool) {
     let (done, rx) = std::sync::mpsc::channel::<()>();
-    let (watched, fired) = (child.clone(), Arc::new(std::sync::atomic::AtomicBool::new(false)));
+    let (watched, fired) = (child.clone(), Arc::new(AtomicBool::new(false)));
     let flag = fired.clone();
     let dog = std::thread::spawn(move || {
-        if rx.recv_timeout(limit).is_err() && !flag.load(std::sync::atomic::Ordering::SeqCst) {
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        if rx.recv_timeout(limit).is_err() && !flag.load(Ordering::SeqCst) {
+            flag.store(true, Ordering::SeqCst);
             let _ = watched.lock().unwrap_or_else(|e| e.into_inner()).kill();
         }
     });
     let out = f();
     let _ = done.send(());
     let _ = dog.join();
-    (out, fired.load(std::sync::atomic::Ordering::SeqCst))
+    (out, fired.load(Ordering::SeqCst))
 }
 
 /// Accepts a plugin's reply to Hello only when it speaks a protocol this host supports.
@@ -196,23 +197,37 @@ impl Driver for ProcessDriver {
         self.fields.clone()
     }
     fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>> {
+        let at = Address { id: self.id, exe: self.exe.clone(), cfg: cfg.clone() };
+        let (proc, protocol) = at.open()?;
+        Ok(Box::new(PluginConn { proc, at, killed: Default::default(), streams: protocol >= STREAM_PROTOCOL, browses: protocol >= OBJECTS_PROTOCOL }))
+    }
+}
+
+/// What it takes to start a plugin and connect it, kept so a cancelled connection can be opened again.
+struct Address {
+    id: &'static str,
+    exe: PathBuf,
+    cfg: ConnectionConfig,
+}
+
+impl Address {
+    /// A started, connected plugin and the protocol it speaks.
+    fn open(&self) -> Result<(Proc, u32)> {
         let mut p = Proc::start(&self.exe).map_err(|e| Error::Connect(format!("cannot start plugin {}: {e}", self.id)))?;
         let child = p.child.clone();
         // One deadline covers Hello and Connect: a plugin that hangs (or a database that never answers) is killed.
         let (r, timed_out) = with_deadline(&child, HANDSHAKE, || -> Result<(u32, Response)> {
             // Re-checked on every connect: the executable may have been replaced since install.
             let (protocol, ..) = p.call(&Request::Hello).and_then(check_hello).map_err(|e| Error::Connect(format!("plugin {}: {e}", self.id)))?;
-            let reply = p.call(&Request::Connect(cfg.clone())).map_err(Error::Connect)?;
+            let reply = p.call(&Request::Connect(self.cfg.clone())).map_err(Error::Connect)?;
             Ok((protocol, reply))
         });
         if timed_out {
             return Err(Error::Connect(format!("plugin {} did not connect within {}s; is the server reachable?", self.id, HANDSHAKE.as_secs())));
         }
-        let (protocol, reply) = r?;
-        let (streams, browses) = (protocol >= STREAM_PROTOCOL, protocol >= OBJECTS_PROTOCOL);
-        match reply {
-            Response::Ok => Ok(Box::new(PluginConn { proc: p, streams, browses })),
-            Response::Err(e) => Err(Error::Connect(bare(e, "connection failed: "))),
+        match r? {
+            (protocol, Response::Ok) => Ok((p, protocol)),
+            (_, Response::Err(e)) => Err(Error::Connect(bare(e, "connection failed: "))),
             _ => Err(Error::Connect("unexpected reply from plugin".into())),
         }
     }
@@ -220,6 +235,9 @@ impl Driver for ProcessDriver {
 
 struct PluginConn {
     proc: Proc,
+    at: Address,
+    /// Cancel ended the process.
+    killed: Arc<AtomicBool>,
     streams: bool,
     browses: bool,
 }
@@ -248,12 +266,29 @@ fn unexpected<T>() -> Result<T> {
 
 impl Connection for PluginConn {
     /// The protocol has no side channel, so Cancel ends the plugin process: the running statement stops at
-    /// once, and the connection must be reopened. (A statement-level cancel needs a protocol addition.)
+    /// once, and the next piece of work opens the connection again (see `reopen`). (A statement-level cancel needs a protocol addition.)
     fn canceller(&self) -> Option<Canceller> {
-        let child = self.proc.child.clone();
+        let (child, killed) = (self.proc.child.clone(), self.killed.clone());
         Some(Arc::new(move || {
-            let _ = child.lock().unwrap_or_else(|e| e.into_inner()).kill();
+            let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
+            killed.store(true, Ordering::SeqCst); // under the lock, so `reopen` cannot miss it
+            let _ = c.kill();
         }))
+    }
+    fn reopen(&mut self) -> Result<bool> {
+        if !self.killed.load(Ordering::SeqCst) {
+            return Ok(false);
+        }
+        let (mut new, _) = self.at.open()?;
+        // The canceller handed out earlier holds this `Arc`, so the new process takes the old one's place in it.
+        {
+            let (mut old, mut fresh) = (self.proc.child.lock().unwrap_or_else(|e| e.into_inner()), new.child.lock().unwrap_or_else(|e| e.into_inner()));
+            std::mem::swap(&mut *old, &mut *fresh);
+            self.killed.store(false, Ordering::SeqCst);
+        }
+        std::mem::swap(&mut self.proc.child, &mut new.child);
+        self.proc = new;
+        Ok(true)
     }
     fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
         match self.call(Request::Execute { sql: sql.into(), limit: limit as u64 })? {

@@ -4,7 +4,7 @@ use crate::app::{App, Msg};
 use crate::editor::sqlsplit;
 use crate::editor::stream::MAX_ROWS;
 use crate::results::{ResultsMsg, grid};
-use crate::sessions::{SessionsMsg, blocking, with_conn};
+use crate::sessions::{SessionsMsg, blocking, take, with_conn};
 use crate::tabs::model::{Browse, Load};
 use datrix_application::queries::data_tools::Op;
 use datrix_application::queries::{browse_table, data_tools};
@@ -54,7 +54,7 @@ impl App {
         self.status = "Counting rows...".into();
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = take(&conn)?;
                 browse_table::count(g.as_mut(), &table, d, &filter).map_err(|e| e.to_string())
             }),
             move |r| Msg::Results(ResultsMsg::Counted(id, cg, r)),

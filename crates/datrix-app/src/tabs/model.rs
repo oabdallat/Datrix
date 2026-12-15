@@ -59,6 +59,10 @@ pub(crate) struct Tab {
     pub(crate) run: u64,
     /// Set by Cancel; the worker checks it between batches.
     pub(crate) stop: Option<Arc<AtomicBool>>,
+    /// Stop closed the connection while the user's transaction was open on it.
+    pub(crate) lost_tx: bool,
+    /// The user changed the SQL: closing the tab asks first.
+    pub(crate) typed: bool,
     /// More rows can be fetched with [`EditorMsg::FetchMore`].
     pub(crate) can_more: bool,
     /// What the run in flight does with its rows, and how many its SQL asks for.

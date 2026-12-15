@@ -6,11 +6,13 @@ mod metadata;
 pub(crate) mod transactions;
 
 use crate::app::{App, Msg};
+use datrix_application::commands::transaction;
 use datrix_core::{Canceller, ColumnInfo, Connection, ConnectionConfig, DbObject, Dialect, ForeignKey, TableInfo};
 use datrix_tunnel as tunnel;
 use iced::Task;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -73,9 +75,31 @@ fn objects_or_note(c: &mut dyn Connection) -> (Vec<DbObject>, Option<String>) {
     }
 }
 
-pub(crate) fn with_conn<T>(c: &Conn, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Result<T>) -> Result<T, String> {
+/// The connection for one piece of work outside the user's transaction, opened again if Stop closed it.
+pub(crate) fn take(c: &Conn) -> Result<MutexGuard<'_, Box<dyn Connection>>, String> {
+    take_in_tx(c, None, false, &AtomicBool::new(false))
+}
+
+/// Like [`take`] for a statement the user asked for: opens the manual transaction with `begin`. `in_tx` without `begin`:
+/// it relies on one that is open, so it must not go on when that was lost. Nor when the user pressed `stop` while it
+/// waited for its turn.
+pub(crate) fn take_in_tx<'a>(c: &'a Conn, begin: Option<Dialect>, in_tx: bool, stop: &AtomicBool) -> Result<MutexGuard<'a, Box<dyn Connection>>, String> {
     // A driver panic poisons the mutex; the connection is still usable (or errors normally), so recover.
     let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
+    if stop.load(Ordering::Relaxed) {
+        return Err("Cancelled".into());
+    }
+    if g.reopen().map_err(|e| e.to_string())? && in_tx && begin.is_none() {
+        return Err("Stop closed the connection and rolled its transaction back; nothing was run".into());
+    }
+    if let Some(d) = begin {
+        transaction::begin(g.as_mut(), d).map_err(|e| e.to_string())?;
+    }
+    Ok(g)
+}
+
+pub(crate) fn with_conn<T>(c: &Conn, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Result<T>) -> Result<T, String> {
+    let mut g = take(c)?;
     f(g.as_mut()).map_err(|e| e.to_string())
 }
 

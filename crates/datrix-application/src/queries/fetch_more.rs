@@ -67,29 +67,10 @@ mod tests {
     #[test]
     fn live_postgres_and_mysql_pages() {
         let q = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 25) SELECT i FROM n ORDER BY i";
-        let cfg = |driver: &str, env: &str, user: &str| {
-            let hp = std::env::var(env).ok()?;
-            let (h, p) = hp.split_once(':')?;
-            Some(ConnectionConfig {
-                name: "t".into(),
-                driver: driver.into(),
-                options: [("host", h), ("port", p), ("database", "datrix"), ("user", user), ("password", "datrix"), ("tls", "off")]
-                    .into_iter()
-                    .map(|(a, b)| (a.to_string(), b.to_string()))
-                    .collect(),
-            })
-        };
-        let mut conns: Vec<Box<dyn datrix_core::Connection>> = vec![];
-        if let Some(c) = cfg("postgres", "DATRIX_TEST_PG", "postgres") {
-            conns.push(datrix_postgres::PostgresDriver.connect(&c).unwrap());
-        }
-        if let Some(c) = cfg("mysql", "DATRIX_TEST_MYSQL", "root") {
-            conns.push(datrix_mysql::MysqlDriver.connect(&c).unwrap());
-        }
         // MySQL 5.7 has no CTEs at all, so there the same 25 rows come from a plain derived table.
         let no_cte = "SELECT a.i + 5 * b.i + 1 AS i FROM (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) a, \
                       (SELECT 0 AS i UNION ALL SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4) b ORDER BY i";
-        for mut c in conns {
+        for (mut c, _) in crate::live::servers() {
             let old_mysql = matches!(c.execute("SELECT VERSION()", 1).ok().and_then(|r| r.rows.first().and_then(|r| r.first().cloned())), Some(datrix_core::Value::Text(v)) if v.starts_with("5."));
             let q = if old_mysql { no_cte } else { q };
             let mut n = 0;

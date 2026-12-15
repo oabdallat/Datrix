@@ -75,4 +75,30 @@ mod tests {
         assert_eq!(c.execute("SELECT id FROM t", 10).unwrap().rows.len(), 1);
         assert!(!begin(c.as_mut(), Dialect::Fetch).unwrap(), "Oracle and Db2 send no BEGIN");
     }
+
+    #[test]
+    fn live_a_failed_write_takes_back_only_itself() {
+        for (mut c, d) in crate::live::servers() {
+            let mut run = |q: &str| c.execute(q, 10).unwrap_or_else(|e| panic!("{q}: {e}"));
+            run("DROP TABLE IF EXISTS dx_atomic");
+            run("CREATE TABLE dx_atomic(id INT PRIMARY KEY)");
+            assert!(begin(c.as_mut(), d).unwrap());
+            let insert = |c: &mut dyn Connection, ids: &[i32]| {
+                atomic(c, d, "dx_atomic", true, |c, done| {
+                    for i in ids {
+                        c.execute(&format!("INSERT INTO dx_atomic VALUES ({i})"), 1)?;
+                        *done += 1;
+                    }
+                    Ok(())
+                })
+            };
+            insert(c.as_mut(), &[1]).unwrap();
+            assert_eq!(insert(c.as_mut(), &[2, 1]).unwrap_err().kept, 0, "{d:?}");
+            insert(c.as_mut(), &[3]).unwrap();
+            end(c.as_mut(), true).unwrap();
+            let ids: Vec<String> = c.execute("SELECT id FROM dx_atomic ORDER BY id", 10).unwrap().rows.iter().map(|r| r[0].to_string()).collect();
+            assert_eq!(ids, ["1", "3"], "{d:?}");
+            c.execute("DROP TABLE dx_atomic", 1).unwrap();
+        }
+    }
 }

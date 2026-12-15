@@ -363,6 +363,11 @@ pub trait Connection: Send {
     fn canceller(&self) -> Option<Canceller> {
         None
     }
+    /// Opens the connection again if cancelling closed it; true when that was needed. Whatever was open with it (a
+    /// transaction, temporary tables) is gone, so this is only for the start of a piece of work, never inside one.
+    fn reopen(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     fn tables(&mut self) -> Result<Vec<TableInfo>>;
     /// Everything else worth browsing (schemas, sequences, functions, roles...). Best effort:
     /// drivers skip what the user may not read. The default is "nothing", which keeps a flat table list.

@@ -183,6 +183,10 @@ impl App {
             self.status = "Refreshing the rows; edit them in a moment".into();
             return Task::none();
         }
+        // Keyboard shortcuts do not reach the tabs behind a dialog.
+        if matches!(msg, Msg::Tabs(TabsMsg::CloseActive | TabsMsg::NewTab)) && self.dialog_open() {
+            return Task::none();
+        }
         self.leave_pages(&msg);
         match msg {
             Msg::Noop => Task::none(),

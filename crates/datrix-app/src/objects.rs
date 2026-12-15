@@ -2,7 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::menu::MenuMsg;
-use crate::sessions::{SessionsMsg, blocking, with_conn};
+use crate::sessions::{SessionsMsg, blocking, take, with_conn};
 use datrix_application::queries::key_commands;
 use datrix_application::commands::delete_keys;
 use datrix_application::queries::{admin_sql, generate_sql};
@@ -66,7 +66,7 @@ impl App {
         self.status = format!("Running {cmd}...");
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = take(&conn)?;
                 Ok(match key_commands::run(g.as_mut(), &cmd).map_err(|e| e.to_string())? {
                     Some(n) => format!("{cmd}: {n} key(s) changed"),
                     None => format!("{cmd}: done"),
@@ -97,7 +97,7 @@ impl App {
         let p = prefix.clone();
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = take(&conn)?;
                 delete_keys::matching(g.as_mut(), &p).map_err(|e| e.to_string())
             }),
             move |r| Msg::Objects(ObjectsMsg::KeysCounted(sess.clone(), prefix.clone(), r)),
@@ -131,7 +131,7 @@ impl App {
         self.status = format!("Deleting {} key(s)...", keys.len());
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = take(&conn)?;
                 delete_keys::execute(g.as_mut(), &keys).map(|n| format!("Deleted {n} key(s)")).map_err(|e| e.to_string())
             }),
             move |r| Msg::Objects(ObjectsMsg::KeyDone(sess.clone(), r)),
@@ -166,7 +166,7 @@ impl App {
         let (name, d) = (table.clone(), self.dialect(&sess));
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
+                let mut g = take(&conn)?;
                 admin_sql::read_source(g.as_mut(), &sql, d, &name).map_err(|e| e.to_string())
             }),
             move |r| Msg::Objects(ObjectsMsg::DdlReady(sess.clone(), table.clone(), r)),

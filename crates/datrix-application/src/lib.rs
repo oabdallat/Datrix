@@ -7,6 +7,8 @@
 //! type or a concrete driver, so any front end (or a test) can call them.
 
 pub mod commands;
+#[cfg(test)]
+mod live;
 pub mod queries;
 
 use thiserror::Error;

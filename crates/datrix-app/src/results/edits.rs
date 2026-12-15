@@ -2,7 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::results::grid;
-use crate::sessions::blocking;
+use crate::sessions::{blocking, take_in_tx};
 use datrix_application::commands::edit_cell::EditCell;
 use datrix_application::commands::transaction::{self, Failed};
 use datrix_application::commands::{edit_cell, insert_row};
@@ -10,6 +10,7 @@ use datrix_application::queries::data_tools;
 use datrix_core::{Connection, Value};
 use iced::Task;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 /// A staged cell edit: row, column, new value (`None` = NULL).
 pub(crate) type Staged = (usize, usize, Option<String>);
@@ -307,14 +308,17 @@ impl App {
         f: impl FnOnce(&mut dyn Connection, bool) -> Result<(), Failed> + Send + 'static,
     ) -> Task<Msg> {
         let Some(conn) = self.session(sess).map(|s| s.conn.clone()) else { return Task::none() };
+        if self.refuse_busy(sess) {
+            if let Some(t) = self.tab(tab) {
+                t.changed = None;
+            }
+            return Task::none();
+        }
         let (begin, in_tx) = self.enter_tx(sess);
         Task::perform(
             async move {
                 let run = blocking(move || {
-                    let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(d) = begin {
-                        transaction::begin(g.as_mut(), d).map_err(|e| e.to_string())?;
-                    }
+                    let mut g = take_in_tx(&conn, begin, in_tx, &AtomicBool::new(false))?;
                     Ok(f(g.as_mut(), in_tx))
                 });
                 match run.await {

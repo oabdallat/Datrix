@@ -2,14 +2,15 @@
 
 use crate::app::{App, Msg};
 use crate::results::transfer::TransferMsg;
-use crate::sessions::{blocking, with_conn};
+use crate::sessions::{blocking, take_in_tx, with_conn};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn};
-use datrix_application::commands::{import_csv, transaction};
+use datrix_application::commands::import_csv;
 use iced::widget::{container, row};
 use iced::{Center, Fill, Task};
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 impl App {
     pub(super) fn pick_import(&mut self) -> Task<Msg> {
@@ -64,14 +65,14 @@ impl App {
         let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
         let bs = self.dialect(&sess);
         // Manual commit: the import is a savepoint inside the user's transaction.
+        if self.refuse_busy(&sess) {
+            return Task::none();
+        }
         let (begin, in_tx) = self.enter_tx(&sess);
         self.status = format!("Importing {} rows...", p.rows.len());
         Task::perform(
             blocking(move || {
-                let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(d) = begin {
-                    transaction::begin(g.as_mut(), d).map_err(|e| e.to_string())?;
-                }
+                let mut g = take_in_tx(&conn, begin, in_tx, &AtomicBool::new(false))?;
                 import_csv::run(g.as_mut(), &table, &p, bs, in_tx)
             }),
             move |r| Msg::Transfer(TransferMsg::ImportDone(id, r)),

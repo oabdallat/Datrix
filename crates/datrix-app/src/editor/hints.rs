@@ -67,6 +67,7 @@ impl App {
         let narrow = matches!(a, Action::Edit(Edit::Backspace | Edit::Delete)) && self.hints_open();
         let id = self.active;
         if let Some(t) = self.tab(id) {
+            t.typed |= a.is_edit();
             t.editor.perform(a);
         }
         if narrow || typed.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ' ' | '(' | '"' | '`' | '[' | ':' | '$' | '#')) {
@@ -225,6 +226,7 @@ impl App {
         if h.c.start < h.c.end {
             t.editor.move_to(Cursor { position: pos(h.c.end), selection: Some(pos(h.c.start)) });
         }
+        t.typed = true;
         t.editor.perform(Action::Edit(Edit::Paste(Arc::new(item.insert.clone()))));
         // `schema.` and `count(` lead straight to the next choice.
         if item.insert.ends_with(['.', '(']) { self.suggest(false) } else { Task::none() }

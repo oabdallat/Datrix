@@ -214,6 +214,12 @@ impl App {
 
     /// True when keys and clipboard shortcuts belong to the data grid: no dialog, menu or other page on top.
     fn grid_ready(&self) -> bool {
-        self.form.is_none() && self.er.is_none() && !self.drivers.open && !self.home && !self.settings.open && self.menu.is_none() && self.confirm.is_none()
+        self.er.is_none() && !self.drivers.open && !self.home && self.form.is_none() && !self.settings.open && self.menu.is_none() && self.confirm.is_none()
+    }
+
+    /// A dialog or menu covers the page.
+    pub(crate) fn dialog_open(&self) -> bool {
+        let inserting = self.er.is_none() && !self.drivers.open && !self.home && self.active_tab().inserting.is_some();
+        self.form.is_some() || self.settings.open || self.menu.is_some() || self.confirm.is_some() || inserting
     }
 }
