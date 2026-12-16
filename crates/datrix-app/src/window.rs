@@ -179,6 +179,11 @@ impl App {
             return Task::none();
         }
         self.save_ui();
+        let mut tabs = std::mem::take(&mut self.tabs);
+        for t in &mut tabs {
+            self.remember_unfinished(t, "Datrix was closed while it ran");
+        }
+        self.tabs = tabs;
         iced::window::oldest().and_then(iced::window::close)
     }
 

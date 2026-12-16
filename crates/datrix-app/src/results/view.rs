@@ -107,7 +107,7 @@ impl App {
             let inner = container(button(container(text(name).size(12.5)).height(30).align_y(Center)).on_press(Msg::Results(ResultsMsg::ResTab(t))).padding([0, 12]).style(th::utab(on))).style(th::strip);
             container(inner).padding(Padding { top: 0.0, right: 0.0, bottom: 2.0, left: 0.0 }).style(th::accent_band(on)).into()
         };
-        let mut strip = row![rtab(ResTab::Results, "Results"), rtab(ResTab::Messages, "Messages"), Space::new().width(Fill)].spacing(0).align_y(Center);
+        let mut strip = row![rtab(ResTab::Results, "Results"), rtab(ResTab::Messages, "Messages"), rtab(ResTab::History, "History"), Space::new().width(Fill)].spacing(0).align_y(Center);
         if !tab.shows_structure() && let Some(Ok(rs)) = &tab.result && !rs.columns.is_empty() {
             let rows_txt = match tab.total {
                 Some(n) if n as usize > rs.rows.len() => format!("{} of {n} rows in {} ms", rs.rows.len(), rs.elapsed_ms),

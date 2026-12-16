@@ -6,6 +6,7 @@ mod connections;
 mod drivers;
 mod editor;
 mod er;
+mod history;
 mod icons;
 mod menu;
 mod objects;

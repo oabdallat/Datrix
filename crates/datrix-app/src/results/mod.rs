@@ -72,6 +72,7 @@ pub(crate) enum ResTab {
     #[default]
     Results,
     Messages,
+    History,
 }
 
 /// What the result panes of all tabs share.
@@ -106,6 +107,9 @@ impl App {
             }
             ResultsMsg::ResTab(t) => {
                 self.results.tab = t;
+                if t == ResTab::History {
+                    self.load_history();
+                }
                 Task::none()
             }
             ResultsMsg::ColStart(c) => {

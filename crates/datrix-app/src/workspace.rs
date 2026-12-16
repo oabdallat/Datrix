@@ -32,6 +32,7 @@ impl App {
             ResTab::Results if tab.shows_structure() => self.structure_view(tab),
             ResTab::Results => self.result_pane(tab),
             ResTab::Messages => self.messages_view(tab),
+            ResTab::History => self.history_view(),
         };
         body = body.push(container(results).style(th::canvas).width(Fill).height(Fill).clip(true));
         container(body).width(Fill).height(Fill).style(th::canvas).into()

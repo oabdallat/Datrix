@@ -2,7 +2,9 @@
 //! every `Password` field goes to the OS keyring. If the keyring is unavailable, saving fails
 //! rather than silently writing secrets to disk.
 
+mod history;
 mod layout;
+pub use history::{HISTORY_MAX, HistoryEntry};
 pub use layout::Layout;
 
 use datrix_core::{ConnectionConfig, FieldKind, FieldSpec};
@@ -120,6 +122,8 @@ pub struct UiSettings {
     pub window: Option<WindowState>,
     /// Width of the sidebar in UI units.
     pub sidebar: Option<f32>,
+    /// Keep the statements that were run (see [`Store::history`]).
+    pub history: bool,
 }
 
 /// The window's normal (not maximized) rectangle in screen points, and whether it was maximized.
@@ -135,7 +139,7 @@ pub struct WindowState {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.15, window: None, sidebar: None }
+        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.15, window: None, sidebar: None, history: true }
     }
 }
 
@@ -185,7 +189,10 @@ impl<S: SecretStore> Store<S> {
         if let Some(p) = file.parent() {
             std::fs::create_dir_all(p).map_err(io)?;
         }
-        std::fs::write(&file, serde_json::to_vec_pretty(s).map_err(|e| StoreError::Io(e.to_string()))?).map_err(io)
+        // Replaced in one step: another window reads it, and must not find it half written.
+        let tmp = file.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(s).map_err(|e| StoreError::Io(e.to_string()))?).map_err(io)?;
+        std::fs::rename(&tmp, &file).map_err(io)
     }
 
     /// Saved connections without secrets.
@@ -347,8 +354,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("datrix-ui-test-{}", std::process::id()));
         let store = Store::new(dir.join("c.json"), Mem::default());
         assert!(store.ui_settings().dark, "dark by default");
+        assert!(store.ui_settings().history, "history is kept by default");
         let w = WindowState { x: Some(10.0), y: Some(20.0), width: 900.0, height: 600.0, maximized: true };
-        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3, window: Some(w), sidebar: Some(300.0) }).unwrap();
+        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3, window: Some(w), sidebar: Some(300.0), history: false }).unwrap();
+        assert!(!store.ui_settings().history);
         assert_eq!(store.ui_settings().window, Some(w));
         assert_eq!(store.ui_settings().sidebar, Some(300.0));
         assert!(!store.ui_settings().dark);

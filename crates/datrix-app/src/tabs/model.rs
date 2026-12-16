@@ -58,6 +58,8 @@ pub(crate) struct Tab {
     pub(crate) import: Option<Arc<import_csv::Parsed>>,
     /// Which run the incoming batches belong to; late batches of an older run are dropped.
     pub(crate) run: u64,
+    /// The connection and start of the statement in flight, if the user ran it: it goes to the history.
+    pub(crate) user_run: Option<(String, Instant)>,
     /// Set by Cancel; the worker checks it between batches.
     pub(crate) stop: Option<Arc<AtomicBool>>,
     /// Stop closed the connection while the user's transaction was open on it.

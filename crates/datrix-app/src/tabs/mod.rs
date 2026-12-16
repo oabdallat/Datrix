@@ -87,7 +87,8 @@ impl App {
         if self.home {
             return Task::none(); // only the hidden placeholder is left
         }
-        let gone = self.tabs.remove(pos);
+        let mut gone = self.tabs.remove(pos);
+        self.remember_unfinished(&mut gone, "The tab was closed while it ran");
         if let Some(f) = &gone.stop {
             f.store(true, Ordering::Relaxed); // a query still streaming into a closed tab stops
         }
@@ -140,6 +141,7 @@ impl App {
             confirm_delete: false,
             import: None,
             run: 0,
+            user_run: None,
             stop: None,
             lost_tx: false,
             typed: false,
