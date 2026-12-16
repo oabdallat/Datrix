@@ -11,3 +11,4 @@ pub mod key_commands;
 pub mod probe_dialect;
 pub mod schema_snapshot;
 mod sql_words;
+pub mod sqlsplit;

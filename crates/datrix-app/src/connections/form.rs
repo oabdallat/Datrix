@@ -72,9 +72,11 @@ impl App {
     }
 
     pub(super) fn form_field(&mut self, k: String, v: String) -> Task<Msg> {
-        let number = k == "ssh_port" || self.form.as_ref().is_some_and(|f| self.fields_for(&f.driver, &f.values).iter().any(|s| s.key == k && s.kind == FieldKind::Number));
+        let kind = self.form.as_ref().and_then(|f| self.fields_for(&f.driver, &f.values).iter().find(|s| s.key == k).map(|s| s.kind));
+        let number = k == "ssh_port" || kind == Some(FieldKind::Number);
         if let Some(f) = &mut self.form {
-            if !v.is_empty() {
+            let embedded = datrix_store::EMBEDDED_KEYS.contains(&k.as_str()) && datrix_store::extract_embedded_secret(&v).is_some();
+            if embedded || (!v.is_empty() && kind == Some(FieldKind::Password)) {
                 f.clear_pw = false; // typing a new password replaces the clear request
             }
             f.values.insert(k, if number { v.chars().filter(char::is_ascii_digit).collect() } else { v });

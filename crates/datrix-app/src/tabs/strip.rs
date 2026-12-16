@@ -7,7 +7,7 @@ use crate::icons::{Ico, Tone, icon};
 use crate::tabs::TabsMsg;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, tip};
+use crate::widgets::{El, guard_chips, tip};
 use iced::advanced::widget::operation::{Operation, Outcome};
 use iced::advanced::widget::{Id, operation};
 use iced::widget::{Space, button, container, mouse_area, row, scrollable};
@@ -79,6 +79,10 @@ impl App {
                 icon(Ico::Table, 13.0, Tone::Accent).into()
             } else {
                 text(self.lang(t.session.as_deref())).size(10).font(th::mono()).style(th::t_faint).into()
+            };
+            let marker = match t.session.as_deref().and_then(|s| self.saved_of(s)).and_then(guard_chips) {
+                Some(chips) => row![marker, chips].spacing(6).align_y(Center).into(),
+                None => marker,
             };
             tabs = tabs.push(self.strip_tab(marker, t.title.clone(), on, Some(Msg::Tabs(TabsMsg::SelectTab(t.id))), Msg::Tabs(TabsMsg::CloseTab(t.id))));
         }

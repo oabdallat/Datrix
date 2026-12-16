@@ -11,7 +11,7 @@ use crate::results::transfer::Fmt;
 use crate::sidebar::tree;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::El;
+use crate::widgets::{El, READ_ONLY, tip};
 use datrix_core::{DbObject, TableRef};
 use iced::widget::{Space, button, column, container, mouse_area, row};
 use iced::{Center, Element, Fill, Padding, Point, Task};
@@ -178,12 +178,14 @@ impl App {
         for (idx, mi) in items.into_iter().enumerate() {
             match mi {
                 Mi::Item(i, label, msg, bad) => {
-                    let b = button(row![icon(i, 14.0, if bad { Tone::Danger } else { Tone::Dim }), container(text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)).width(Fill).clip(true)].spacing(10).align_y(Center))
-                        .on_press(Msg::Menu(MenuMsg::Pick(Box::new(msg))))
+                    let off = self.locked(&msg);
+                    let b = button(row![icon(i, 14.0, if off { Tone::Faint } else if bad { Tone::Danger } else { Tone::Dim }), container(text(label).size(12.5).wrapping(iced::widget::text::Wrapping::None)).width(Fill).clip(true)].spacing(10).align_y(Center))
+                        .on_press_maybe((!off).then(|| Msg::Menu(MenuMsg::Pick(Box::new(msg)))))
                         .padding([4, 10])
                         .width(Fill)
                         .style(th::menu_item(bad));
-                    col = col.push(if main { Element::from(mouse_area(b).on_enter(Msg::Menu(MenuMsg::Sub(None)))) } else { Element::from(b) });
+                    let b: El = if off { tip(b, READ_ONLY) } else { b.into() };
+                    col = col.push(if main { Element::from(mouse_area(b).on_enter(Msg::Menu(MenuMsg::Sub(None)))) } else { b });
                 }
                 Mi::Sub(i, label, _) => {
                     let b = button(row![icon(i, 14.0, Tone::Dim), text(label).size(12.5), Space::new().width(Fill), icon(Ico::Right, 13.0, Tone::Dim)].spacing(10).align_y(Center))

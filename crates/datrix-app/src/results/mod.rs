@@ -218,7 +218,7 @@ impl App {
     }
 
     /// True when keys and clipboard shortcuts belong to the data grid: no dialog, menu or other page on top.
-    fn grid_ready(&self) -> bool {
+    pub(crate) fn grid_ready(&self) -> bool {
         self.er.is_none() && !self.drivers.open && !self.home && self.form.is_none() && !self.settings.open && self.menu.is_none() && self.confirm.is_none()
     }
 

@@ -21,7 +21,7 @@ use crate::sidebar::SidebarMsg;
 use crate::tabs::TabsMsg;
 use crate::tabs::model::Tab;
 use crate::tabs::strip::RevealTab;
-use crate::widgets::El;
+use crate::widgets::{El, READ_ONLY};
 use crate::window::WindowMsg;
 use crate::{drivers, editor, history, results, settings, sidebar, theme, window};
 use datrix_application::queries::data_tools::CopyFmt;
@@ -189,6 +189,14 @@ impl App {
     fn update_inner(&mut self, msg: Msg) -> Task<Msg> {
         if matches!(msg, Msg::Edits(EditsMsg::EditKey | EditsMsg::StartEdit | EditsMsg::Apply(true) | EditsMsg::NullSel | EditsMsg::Paste)) && self.active_tab().refreshing() {
             self.status = "Refreshing the rows; edit them in a moment".into();
+            return Task::none();
+        }
+        if self.locked(&msg) {
+            // A key pressed elsewhere was not meant for the rows.
+            let key = matches!(msg, Msg::Edits(EditsMsg::EditKey | EditsMsg::NullSel | EditsMsg::Paste));
+            if !key || (self.grid_ready() && self.active_tab().table.is_some()) {
+                self.status = format!("{READ_ONLY}: nothing was changed");
+            }
             return Task::none();
         }
         // Keyboard shortcuts do not reach the tabs behind a dialog.

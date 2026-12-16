@@ -171,6 +171,24 @@ impl App {
         self.sessions.iter().find(|s| s.name == name)
     }
 
+    pub(crate) fn read_only(&self, sess: Option<&str>) -> bool {
+        sess.and_then(|s| self.saved_of(s)).is_some_and(ConnectionConfig::read_only)
+    }
+
+    /// `msg` starts a change of data on a read-only connection: its button is off, its key does nothing.
+    pub(crate) fn locked(&self, msg: &Msg) -> bool {
+        use crate::objects::ObjectsMsg::{CountKeys, KeyRun};
+        use crate::results::{edits::EditsMsg::*, transfer::TransferMsg::{DoImport, ImportTable, StartImport}};
+        match msg {
+            Msg::Edits(EditKey | StartEdit | SaveEdits | Apply(true) | StartInsert | DoInsert | DeleteRow | NullSel | Paste | PasteText(_) | DuplicateRow) | Msg::Transfer(StartImport | DoImport) => {
+                self.read_only(self.active_tab().session.as_deref())
+            }
+            Msg::Transfer(ImportTable(s, _)) | Msg::Objects(KeyRun(s, _) | CountKeys(s, _)) => self.read_only(Some(s)),
+            Msg::Menu(crate::menu::MenuMsg::Ask(_, _, then)) => self.locked(then),
+            _ => false,
+        }
+    }
+
     /// The saved connection behind a session. A database opened from a connection's list is a
     /// session named `connection / database`.
     pub(crate) fn saved_of(&self, sess: &str) -> Option<&ConnectionConfig> {

@@ -11,7 +11,7 @@ use crate::sidebar::folders::FOLDER_INPUT;
 use crate::sidebar::{Drag, SidebarMsg, tree};
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, btn, input, meta, monogram, section, small, name_tip};
+use crate::widgets::{El, btn, guard_chips, input, meta, monogram, section, small, name_tip};
 use datrix_core::ConnectionConfig;
 use iced::widget::text::{self};
 use iced::widget::{Column, Space, button, column, container, mouse_area, row, scrollable};
@@ -155,14 +155,17 @@ impl App {
         let found = self.found_in(&c.name, &needle);
         let shut = self.sidebar.shut_conns.contains(&c.name) && !found;
         let count = |s: &Session| if found { tree::hits(&s.tables, &s.objects, self.sidebar.show_system, &needle) } else { tree::summary(&s.tables, &s.objects, self.sidebar.show_system).0 };
+        let chips = guard_chips(c);
+        let chips_w = if chips.is_some() { 50.0 } else { 0.0 };
+        let state: Option<El> = if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(count(s).to_string())) };
         let body = trow(
             8.0 + f32::from(depth) * 14.0,
             connected.is_some().then_some(!shut),
             monogram(&self.pick(c), connected.is_some()), // a catalog JDBC or ODBC connection shows its database's logo
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
-            if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(count(s).to_string())) },
+            (chips.is_some() || state.is_some()).then(|| row![].push(chips).push(state).spacing(6).align_y(Center).into()),
         );
-        let body = name_tip(body, &c.name, self.sidebar.width - f32::from(depth) * 14.0 - 100.0);
+        let body = name_tip(body, &c.name, self.sidebar.width - f32::from(depth) * 14.0 - 100.0 - chips_w);
         col = col.push(self.rowbox(format!("c:{}", c.name), Target::Conn(c.name.clone()), body, is_active, false));
         if let Some(s) = connected.filter(|_| !shut) {
             col = self.session_rows(col, s, &c.name, depth, false);

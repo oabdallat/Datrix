@@ -411,6 +411,9 @@ pub fn row_btn(_: &Theme, _: button::Status) -> button::Style {
 pub fn menu_item(danger: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |t, st| {
         let k = tok(t);
+        if matches!(st, button::Status::Disabled) {
+            return flat(None, k.faint, rounded(R));
+        }
         match (hot(st), danger) {
             (true, true) => flat(Some(k.danger_bg), k.danger, rounded(R)),
             (true, false) => flat(Some(k.selection), k.ink, rounded(R)),
@@ -515,6 +518,9 @@ pub fn dim(k: &Tok) -> Color {
 }
 pub fn accent(k: &Tok) -> Color {
     k.accent
+}
+pub fn red(k: &Tok) -> Color {
+    k.danger
 }
 pub fn warn(k: &Tok) -> Color {
     k.warn

@@ -2,7 +2,7 @@
 
 mod hints;
 mod run;
-pub(crate) mod sqlsplit;
+pub(crate) use datrix_application::queries::sqlsplit;
 pub(crate) mod stream;
 pub(crate) mod view;
 

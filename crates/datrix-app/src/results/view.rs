@@ -11,7 +11,7 @@ use crate::results::{ResTab, ResultsMsg, grid};
 use crate::tabs::model::Tab;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, empty, sbtn, section, small, small_btn, tip};
+use crate::widgets::{El, READ_ONLY, empty, sbtn, section, small, small_btn, tip};
 use datrix_application::queries::data_tools;
 use datrix_core::{ColumnInfo, ResultSet};
 use iced::widget::text::{self};
@@ -153,7 +153,7 @@ impl App {
         let bar = if editing_col.is_some() || staged > 0 {
             edits_bar(editing_col, staged)
         } else if tab.table.is_some() && !tab.shows_structure() {
-            rows_bar(tab)
+            rows_bar(tab, self.read_only(tab.session.as_deref()))
         } else {
             return Space::new().height(0).into();
         };
@@ -211,13 +211,18 @@ fn edits_bar<'a>(editing_col: Option<&str>, staged: usize) -> Row<'a, Msg> {
 }
 
 /// Inserting, importing and deleting rows, and the SQL behind the table while the editor is hidden.
-fn rows_bar(tab: &Tab) -> Row<'_, Msg> {
+fn rows_bar(tab: &Tab, locked: bool) -> Row<'_, Msg> {
+    let on = |m: Msg| (!locked).then_some(m);
+    let ink = if locked { Tone::Faint } else { Tone::Ink };
+    let why = |b: button::Button<'static, Msg>| -> El<'static> { if locked { tip(b, READ_ONLY) } else { b.into() } };
     let mut bar = row![].spacing(8).align_y(Center);
-    bar = bar.push(sbtn(Ico::AddRow, Tone::Ink, "Row", Some(Msg::Edits(EditsMsg::StartInsert)), th::subtle)).push(sbtn(Ico::Upload, Tone::Ink, "Import CSV", Some(Msg::Transfer(TransferMsg::StartImport)), th::subtle));
+    bar = bar
+        .push(why(sbtn(Ico::AddRow, ink, "Row", on(Msg::Edits(EditsMsg::StartInsert)), th::subtle)))
+        .push(why(sbtn(Ico::Upload, ink, "Import CSV", on(Msg::Transfer(TransferMsg::StartImport)), th::subtle)));
     if tab.selected.is_some() {
         let n = tab.span().map_or(1, |(r0, _, r1, _)| r1 - r0 + 1);
         let what = if n > 1 { format!("{n} rows") } else { "row".to_string() };
-        bar = bar.push(sbtn(Ico::Trash, Tone::OnAccent, if tab.confirm_delete { format!("Click again to delete {what}") } else { format!("Delete {what}") }, Some(Msg::Edits(EditsMsg::DeleteRow)), th::danger));
+        bar = bar.push(why(sbtn(Ico::Trash, if locked { Tone::Faint } else { Tone::OnAccent }, if tab.confirm_delete { format!("Click again to delete {what}") } else { format!("Delete {what}") }, on(Msg::Edits(EditsMsg::DeleteRow)), th::danger)));
     }
     if !tab.show_sql {
         let one_line: String = tab.sql.split_whitespace().collect::<Vec<_>>().join(" ");

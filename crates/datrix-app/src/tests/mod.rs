@@ -5,6 +5,7 @@ mod dialogs;
 mod history;
 pub(crate) mod keys;
 mod polish;
+mod read_only;
 mod safety;
 mod scripts;
 mod suggestions;

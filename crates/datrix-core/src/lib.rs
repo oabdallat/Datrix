@@ -147,6 +147,37 @@ pub struct ForeignKey {
     pub ref_columns: Vec<String>,
 }
 
+/// What a connection is for, so that a production database is not mistaken for another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Environment {
+    #[default]
+    None,
+    Dev,
+    Test,
+    Prod,
+}
+
+impl Environment {
+    pub const ALL: [Self; 4] = [Self::None, Self::Dev, Self::Test, Self::Prod];
+    /// As saved in [`ConnectionConfig::options`]; empty for none.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::None => "",
+            Self::Dev => "dev",
+            Self::Test => "test",
+            Self::Prod => "prod",
+        }
+    }
+    pub fn from_key(key: &str) -> Self {
+        Self::ALL.into_iter().find(|e| e.key() == key).unwrap_or_default()
+    }
+}
+
+/// Names in [`ConnectionConfig::options`] that Datrix itself reads. They are options and not fields because the struct
+/// is also sent to driver plugins, where a new field would break the installed ones.
+pub const OPT_ENVIRONMENT: &str = "environment";
+pub const OPT_READ_ONLY: &str = "read_only";
+
 /// Saved connection settings. Secrets never live here; they go in the OS keyring.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
@@ -154,6 +185,15 @@ pub struct ConnectionConfig {
     pub driver: String,
     /// Driver-specific options (path, host, port, user, ...).
     pub options: BTreeMap<String, String>,
+}
+
+impl ConnectionConfig {
+    pub fn environment(&self) -> Environment {
+        self.options.get(OPT_ENVIRONMENT).map_or(Environment::None, |v| Environment::from_key(v))
+    }
+    pub fn read_only(&self) -> bool {
+        self.options.get(OPT_READ_ONLY).is_some_and(|v| v == "on")
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -249,6 +289,14 @@ impl Dialect {
             _ => Dialect::Ansi,
         }
     }
+    /// Makes the server refuse writes for the rest of the session, where every server of the dialect can. PostgreSQL
+    /// can too, but behind PgBouncer the setting would reach the other clients of the pool.
+    pub fn read_only_session(self) -> Option<&'static str> {
+        match self {
+            Dialect::MySql => Some("SET SESSION TRANSACTION READ ONLY"),
+            _ => None,
+        }
+    }
     /// `SELECT * <rest>` cut to `n` rows; `rest` is `FROM ...` with any WHERE / ORDER BY. A statement
     /// terminator is added only where the dialect's drivers accept one.
     pub fn limited(self, rest: &str, n: usize) -> String {
@@ -329,14 +377,17 @@ pub fn redis_quote(b: &[u8]) -> String {
 pub struct Capabilities {
     pub transactions: bool,
     pub foreign_keys: bool,
+    /// The statement that makes the server itself refuse writes for the rest of the session.
+    pub read_only_session: Option<&'static str>,
 }
 
 impl Capabilities {
     pub fn for_driver(id: &str) -> Self {
         // ODBC exposes no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
+        let read_only_session = if id == "sqlite" { Some("PRAGMA query_only = ON") } else { Dialect::for_driver(id).read_only_session() };
         match id {
-            "redis" | "elastic" => Capabilities { transactions: false, foreign_keys: false },
-            _ => Capabilities { transactions: true, foreign_keys: id != "odbc" },
+            "redis" | "elastic" => Capabilities { transactions: false, foreign_keys: false, read_only_session },
+            _ => Capabilities { transactions: true, foreign_keys: id != "odbc", read_only_session },
         }
     }
 }

@@ -64,10 +64,17 @@ impl App {
             }
         }
         let renaming_pending = original.as_deref().filter(|o| *o != cfg.name).is_some_and(|o| !self.pending_sessions(o).is_empty());
+        // An open session keeps the mode it was opened with, so the switch closes it.
+        let relock = self.saved.iter().find(|c| Some(&c.name) == original.as_ref()).filter(|c| c.read_only() != cfg.read_only()).map(|c| c.name.clone());
+        let nested = |n: &str, of: &str| n == of || n.strip_prefix(of).is_some_and(|r| r.starts_with(" / "));
         let err = if let Some(e) = carry_err {
             Some(e)
         } else if renaming_pending {
             Some("This connection has uncommitted changes: commit or roll them back before renaming it".to_string())
+        } else if relock.as_ref().is_some_and(|o| !self.pending_sessions(o).is_empty()) {
+            Some("This connection has uncommitted changes: commit or roll them back before changing Read-only".to_string())
+        } else if relock.as_ref().is_some_and(|o| self.connecting.iter().any(|n| nested(n, o))) {
+            Some("This connection is being opened: wait for it before changing Read-only".to_string())
         } else if let Some(e) = self.name_problem(&cfg.name) {
             Some(e)
         } else {
@@ -92,6 +99,11 @@ impl App {
                 }
             }
             None => {
+                let mut closed = "";
+                if let Some(o) = relock.filter(|o| self.sessions.iter().any(|s| nested(&s.name, o))) {
+                    let _ = self.update(Msg::Sessions(SessionsMsg::DisconnectNow(o)));
+                    closed = " \u{b7} disconnected, because Read-only changed: connect again";
+                }
                 if let Some(o) = original.filter(|o| *o != cfg.name) {
                     self.sidebar.layout.rename_conn(&o, &cfg.name);
                     let _ = self.update(Msg::Sessions(SessionsMsg::DisconnectNow(o)));
@@ -100,7 +112,7 @@ impl App {
                     self.sidebar.layout.place(&cfg.name, &f.folder);
                 }
                 self.save_layout();
-                self.status = format!("Saved {}", cfg.name);
+                self.status = format!("Saved {}{closed}", cfg.name);
             }
         }
         Task::none()

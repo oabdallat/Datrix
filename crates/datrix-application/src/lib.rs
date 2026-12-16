@@ -2,6 +2,7 @@
 //!
 //! * [`commands`] change data (edit a cell, insert, delete, import).
 //! * [`queries`] only read (schema snapshot, export, autocomplete, browse SQL).
+//! * [`read_only`] wraps a connection so that nothing above can change data through it.
 //!
 //! Use cases take `&mut dyn Connection` plus a [`datrix_core::Dialect`]; they never touch a UI
 //! type or a concrete driver, so any front end (or a test) can call them.
@@ -10,6 +11,7 @@ pub mod commands;
 #[cfg(test)]
 mod live;
 pub mod queries;
+pub mod read_only;
 
 use thiserror::Error;
 
