@@ -14,6 +14,7 @@ datrix-store = { path = "../datrix-store" }
 iced = { version = "0.14.0", features = ["advanced", "highlighter", "tokio", "canvas", "svg"] }
 iced_runtime = "0.14.0" # custom widget operations; the tests also run the tasks `update` returns with it
 rfd = "0.18.0"
+time = { version = "0.3.55", features = ["local-offset"] } # already in the tree through iced; the local time of a history entry
 tokio = { version = "1.54.1", features = ["rt", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["env-filter", "fmt", "ansi"] }

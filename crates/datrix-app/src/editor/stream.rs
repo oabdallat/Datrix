@@ -90,6 +90,7 @@ impl App {
                 Some(0)
             }
         };
+        let unkept = self.remember_run(id, &r, cancelled);
         let next = match r {
             Ok(end) => self.run_succeeded(id, end, start, cancelled),
             Err(e) => {
@@ -103,7 +104,24 @@ impl App {
         if cancelled && lost_tx {
             self.status.push_str(" \u{b7} the open transaction was rolled back");
         }
+        if let Some(why) = unkept {
+            self.status = format!("{} \u{b7} {why}", self.status);
+        }
         next
+    }
+
+    /// Puts the statement that ended into the history, if the user ran it. Returns why it could not be kept.
+    fn remember_run(&mut self, id: u64, r: &Result<StreamEnd, String>, cancelled: bool) -> Option<String> {
+        let t = self.tab(id)?;
+        let (conn, started) = t.user_run.take()?;
+        let (sql, n) = (t.sql.clone(), t.row_count() as u64);
+        let stopped = || "Cancelled".to_string();
+        let (ms, outcome) = match r {
+            // A change that was done before Stop reached it stays done.
+            Ok(end) => (end.elapsed_ms as u64, (Some(end.affected.unwrap_or(n)), (cancelled && end.affected.is_none()).then(stopped))),
+            Err(e) => (started.elapsed().as_millis() as u64, (None, Some(if cancelled { stopped() } else { e.clone() }))),
+        };
+        self.remember(conn, sql, started, ms, outcome)
     }
 
     /// `start`: how many rows were there before this run, when it added to or replaced them.
@@ -152,7 +170,7 @@ impl App {
         self.status = status;
         let refreshed = changed.map_or_else(Task::none, |s| self.refresh(&s));
         let Some((k, total, sql)) = next else { return refreshed };
-        let run = self.run_in_tab(id, sql);
+        let run = self.run_for_user(id, sql);
         self.status = format!("Script: running statement {k} of {total}...");
         Task::batch([refreshed, run])
     }

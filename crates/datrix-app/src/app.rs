@@ -8,6 +8,7 @@ use crate::drivers::DriversMsg;
 use crate::drivers::install::build_registry;
 use crate::editor::EditorMsg;
 use crate::er::{ErMsg, ErState};
+use crate::history::HistoryMsg;
 use crate::menu::{Confirm, Menu, MenuMsg};
 use crate::objects::ObjectsMsg;
 use crate::platform::{DRAGGING, set_dragging, store_cursor};
@@ -22,7 +23,7 @@ use crate::tabs::model::Tab;
 use crate::tabs::strip::RevealTab;
 use crate::widgets::El;
 use crate::window::WindowMsg;
-use crate::{drivers, editor, results, settings, sidebar, theme, window};
+use crate::{drivers, editor, history, results, settings, sidebar, theme, window};
 use datrix_application::queries::data_tools::CopyFmt;
 use datrix_core::{ConnectionConfig, Registry};
 use datrix_plugins as plugins;
@@ -42,6 +43,7 @@ pub(crate) struct App {
     pub(crate) sidebar: sidebar::State,
     pub(crate) editor: editor::State,
     pub(crate) results: results::State,
+    pub(crate) history: history::State,
     pub(crate) menu: Option<Menu>,
     pub(crate) confirm: Option<Confirm>,
     /// The connection dialog, while it is open.
@@ -90,6 +92,7 @@ pub(crate) enum Msg {
     Edits(EditsMsg),
     Transfer(TransferMsg),
     Er(ErMsg),
+    History(HistoryMsg),
 }
 
 impl App {
@@ -119,7 +122,7 @@ impl App {
         let status = warnings.first().cloned().unwrap_or(status);
         let mut app = Self {
             window: window::State { size: Size::new(1180.0, 720.0), cursor: Point::ORIGIN, mods: keyboard::Modifiers::default(), fitted: false, placement: ui.window },
-            settings: settings::State { open: false, dark: ui.dark, mode: ThemeMode::from_key(&ui.mode), accent: theme::Accent::from_key(&ui.look), scale: ui_scale(ui.scale) },
+            settings: settings::State { open: false, dark: ui.dark, mode: ThemeMode::from_key(&ui.mode), accent: theme::Accent::from_key(&ui.look), scale: ui_scale(ui.scale), history: ui.history },
             drivers: drivers::State {
                 jdbc: plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default(),
                 system_java: plugins::java::system_java().is_some(),
@@ -129,6 +132,7 @@ impl App {
             sidebar: sidebar::State::new(layout, ui.sidebar),
             editor: editor::State::default(),
             results: results::State::default(),
+            history: history::State::default(),
             menu: None,
             confirm: None,
             form: None,
@@ -209,6 +213,7 @@ impl App {
             Msg::Edits(m) => self.update_edits(m),
             Msg::Transfer(m) => self.update_transfer(m),
             Msg::Er(m) => self.update_er(m),
+            Msg::History(m) => self.update_history(m),
         }
     }
 

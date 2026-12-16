@@ -1,4 +1,4 @@
-//! Appearance settings: theme, accent colour and size.
+//! Settings: theme, accent colour, size and the query history.
 
 use crate::app::{App, Msg};
 use crate::drivers::DriversMsg;
@@ -7,7 +7,7 @@ use crate::theme as th;
 use crate::theme::Accent;
 use crate::theme::txt as text;
 use crate::theme;
-use crate::widgets::{El, dbtn, heading, section, segmented, small, tip};
+use crate::widgets::{El, dbtn, heading, section, segmented, small, switch, tip};
 use iced::widget::{Space, button, column, container, mouse_area, row, scrollable};
 use iced::{Center, Fill, Task};
 
@@ -18,6 +18,7 @@ pub(crate) enum SettingsMsg {
     SetScale(f32),
     SetMode(ThemeMode),
     SystemTheme(iced::theme::Mode),
+    KeepHistory(bool),
     Show,
     Close,
 }
@@ -54,7 +55,7 @@ impl ThemeMode {
     }
 }
 
-/// Appearance settings, saved as soon as they change, and whether their dialog is open.
+/// Settings, saved as soon as they change, and whether their dialog is open.
 pub(crate) struct State {
     pub(crate) open: bool,
     /// The theme in effect; follows the OS while `mode` is System.
@@ -63,6 +64,8 @@ pub(crate) struct State {
     pub(crate) accent: Accent,
     /// UI zoom (iced scale factor) from the Size setting.
     pub(crate) scale: f32,
+    /// Keep the statements that are run.
+    pub(crate) history: bool,
 }
 
 impl App {
@@ -89,8 +92,14 @@ impl App {
                 self.save_ui();
                 Task::none()
             }
+            SettingsMsg::KeepHistory(on) => {
+                self.settings.history = on;
+                self.write_ui();
+                Task::none()
+            }
             SettingsMsg::Show => {
                 self.form = None;
+                self.sync_history();
                 self.settings.open = true;
                 Task::none()
             }
@@ -152,6 +161,17 @@ impl App {
             frow("Accent", swatches.into()),
             frow("Size", segmented(&[(1.0, "Small"), (1.15, "Medium"), (1.3, "Large")], self.settings.scale, |v| Msg::Settings(SettingsMsg::SetScale(v)))),
             Space::new().height(10),
+            section("Queries"),
+            frow(
+                "Query history",
+                column![
+                    switch(self.settings.history, Msg::Settings(SettingsMsg::KeepHistory(!self.settings.history))),
+                    text("Keeps the statements you run in a file on this computer, as typed: with any passwords or data in them. The History tab lists and clears them.").size(11.5).style(th::t_faint),
+                ]
+                .spacing(6)
+                .into(),
+            ),
+            Space::new().height(10),
             section("About"),
             frow("Version", text(env!("CARGO_PKG_VERSION")).size(12).font(th::mono()).style(th::t_dim).into()),
         ]
@@ -175,10 +195,23 @@ impl App {
         mouse_area(container(card).center(Fill).padding(16).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).into()
     }
 
+    /// Another window may have switched the history off: that holds here too, and is not to be overwritten. Never the
+    /// other way round: a file that is damaged or could not be saved says "on".
+    pub(crate) fn sync_history(&mut self) {
+        if let Some(s) = &self.store {
+            self.settings.history &= s.ui_settings().history;
+        }
+    }
+
     pub(crate) fn save_ui(&mut self) {
-        let s = datrix_store::UiSettings { dark: self.settings.dark, mode: self.settings.mode.key().into(), look: self.settings.accent.key().into(), scale: self.settings.scale, window: self.window.placement, sidebar: Some(self.sidebar.width) };
+        self.sync_history();
+        self.write_ui();
+    }
+
+    fn write_ui(&mut self) {
+        let s = datrix_store::UiSettings { dark: self.settings.dark, mode: self.settings.mode.key().into(), look: self.settings.accent.key().into(), scale: self.settings.scale, window: self.window.placement, sidebar: Some(self.sidebar.width), history: self.settings.history };
         if let Some(Err(e)) = self.store.as_ref().map(|st| st.save_ui_settings(&s)) {
-            self.status = format!("Could not save the appearance: {e}");
+            self.status = format!("Could not save the settings: {e}");
         }
     }
 

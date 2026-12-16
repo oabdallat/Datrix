@@ -8,6 +8,7 @@ use crate::tabs::model::Load;
 use datrix_application::queries::fetch_more;
 use iced::Task;
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 impl App {
     /// Runs a statement the user confirmed (FLUSHALL...): (tab, statement).
@@ -26,7 +27,7 @@ impl App {
             t.total = None;
             t.count_gen += 1;
         }
-        self.run_in_tab(id, sql)
+        self.run_for_user(id, sql)
     }
 
     /// Runs (or explains) the selection, or the statement under the cursor.
@@ -96,7 +97,7 @@ impl App {
         t.count_gen += 1;
         t.script = (!list.is_empty()).then_some((0, list.len() + 1));
         t.queue = list;
-        self.run_in_tab(id, first)
+        self.run_for_user(id, first)
     }
 
     pub(super) fn fetch_more(&mut self) -> Task<Msg> {
@@ -169,6 +170,16 @@ impl App {
             self.status = "Not re-run: the last statement changes data. Run a SELECT to see the current rows.".into();
             Task::none()
         }
+    }
+
+    /// Runs a statement the user asked for, which the history keeps.
+    pub(super) fn run_for_user(&mut self, tab_id: u64, sql: String) -> Task<Msg> {
+        let started = Instant::now();
+        let run = self.run_in_tab(tab_id, sql);
+        if let Some(t) = self.tab(tab_id).filter(|t| t.running) {
+            t.user_run = t.session.clone().map(|s| (s, started));
+        }
+        run
     }
 
     pub(crate) fn run_in_tab(&mut self, tab_id: u64, sql: String) -> Task<Msg> {

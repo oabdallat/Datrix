@@ -43,7 +43,7 @@ Support crate: `datrix-contract` holds the driver contract suite and the layer-r
 ## Inside datrix-app
 
 One module per feature: `connections`, `drivers`, `sessions`, `sidebar`, `tabs`, `editor`, `results`, `menu`, `er`,
-`settings`, `objects`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
+`history`, `settings`, `objects`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
 also have a `State`. `app.rs` ties them together: `App` holds the states, `Msg` wraps the feature messages
 (`Msg::Editor(EditorMsg::Run)`), `update` passes each to its feature. `shell.rs` and `workspace.rs` lay out the window,
 `widgets.rs`, `theme.rs` and `icons.rs` are shared, `platform.rs` holds what only one operating system needs.
@@ -111,10 +111,17 @@ background, once each (a failed read is retried after 5 seconds), and refills th
 and reads the position it reports to the input method. Enter only takes a suggestion where no new name can stand, so it
 never swallows an alias; Tab always takes one.
 
+## Query history
+
+`datrix-store/src/history.rs` appends one JSON line per statement to `history.jsonl` beside `connections.json` (mode 0600,
+as typed, so it can hold passwords): at most 5000 entries and 8 MB, the oldest go first. `run_ended` writes it for what
+the user ran (`run_for_user`); what a click in the sidebar runs, Refresh, rows of a table tab, "Fetch more" and edits in the grid are not in it. A statement whose tab or window closes is
+written then. The History page reads the file each time it opens.
+
 ## Next on this architecture
 
 * Mid-query cancel through the plugin process (today a plugin cancels at the next batch).
-* Persistent query history and workspace layout (SQLite via the store crate).
+* Persistent workspace layout (open tabs and their SQL).
 * Typed driver capabilities from the plugin manifest instead of `for_driver(id)`.
 
 ## Key-value stores (Redis, Valkey)
