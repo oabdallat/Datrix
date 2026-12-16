@@ -409,3 +409,12 @@ fn a_dotted_name_without_a_schema_is_one_name() {
     d.columns.insert(t, vec![ColumnInfo { name: "reading".into(), data_type: "int".into(), nullable: true, primary_key: false }]);
     assert!(got(&d, "SELECT read| FROM \"v1.0_data\"").contains(&"reading".to_string()));
 }
+
+/// A plugin older than DTX-025 sends `v1.0_data` without the leading dot, so it arrives as schema `v1`.
+#[test]
+fn a_dotted_name_from_an_older_plugin_still_has_columns() {
+    let mut d = db(Dialect::MySql);
+    let t = TableRef::from("v1.0_data");
+    d.tables.push(TableInfo { name: t.clone(), is_view: false });
+    assert_eq!(at(&d, "SELECT | FROM `v1.0_data`").missing, [t]);
+}

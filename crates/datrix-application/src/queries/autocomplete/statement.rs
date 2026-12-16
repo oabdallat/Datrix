@@ -263,7 +263,10 @@ impl Stmt<'_> {
         let find = |f: &dyn Fn(&TableRef) -> bool| self.schema.tables.iter().filter(|(t, _)| f(&t.name)).min_by_key(|(_, sys)| *sys).map(|(t, _)| *t);
         let bare = |n: &TableRef, one: &str| n.schema.is_none() && n.name.eq_ignore_ascii_case(one);
         match path {
-            [one] => find(&|n| bare(n, one)).or_else(|| find(&|n| n.name.eq_ignore_ascii_case(one))),
+            // Last: plugins older than DTX-025 send a dotted name unmarked, so it is read as schema and table.
+            [one] => find(&|n| bare(n, one))
+                .or_else(|| find(&|n| n.name.eq_ignore_ascii_case(one)))
+                .or_else(|| find(&|n| n.to_string().eq_ignore_ascii_case(one))),
             [.., schema, one] => {
                 let own = |n: &TableRef| n.schema.as_ref().is_some_and(|s| s.eq_ignore_ascii_case(schema)) && n.name.eq_ignore_ascii_case(one);
                 find(&own).or_else(|| find(&|n| bare(n, one)))
