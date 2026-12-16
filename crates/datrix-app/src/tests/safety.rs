@@ -79,7 +79,7 @@ impl Connection for Mortal {
     fn tables(&mut self) -> Result<Vec<TableInfo>> {
         self.db.tables()
     }
-    fn columns(&mut self, t: &str) -> Result<Vec<ColumnInfo>> {
+    fn columns(&mut self, t: &datrix_core::TableRef) -> Result<Vec<ColumnInfo>> {
         self.db.columns(t)
     }
 }

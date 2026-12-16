@@ -7,7 +7,7 @@ use super::statement::{Col, Cte, Range, Ref, Stmt, last, same};
 use super::tokens::{T, Token};
 use super::{Completion, Kind};
 use crate::queries::sql_words as words;
-use datrix_core::Dialect;
+use datrix_core::{Dialect, TableRef};
 use std::collections::BTreeSet;
 
 pub(super) struct Suggest<'a> {
@@ -101,9 +101,9 @@ impl<'a> Suggest<'a> {
     }
 
     /// Tables before the cursor that are real ones, for the JOIN suggestions.
-    fn real_tables(&self) -> Vec<(&'a Ref, &'a str)> {
+    fn real_tables(&self) -> Vec<(&'a Ref, &'a TableRef)> {
         let st = self.st;
-        self.scope.iter().filter(|f| f.end <= st.cur && f.sub.is_none()).filter_map(|f| Some((f, st.table(&f.path)?.name.as_str()))).collect()
+        self.scope.iter().filter(|f| f.end <= st.cur && f.sub.is_none()).filter_map(|f| Some((f, &st.table(&f.path)?.name))).collect()
     }
 
     fn start(&mut self) {
@@ -145,18 +145,18 @@ impl<'a> Suggest<'a> {
     fn whole_joins(&mut self) {
         let (st, d, scope) = (self.st, self.b.d, self.scope);
         for (f, table) in self.real_tables() {
-            let related = |k: &'a datrix_core::ForeignKey| if k.table == table { Some(k.ref_table.as_str()) } else if k.ref_table == table { Some(k.table.as_str()) } else { None };
-            let others: BTreeSet<&str> = st.schema.fks.iter().filter_map(related).collect();
+            let related = |k: &'a datrix_core::ForeignKey| if k.table == *table { Some(&k.ref_table) } else if k.ref_table == *table { Some(&k.table) } else { None };
+            let others: BTreeSet<&TableRef> = st.schema.fks.iter().filter_map(related).collect();
             for o in others {
-                let name = o.splitn(2, '.').map(|p| quoted(d, p)).collect::<Vec<_>>().join(".");
+                let name = o.parts().map(|p| quoted(d, p)).collect::<Vec<_>>().join(".");
                 // Follow the statement's own style: aliases where it uses them (a self-join needs one).
-                let a = (f.aliased || scope.iter().any(|f| same(&f.shown, last(o)))).then(|| alias(d, o, scope));
-                let shown = a.clone().unwrap_or_else(|| quoted(d, last(o)));
+                let a = (f.aliased || scope.iter().any(|f| same(&f.shown, &o.name))).then(|| alias(d, &o.name, scope));
+                let shown = a.clone().unwrap_or_else(|| quoted(d, &o.name));
                 for cond in conditions(st, d, (o, &shown), (table, &f.shown)) {
                     let on = if self.stmt_upper { "ON" } else { "on" };
                     let cond = if self.stmt_upper { cond } else { cond.replace(" AND ", " and ") };
                     let text = format!("{name}{} {on} {cond}", a.as_ref().map(|a| format!(" {a}")).unwrap_or_default());
-                    self.b.push(fit(o, &self.b.typed), 0, Kind::Join, &text, text.clone(), "foreign key");
+                    self.b.push(fit(&o.to_string(), &self.b.typed), 0, Kind::Join, &text, text.clone(), "foreign key");
                 }
             }
         }
@@ -219,7 +219,7 @@ impl<'a> Suggest<'a> {
             // No FROM yet: columns of the tables seen so far.
             for (t, cols) in st.schema.columns {
                 for c in cols {
-                    self.b.column(3, &Col { name: c.name.clone(), ty: c.data_type.clone(), pk: c.primary_key }, t, false);
+                    self.b.column(3, &Col { name: c.name.clone(), ty: c.data_type.clone(), pk: c.primary_key }, &t.to_string(), false);
                 }
             }
         }
@@ -320,8 +320,9 @@ impl<'a> Suggest<'a> {
         let b = &mut self.b;
         if kinds.contains(&"view") {
             for (t, _) in self.st.schema.tables.iter().filter(|(t, sys)| t.is_view && !sys) {
-                let insert = t.name.splitn(2, '.').map(|p| b.name(p)).collect::<Vec<_>>().join(".");
-                b.push(fit(&t.name, &b.typed), 0, Kind::View, &t.name, insert, "view");
+                let insert = b.table(&t.name);
+                let label = t.name.to_string();
+                b.push(fit(&label, &b.typed), 0, Kind::View, &label, insert, "view");
             }
         }
         b.objects(0, kinds);

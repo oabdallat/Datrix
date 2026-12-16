@@ -2,10 +2,10 @@
 
 use super::run_one;
 use crate::Result;
-use datrix_core::{Connection, Dialect};
+use datrix_core::{Connection, Dialect, TableRef};
 use std::collections::BTreeMap;
 
-pub fn sql(table: &str, vals: &BTreeMap<String, String>, d: Dialect) -> String {
+pub fn sql(table: &TableRef, vals: &BTreeMap<String, String>, d: Dialect) -> String {
     let set: Vec<_> = vals.iter().filter(|(_, v)| !v.is_empty()).collect();
     if set.is_empty() {
         return match d {
@@ -18,7 +18,7 @@ pub fn sql(table: &str, vals: &BTreeMap<String, String>, d: Dialect) -> String {
     format!("INSERT INTO {} ({cols}) VALUES ({vs})", d.quote_table(table))
 }
 
-pub fn execute(conn: &mut dyn Connection, d: Dialect, table: &str, vals: &BTreeMap<String, String>) -> Result<()> {
+pub fn execute(conn: &mut dyn Connection, d: Dialect, table: &TableRef, vals: &BTreeMap<String, String>) -> Result<()> {
     run_one(conn, d, &sql(table, vals, d))
 }
 
@@ -33,12 +33,12 @@ mod tests {
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT DEFAULT 'd')", 10).unwrap();
         let vals: BTreeMap<String, String> = [("id".to_string(), String::new()), ("name".to_string(), "it's".to_string())].into();
-        execute(c.as_mut(), Dialect::Ansi, "t", &vals).unwrap();
+        execute(c.as_mut(), Dialect::Ansi, &"t".into(), &vals).unwrap();
         let none: BTreeMap<String, String> = [("name".to_string(), String::new())].into();
-        execute(c.as_mut(), Dialect::Ansi, "t", &none).unwrap();
+        execute(c.as_mut(), Dialect::Ansi, &"t".into(), &none).unwrap();
         let rs = c.execute("SELECT * FROM t ORDER BY id", 10).unwrap();
         assert_eq!(rs.rows[0][1], Value::Text("it's".into()));
         assert_eq!(rs.rows[1][1], Value::Text("d".into()));
-        assert_eq!(sql("a.b", &none, Dialect::MySql), "INSERT INTO `a`.`b` () VALUES ()");
+        assert_eq!(sql(&"a.b".into(), &none, Dialect::MySql), "INSERT INTO `a`.`b` () VALUES ()");
     }
 }

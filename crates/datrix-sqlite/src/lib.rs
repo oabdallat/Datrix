@@ -71,7 +71,7 @@ impl Connection for SqliteConn {
             .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') ORDER BY name")
             .map_err(q)?;
         let v = stmt
-            .query_map([], |r| Ok(TableInfo { name: r.get(0)?, is_view: r.get::<_, String>(1)? == "view" }))
+            .query_map([], |r| Ok(TableInfo { name: TableRef::new("", r.get::<_, String>(0)?), is_view: r.get::<_, String>(1)? == "view" }))
             .map_err(q)?
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(q)?;
@@ -109,14 +109,14 @@ impl Connection for SqliteConn {
         Ok(v)
     }
 
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
+    fn columns(&mut self, table: &TableRef) -> Result<Vec<ColumnInfo>> {
         // pragma_table_info as a table-valued function lets us bind the name safely.
         let mut stmt = self
             .0
             .prepare("SELECT name, type, \"notnull\", pk FROM pragma_table_info(?1)")
             .map_err(q)?;
         let v = stmt
-            .query_map([table], |r| {
+            .query_map([&table.name], |r| {
                 Ok(ColumnInfo {
                     name: r.get(0)?,
                     data_type: r.get(1)?,
@@ -147,6 +147,7 @@ impl Connection for SqliteConn {
             .map_err(q)?;
         let mut out: Vec<(i64, datrix_core::ForeignKey)> = vec![];
         for (table, id, ref_table, from, to) in rows {
+            let (table, ref_table) = (TableRef::new("", table), TableRef::new("", ref_table));
             match out.last_mut() {
                 Some((i, fk)) if *i == id && fk.table == table => {
                     fk.columns.push(from);
@@ -174,7 +175,7 @@ mod tests {
         let mut c = SqliteDriver.connect(&mem()).unwrap();
         c.execute("CREATE TABLE sqlite1(a INT)", 1).unwrap();
         c.execute("CREATE TABLE sqlites(a INT)", 1).unwrap();
-        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name).collect();
+        let names: Vec<String> = c.tables().unwrap().into_iter().map(|t| t.name.to_string()).collect();
         assert_eq!(names, ["sqlite1", "sqlites"]);
     }
 
@@ -191,8 +192,8 @@ mod tests {
         let rs = c.execute("SELECT * FROM u ORDER BY id", 100).unwrap();
         assert_eq!(rs.columns, ["id", "name"]);
         assert_eq!(rs.rows[1][1], Value::Text("b".into()));
-        assert_eq!(c.tables().unwrap()[0].name, "u");
-        let cols = c.columns("u").unwrap();
+        assert_eq!(c.tables().unwrap()[0].name, "u".into());
+        let cols = c.columns(&"u".into()).unwrap();
         assert!(cols[0].primary_key && !cols[1].nullable);
     }
 
@@ -213,8 +214,8 @@ mod tests {
         c.execute("CREATE TABLE q(id INTEGER PRIMARY KEY, pa INT, pb INT, self_id INT REFERENCES q(id), FOREIGN KEY(pa,pb) REFERENCES p(a,b))", 1).unwrap();
         let fks = c.foreign_keys().unwrap();
         assert_eq!(fks.len(), 2, "{fks:?}");
-        let composite = fks.iter().find(|k| k.ref_table == "p").unwrap();
+        let composite = fks.iter().find(|k| k.ref_table == "p".into()).unwrap();
         assert_eq!((composite.columns.len(), composite.ref_columns.len()), (2, 2));
-        assert!(fks.iter().any(|k| k.table == "q" && k.ref_table == "q"));
+        assert!(fks.iter().any(|k| k.table == "q".into() && k.ref_table == "q".into()));
     }
 }

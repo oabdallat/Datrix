@@ -8,7 +8,7 @@ use crate::sessions::{SessionsMsg, blocking, take, with_conn};
 use crate::tabs::model::{Browse, Load};
 use datrix_application::queries::data_tools::Op;
 use datrix_application::queries::{browse_table, data_tools};
-use datrix_core::{ResultSet, Value};
+use datrix_core::{ResultSet, TableRef, Value};
 use iced::Task;
 use iced::widget::{scrollable, text_editor};
 use std::sync::atomic::Ordering;
@@ -135,14 +135,14 @@ impl App {
 
     /// Opens a table in a new tab, optionally already narrowed by a `WHERE` condition, and makes sure its
     /// columns (editing, types) and the database's foreign keys (go to referenced row) are loading.
-    pub(crate) fn open_table(&mut self, sess: &str, table: &str, filter: &str) -> Task<Msg> {
+    pub(crate) fn open_table(&mut self, sess: &str, table: &TableRef, filter: &str) -> Task<Msg> {
         if self.session(sess).is_none() {
             return Task::none();
         }
         let sql = browse_table::sql_page(table, self.dialect(sess), filter, &[], 0, browse_table::PAGE_ROWS);
         let id = self.add_tab(table.to_string(), &sql, Some(sess.to_string()));
         if let Some(t) = self.tab(id) {
-            t.table = Some(table.to_string());
+            t.table = Some(table.clone());
             t.filter = filter.to_string();
             t.show_sql = false; // browsing a table: the grid gets the space, SQL is one click away
         }

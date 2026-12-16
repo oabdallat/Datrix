@@ -6,7 +6,7 @@ use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, dbtn, dialog, dinput, dlg_title, notice};
 use datrix_application::commands::delete_row;
-use datrix_core::Value;
+use datrix_core::{TableRef, Value};
 use iced::widget::{Column, Space, column, container, row};
 use iced::{Center, Fill, Task};
 use std::collections::BTreeMap;
@@ -92,7 +92,7 @@ impl App {
     }
 
     /// The new-row form as a dialog, so it never squeezes the data grid.
-    pub(crate) fn insert_dialog<'a>(&'a self, table: &'a str, vals: &'a BTreeMap<String, String>) -> El<'a> {
+    pub(crate) fn insert_dialog<'a>(&'a self, table: &'a TableRef, vals: &'a BTreeMap<String, String>) -> El<'a> {
         let mut c = Column::new().spacing(10).push(text("Leave a field empty to use the column default.").size(12).style(th::t_dim));
         // Table order (not alphabetical), with the type and key marked.
         let cols = self.active_tab().session.as_deref().and_then(|s| self.session(s)).and_then(|s| s.cols.get(table));

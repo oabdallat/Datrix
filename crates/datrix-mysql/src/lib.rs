@@ -160,7 +160,7 @@ impl Connection for MyConn {
                  WHERE table_schema = DATABASE() ORDER BY table_name",
             )
             .map_err(q)?;
-        Ok(rows.into_iter().map(|(name, t)| TableInfo { name, is_view: t == "VIEW" }).collect())
+        Ok(rows.into_iter().map(|(name, t)| TableInfo { name: TableRef::new("", name), is_view: t == "VIEW" }).collect())
     }
 
     fn objects(&mut self) -> Result<Vec<DbObject>> {
@@ -228,13 +228,13 @@ impl Connection for MyConn {
         Ok(out)
     }
 
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
+    fn columns(&mut self, table: &TableRef) -> Result<Vec<ColumnInfo>> {
         let rows: Vec<(String, String, String, String)> = self
             .0
             .exec(
                 "SELECT column_name, column_type, is_nullable, column_key FROM information_schema.columns \
                  WHERE table_schema = DATABASE() AND table_name = ? ORDER BY ordinal_position",
-                (table,),
+                (&table.name,),
             )
             .map_err(q)?;
         Ok(rows
@@ -256,6 +256,7 @@ impl Connection for MyConn {
             .map_err(q)?;
         let mut out: Vec<(String, datrix_core::ForeignKey)> = vec![];
         for (table, cname, col, ref_table, ref_col) in rows {
+            let (table, ref_table) = (TableRef::new("", table), TableRef::new("", ref_table));
             match out.last_mut() {
                 Some((n, fk)) if *n == cname && fk.table == table => {
                     fk.columns.push(col);
@@ -334,8 +335,8 @@ mod tests {
         assert_eq!(c.execute("INSERT INTO t_dx VALUES (1,'a'),(2,'b'),(3,'c')", 10).unwrap().affected, Some(3));
         let rs = c.execute("SELECT * FROM t_dx ORDER BY id", 2).unwrap();
         assert!(rs.truncated && rs.rows.len() == 2 && rs.rows[0][0] == Value::Int(1));
-        assert!(c.tables().unwrap().iter().any(|t| t.name == "t_dx"));
-        let cols = c.columns("t_dx").unwrap();
+        assert!(c.tables().unwrap().iter().any(|t| t.name == "t_dx".into()));
+        let cols = c.columns(&"t_dx".into()).unwrap();
         assert!(cols[0].primary_key && !cols[1].nullable);
         assert!(c.execute("SELEC nope", 10).is_err());
         c.execute("DROP TABLE t_dx", 10).unwrap();
@@ -360,8 +361,8 @@ mod tests {
         c.execute("CREATE TABLE fk_p(a int, b int, PRIMARY KEY(a,b))", 1).unwrap();
         c.execute("CREATE TABLE fk_c(id int primary key, pa int, pb int, FOREIGN KEY (pa, pb) REFERENCES fk_p(a, b))", 1).unwrap();
         let fks = c.foreign_keys().unwrap();
-        let k = fks.iter().find(|k| k.table == "fk_c").expect("fk_c");
-        assert_eq!((k.ref_table.as_str(), k.columns.as_slice(), k.ref_columns.as_slice()), ("fk_p", &["pa".to_string(), "pb".to_string()][..], &["a".to_string(), "b".to_string()][..]));
+        let k = fks.iter().find(|k| k.table == "fk_c".into()).expect("fk_c");
+        assert_eq!((k.ref_table.name.as_str(), k.columns.as_slice(), k.ref_columns.as_slice()), ("fk_p", &["pa".to_string(), "pb".to_string()][..], &["a".to_string(), "b".to_string()][..]));
         for t in ["fk_c", "fk_p"] {
             c.execute(&format!("DROP TABLE {t}"), 1).unwrap();
         }

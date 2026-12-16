@@ -10,13 +10,13 @@ use crate::sessions::SessionsMsg;
 use datrix_application::queries::admin_sql::{Admin, ColumnOp};
 use datrix_application::queries::admin_sql;
 use datrix_application::queries::generate_sql::Kind;
-use datrix_core::DbObject;
+use datrix_core::{DbObject, TableRef};
 
 impl App {
-    pub(super) fn table_menu(&self, s: &str, tb: &str) -> Vec<Mi> {
+    pub(super) fn table_menu(&self, s: &str, tb: &TableRef) -> Vec<Mi> {
         let (fl, d) = (self.flavor(s), self.dialect(s));
-        let view = self.session(s).is_some_and(|x| x.tables.iter().any(|t| t.name == tb && t.is_view));
-        let (sess, table) = (s.to_string(), tb.to_string());
+        let view = self.session(s).is_some_and(|x| x.tables.iter().any(|t| t.name == *tb && t.is_view));
+        let (sess, table) = (s.to_string(), tb.clone());
         let o = admin_sql::relation(tb, view);
         let gen_item = |label: &str, k| item(Ico::Script, label, Msg::Objects(ObjectsMsg::GenSql(sess.clone(), table.clone(), k)));
         let mut sql = vec![gen_item("SELECT rows", Kind::Select), gen_item("SELECT columns", Kind::SelectColumns), gen_item("SELECT COUNT(*)", Kind::Count)];
@@ -30,7 +30,7 @@ impl App {
         }
         let mut data = vec![];
         if !view {
-            let admin = |a: Admin| item(Ico::Script, a.label(), Msg::Objects(ObjectsMsg::Script(sess.clone(), format!("{} {table}", a.label()), admin_sql::sql(a, fl, d, &o.schema, tb))));
+            let admin = |a: Admin| item(Ico::Script, a.label(), Msg::Objects(ObjectsMsg::Script(sess.clone(), format!("{} {table}", a.label()), admin_sql::sql(a, fl, d, &o.schema, Some(tb)))));
             data.extend(sub(Ico::Plus, "Create", admin_sql::create_on_table(fl).into_iter().map(admin).collect()));
             data.extend(sub(Ico::Sliders, "Maintenance", admin_sql::tools_on_table(fl).into_iter().map(admin).collect()));
         }
@@ -55,9 +55,9 @@ impl App {
     }
 
     /// A column listed under an unfolded table.
-    pub(super) fn tree_column_menu(&self, s: &str, tb: &str, c: &str) -> Vec<Mi> {
+    pub(super) fn tree_column_menu(&self, s: &str, tb: &TableRef, c: &str) -> Vec<Mi> {
         let Some(x) = self.session(s) else { return vec![] };
-        let view = x.tables.iter().any(|t| t.name == tb && t.is_view);
+        let view = x.tables.iter().any(|t| t.name == *tb && t.is_view);
         let op = |what: &str, op| Msg::Objects(ObjectsMsg::Script(s.to_string(), format!("{what} {c}"), admin_sql::column_sql(op, self.flavor(s), self.dialect(s), tb, c)));
         let mut v = vec![vec![item(Ico::Copy, "Copy name", Msg::CopyText(c.to_string()))]];
         if !view {

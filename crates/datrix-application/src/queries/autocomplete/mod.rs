@@ -13,7 +13,7 @@ mod tests;
 mod tokens;
 
 use candidates::Build;
-use datrix_core::{ColumnInfo, DbObject, Dialect, ForeignKey, TableInfo};
+use datrix_core::{ColumnInfo, DbObject, Dialect, ForeignKey, TableInfo, TableRef};
 use statement::{Cte, Range, Ref, Stmt};
 use std::collections::{BTreeMap, BTreeSet};
 use suggest::Suggest;
@@ -54,7 +54,7 @@ pub struct Schema<'a> {
     /// Tables and views, and whether each belongs to the server itself (listed last).
     pub tables: Vec<(&'a TableInfo, bool)>,
     /// Columns read so far, by table name.
-    pub columns: &'a BTreeMap<String, Vec<ColumnInfo>>,
+    pub columns: &'a BTreeMap<TableRef, Vec<ColumnInfo>>,
     pub fks: &'a [ForeignKey],
     pub objects: &'a [DbObject],
 }
@@ -70,7 +70,7 @@ pub struct Completion {
     /// Worth showing before a letter is typed.
     pub auto: bool,
     /// Tables in use whose columns are not in [`Schema::columns`] yet.
-    pub missing: Vec<String>,
+    pub missing: Vec<TableRef>,
     /// Foreign keys would add JOIN suggestions here.
     pub wants_fks: bool,
 }

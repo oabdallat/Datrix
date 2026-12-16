@@ -1,6 +1,6 @@
 //! CSV import into an existing table: parse, map headers to columns, insert in batches.
 
-use datrix_core::{Connection, Dialect};
+use datrix_core::{Connection, Dialect, TableRef};
 
 pub const MAX_FILE: u64 = 128 * 1024 * 1024;
 const BATCH_ROWS: usize = 500;
@@ -104,7 +104,7 @@ pub fn parse_for_table(text: &str, table_cols: &[String]) -> Result<Parsed, Stri
 
 /// Empty fields become NULL, except `""` which is an empty string; everything else is a quoted literal
 /// the database converts to the column type. `first` is the index of `rows[0]` in the whole file.
-fn insert_batch(table: &str, cols: &[String], rows: &[Vec<String>], first: usize, quoted_empty: &std::collections::HashSet<(usize, usize)>, d: Dialect) -> String {
+fn insert_batch(table: &TableRef, cols: &[String], rows: &[Vec<String>], first: usize, quoted_empty: &std::collections::HashSet<(usize, usize)>, d: Dialect) -> String {
     let names = cols.iter().map(|c| d.quote_ident(c)).collect::<Vec<_>>().join(", ");
     let values = rows
         .iter()
@@ -138,11 +138,11 @@ pub(super) fn guard(in_user_tx: bool, d: Dialect) -> Guard {
 
 /// Can a failed insert into `table` be undone? BEGIN succeeds on every MySQL engine, but only
 /// InnoDB/NDB tables actually roll back (MyISAM, MEMORY, ARCHIVE keep what was inserted).
-pub(super) fn rolls_back(conn: &mut dyn Connection, table: &str, d: Dialect) -> bool {
+pub(super) fn rolls_back(conn: &mut dyn Connection, table: &TableRef, d: Dialect) -> bool {
     if d != Dialect::MySql {
         return true;
     }
-    let q = format!("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {}", d.quote_str(table));
+    let q = format!("SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = {}", d.quote_str(&table.name));
     match conn.execute(&q, 1).ok().and_then(|rs| rs.rows.into_iter().next()).and_then(|r| r.into_iter().next()) {
         Some(datrix_core::Value::Text(engine)) => matches!(engine.to_ascii_uppercase().as_str(), "INNODB" | "NDB" | "NDBCLUSTER"),
         _ => true, // cannot tell: assume the common case
@@ -152,8 +152,8 @@ pub(super) fn rolls_back(conn: &mut dyn Connection, table: &str, d: Dialect) -> 
 /// Inserts everything inside one transaction when the driver supports it (a savepoint when the user
 /// already has a transaction open); on any error that is rolled back. Returns the row count and whether
 /// the import was all-or-nothing. When it is not, a failure says how many rows were kept.
-pub fn run(conn: &mut dyn Connection, table: &str, p: &Parsed, d: Dialect, in_user_tx: bool) -> Result<(usize, bool), String> {
-    tracing::info!(table, rows = p.rows.len(), in_user_tx, "csv import");
+pub fn run(conn: &mut dyn Connection, table: &TableRef, p: &Parsed, d: Dialect, in_user_tx: bool) -> Result<(usize, bool), String> {
+    tracing::info!(%table, rows = p.rows.len(), in_user_tx, "csv import");
     let g = guard(in_user_tx, d);
     let began = conn.execute(g.begin, 1).is_ok();
     let atomic = began && rolls_back(conn, table, d);
@@ -221,7 +221,7 @@ mod tests {
         assert!(parse_for_table("id,name\n1\n", &tc).unwrap_err().contains("row 2"));
     }
 
-    fn roundtrip(c: &mut dyn Connection, table: &str, bs: Dialect) {
+    fn roundtrip(c: &mut dyn Connection, table: &TableRef, bs: Dialect) {
         let tricky = "it's \"q\"\nline2, \\ back";
         let rs = ResultSet {
             columns: vec!["id".into(), "name".into()],
@@ -244,7 +244,7 @@ mod tests {
         let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
         let mut c = datrix_sqlite::SqliteDriver.connect(&cfg).unwrap();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, name TEXT)", 1).unwrap();
-        roundtrip(c.as_mut(), "t", Dialect::Ansi);
+        roundtrip(c.as_mut(), &"t".into(), Dialect::Ansi);
     }
 
     fn live_cfg(driver: &str, env: &str, user: &str) -> Option<ConnectionConfig> {
@@ -267,11 +267,11 @@ mod tests {
             let mut c = datrix_postgres::PostgresDriver.connect(&cfg).unwrap();
             c.execute("DROP TABLE IF EXISTS imp_t", 1).unwrap();
             c.execute("CREATE TABLE imp_t(id int primary key, name text)", 1).unwrap();
-            roundtrip(c.as_mut(), "imp_t", Dialect::Ansi);
+            roundtrip(c.as_mut(), &"imp_t".into(), Dialect::Ansi);
             let rs = c.execute("SELECT * FROM imp_t ORDER BY id", 10).unwrap();
-            let e = EditCell { table: "imp_t", rows: &rs, pks: &["id"], row: 0, col: 1, new: Some("O'Neil \\ x") };
+            let e = EditCell { table: &"imp_t".into(), rows: &rs, pks: &["id"], row: 0, col: 1, new: Some("O'Neil \\ x") };
             edit_cell::execute(c.as_mut(), Dialect::Ansi, &e).unwrap();
-            delete_row::execute(c.as_mut(), Dialect::Ansi, "imp_t", &rs, &["id"], 1).unwrap();
+            delete_row::execute(c.as_mut(), Dialect::Ansi, &"imp_t".into(), &rs, &["id"], 1).unwrap();
             let got = c.execute("SELECT name FROM imp_t", 10).unwrap();
             assert_eq!(got.rows, vec![vec![Value::Text("O'Neil \\ x".into())]]);
             c.execute("DROP TABLE imp_t", 1).unwrap();
@@ -280,9 +280,9 @@ mod tests {
             let mut c = datrix_mysql::MysqlDriver.connect(&cfg).unwrap();
             c.execute("DROP TABLE IF EXISTS imp_t", 1).unwrap();
             c.execute("CREATE TABLE imp_t(id int primary key, name text) ENGINE=InnoDB", 1).unwrap();
-            roundtrip(c.as_mut(), "imp_t", Dialect::MySql);
+            roundtrip(c.as_mut(), &"imp_t".into(), Dialect::MySql);
             let rs = c.execute("SELECT * FROM imp_t ORDER BY id", 10).unwrap();
-            let e = EditCell { table: "imp_t", rows: &rs, pks: &["id"], row: 0, col: 1, new: Some("O'Neil \\ x") };
+            let e = EditCell { table: &"imp_t".into(), rows: &rs, pks: &["id"], row: 0, col: 1, new: Some("O'Neil \\ x") };
             edit_cell::execute(c.as_mut(), Dialect::MySql, &e).unwrap();
             let got = c.execute("SELECT name FROM imp_t WHERE id = 1", 10).unwrap();
             assert_eq!(got.rows, vec![vec![Value::Text("O'Neil \\ x".into())]]);
@@ -300,7 +300,7 @@ mod tests {
         let mut c = mem();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT NOT NULL, b TEXT)", 1).unwrap();
         let p = parse_for_table("id,a,b\n1,\"\",\n2,x,\"\"\n", &cols(&["id", "a", "b"])).unwrap();
-        assert_eq!(run(c.as_mut(), "t", &p, Dialect::Ansi, false).unwrap(), (2, true));
+        assert_eq!(run(c.as_mut(), &"t".into(), &p, Dialect::Ansi, false).unwrap(), (2, true));
         let rs = c.execute("SELECT a, b FROM t ORDER BY id", 10).unwrap();
         assert_eq!(rs.rows[0], vec![Value::Text(String::new()), Value::Null]);
         assert_eq!(rs.rows[1], vec![Value::Text("x".into()), Value::Text(String::new())]);
@@ -312,7 +312,7 @@ mod tests {
         let p = parse_for_table(&crate::queries::export_result::csv(&rs), &cols(&["id", "b"])).unwrap();
         let mut c = mem();
         c.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, b TEXT)", 1).unwrap();
-        run(c.as_mut(), "t", &p, Dialect::Ansi, false).unwrap();
+        run(c.as_mut(), &"t".into(), &p, Dialect::Ansi, false).unwrap();
         let got = c.execute("SELECT b FROM t ORDER BY id", 10).unwrap();
         assert_eq!((&got.rows[0][0], &got.rows[1][0]), (&Value::Null, &Value::Text(String::new())));
     }
@@ -324,10 +324,10 @@ mod tests {
         c.execute("BEGIN", 1).unwrap();
         c.execute("INSERT INTO t VALUES (100, 'mine')", 1).unwrap();
         let ok = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["1".into(), "a".into()]], quoted_empty: Default::default() };
-        assert_eq!(run(c.as_mut(), "t", &ok, Dialect::Ansi, true).unwrap(), (1, true));
+        assert_eq!(run(c.as_mut(), &"t".into(), &ok, Dialect::Ansi, true).unwrap(), (1, true));
         // A failing import rolls back only itself.
         let bad = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["2".into(), "b".into()], vec!["1".into(), "dup".into()]], quoted_empty: Default::default() };
-        assert!(run(c.as_mut(), "t", &bad, Dialect::Ansi, true).is_err());
+        assert!(run(c.as_mut(), &"t".into(), &bad, Dialect::Ansi, true).is_err());
         assert_eq!(c.execute("SELECT count(*) FROM t", 1).unwrap().rows[0][0], Value::Int(2), "user row and first import survive");
         // The user's transaction is still open: rolling it back removes everything, committing was never done for them.
         c.execute("ROLLBACK", 1).unwrap();
@@ -342,7 +342,7 @@ mod tests {
         c.execute("DROP TABLE IF EXISTS imp_my", 1).unwrap();
         c.execute("CREATE TABLE imp_my(id int primary key, name text) ENGINE=MyISAM", 1).unwrap();
         let bad = Parsed { columns: cols(&["id", "name"]), rows: vec![vec!["1".into(), "a".into()], vec!["1".into(), "dup".into()]], quoted_empty: Default::default() };
-        let e = run(c.as_mut(), "imp_my", &bad, Dialect::MySql, false).unwrap_err();
+        let e = run(c.as_mut(), &"imp_my".into(), &bad, Dialect::MySql, false).unwrap_err();
         assert!(e.contains("rolled back") && e.contains("kept"), "{e}");
         assert_eq!(c.execute("SELECT count(*) FROM imp_my", 1).unwrap().rows[0][0], Value::Int(1), "MyISAM kept the first row");
         c.execute("DROP TABLE imp_my", 1).unwrap();

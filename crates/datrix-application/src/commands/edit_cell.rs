@@ -3,10 +3,10 @@
 use super::transaction::{Failed, atomic};
 use super::{ensure_one_row, run_one, where_pk};
 use crate::Result;
-use datrix_core::{Connection, Dialect, ResultSet};
+use datrix_core::{Connection, Dialect, ResultSet, TableRef};
 
 pub struct EditCell<'a> {
-    pub table: &'a str,
+    pub table: &'a TableRef,
     pub rows: &'a ResultSet,
     pub pks: &'a [&'a str],
     pub row: usize,
@@ -29,7 +29,7 @@ pub fn execute(conn: &mut dyn Connection, d: Dialect, c: &EditCell) -> Result<()
 }
 
 /// Writes several edits of one table, in this order, all-or-nothing (see [`atomic`]).
-pub fn execute_all(conn: &mut dyn Connection, d: Dialect, table: &str, edits: &[EditCell], in_user_tx: bool) -> std::result::Result<(), Failed> {
+pub fn execute_all(conn: &mut dyn Connection, d: Dialect, table: &TableRef, edits: &[EditCell], in_user_tx: bool) -> std::result::Result<(), Failed> {
     atomic(conn, d, table, in_user_tx, |conn, done| {
         for c in edits {
             execute(conn, d, c).map_err(|e| format!("{e} (row {}, column {})", c.row + 1, c.rows.columns.get(c.col).map_or("?", String::as_str)))?;
@@ -47,20 +47,20 @@ mod tests {
     fn rs() -> ResultSet {
         ResultSet { columns: vec!["id".into(), "name".into()], rows: vec![vec![Value::Int(7), Value::Text("x".into())]], ..Default::default() }
     }
-    fn cell<'a>(rs: &'a ResultSet, pks: &'a [&'a str], new: Option<&'a str>) -> EditCell<'a> {
-        EditCell { table: "public.t", rows: rs, pks, row: 0, col: 1, new }
+    fn cell<'a>(table: &'a TableRef, rs: &'a ResultSet, pks: &'a [&'a str], new: Option<&'a str>) -> EditCell<'a> {
+        EditCell { table, rows: rs, pks, row: 0, col: 1, new }
     }
 
     #[test]
     fn update_is_keyed_and_escaped() {
         let rs = rs();
-        let q = sql(&cell(&rs, &["id"], Some("O'Re\\illy")), Dialect::Ansi).unwrap();
+        let q = sql(&cell(&"public.t".into(), &rs, &["id"], Some("O'Re\\illy")), Dialect::Ansi).unwrap();
         assert_eq!(q, "UPDATE \"public\".\"t\" SET \"name\" = 'O''Re\\illy' WHERE \"id\" = 7");
-        let q = sql(&cell(&rs, &["id"], Some("a\\' OR 1=1 --")), Dialect::MySql).unwrap();
+        let q = sql(&cell(&"public.t".into(), &rs, &["id"], Some("a\\' OR 1=1 --")), Dialect::MySql).unwrap();
         assert!(q.contains("'a\\\\'' OR 1=1 --'"), "{q}");
-        assert!(sql(&cell(&rs, &["missing"], None), Dialect::Ansi).is_err());
-        assert!(sql(&cell(&rs, &[], None), Dialect::Ansi).is_err());
-        assert!(sql(&cell(&rs, &["id"], None), Dialect::Ansi).unwrap().contains("= NULL WHERE"));
+        assert!(sql(&cell(&"public.t".into(), &rs, &["missing"], None), Dialect::Ansi).is_err());
+        assert!(sql(&cell(&"public.t".into(), &rs, &[], None), Dialect::Ansi).is_err());
+        assert!(sql(&cell(&"public.t".into(), &rs, &["id"], None), Dialect::Ansi).unwrap().contains("= NULL WHERE"));
     }
 
     #[test]
@@ -71,7 +71,7 @@ mod tests {
         c.execute("INSERT INTO t VALUES (1,'a'),(2,'b')", 10).unwrap();
         let rs = c.execute("SELECT * FROM t", 10).unwrap();
         let evil = "x'); DROP TABLE t; --";
-        let e = EditCell { table: "t", rows: &rs, pks: &["id"], row: 1, col: 1, new: Some(evil) };
+        let e = EditCell { table: &"t".into(), rows: &rs, pks: &["id"], row: 1, col: 1, new: Some(evil) };
         execute(c.as_mut(), Dialect::Ansi, &e).unwrap();
         let rs = c.execute("SELECT name FROM t ORDER BY id", 10).unwrap();
         assert_eq!(rs.rows, vec![vec![Value::Text("a".into())], vec![Value::Text(evil.into())]]);
@@ -84,7 +84,7 @@ mod tests {
         c.execute("CREATE TABLE t(k INT, v TEXT)", 1).unwrap();
         c.execute("INSERT INTO t VALUES (1,'a'),(1,'b')", 1).unwrap();
         let rs = c.execute("SELECT * FROM t", 10).unwrap();
-        let e = EditCell { table: "t", rows: &rs, pks: &["k"], row: 0, col: 1, new: Some("X") };
+        let e = EditCell { table: &"t".into(), rows: &rs, pks: &["k"], row: 0, col: 1, new: Some("X") };
         let err = execute(c.as_mut(), Dialect::Ansi, &e).unwrap_err().to_string();
         assert!(err.contains("2 rows") && err.contains("nothing was changed"), "{err}");
         let after = c.execute("SELECT v FROM t ORDER BY v", 10).unwrap();

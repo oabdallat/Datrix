@@ -331,8 +331,8 @@ impl Connection for PluginConn {
             _ => unexpected(),
         }
     }
-    fn columns(&mut self, table: &str) -> Result<Vec<ColumnInfo>> {
-        match self.call(Request::Columns(table.into()))? {
+    fn columns(&mut self, table: &datrix_core::TableRef) -> Result<Vec<ColumnInfo>> {
+        match self.call(Request::Columns(table.clone()))? {
             Response::Columns(c) => Ok(c),
             _ => unexpected(),
         }

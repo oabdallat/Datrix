@@ -223,11 +223,10 @@ public class Sidecar {
 
     static void columns(String[] a) throws Exception {
         DatabaseMetaData m = conn.getMetaData();
-        // "schema.table" as listed by TABLES. The host drops a "public" prefix, so a bare name is a table of the
-        // schema called public when there is one, else of the default schema.
-        int dot = a[1].indexOf('.');
-        String schema = dot < 0 ? bareSchema(m) : a[1].substring(0, dot);
-        String table = dot < 0 ? a[1] : a[1].substring(dot + 1);
+        // COLUMNS: table, schema. The host drops "public", so without a schema it is a table of the schema called
+        // public when there is one, else of the default schema.
+        String table = a[1];
+        String schema = a[2].isEmpty() ? bareSchema(m) : a[2];
         Set<String> pk = new HashSet<>();
         try (ResultSet rs = m.getPrimaryKeys(null, schema, table)) { while (rs.next()) pk.add(rs.getString("COLUMN_NAME")); }
         try (ResultSet rs = m.getColumns(null, schema, table, "%")) {

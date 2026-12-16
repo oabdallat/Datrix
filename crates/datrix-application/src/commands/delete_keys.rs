@@ -57,7 +57,7 @@ pub fn execute(conn: &mut dyn Connection, keys: &[String]) -> Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use datrix_core::{ColumnInfo, ResultSet, TableInfo};
+    use datrix_core::{ColumnInfo, ResultSet, TableInfo, TableRef};
 
     /// Answers SCAN in two pages (the first empty, as MATCH often gives) and records every command.
     #[derive(Default)]
@@ -78,7 +78,7 @@ mod tests {
         fn tables(&mut self) -> datrix_core::Result<Vec<TableInfo>> {
             Ok(vec![])
         }
-        fn columns(&mut self, _: &str) -> datrix_core::Result<Vec<ColumnInfo>> {
+        fn columns(&mut self, _: &TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
             Ok(vec![])
         }
     }

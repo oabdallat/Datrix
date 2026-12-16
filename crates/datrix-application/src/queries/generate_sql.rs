@@ -1,6 +1,6 @@
 //! Starter statements for a table, shown in a new editor tab and never run automatically.
 
-use datrix_core::{ColumnInfo, Dialect};
+use datrix_core::{ColumnInfo, Dialect, TableRef};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -19,7 +19,7 @@ pub enum Kind {
 
 /// `cols` may be empty for [`Kind::Select`] and [`Kind::Count`]. Writes always carry a WHERE so a
 /// stray Ctrl+Enter cannot touch every row.
-pub fn sql(kind: Kind, table: &str, cols: &[ColumnInfo], d: Dialect) -> String {
+pub fn sql(kind: Kind, table: &TableRef, cols: &[ColumnInfo], d: Dialect) -> String {
     let t = d.quote_table(table);
     let q = |c: &ColumnInfo| d.quote_ident(&c.name);
     let key: Vec<String> = {
@@ -119,19 +119,19 @@ mod tests {
     fn select_columns_lists_them_in_every_dialect() {
         let cols = [col("id", true), col("name", false)];
         for d in [Dialect::Ansi, Dialect::SqlServer, Dialect::Fetch] {
-            let s = sql(Kind::SelectColumns, "t", &cols, d);
+            let s = sql(Kind::SelectColumns, &"t".into(), &cols, d);
             assert!(s.contains("\"id\"") && !s.contains('*'), "{s}");
         }
-        assert!(sql(Kind::SelectColumns, "t", &cols, Dialect::SqlServer).starts_with("SELECT TOP 100 "));
+        assert!(sql(Kind::SelectColumns, &"t".into(), &cols, Dialect::SqlServer).starts_with("SELECT TOP 100 "));
     }
 
     #[test]
     fn templates_are_quoted_and_writes_keep_a_where() {
         let cols = [col("id", true), col("name", false)];
         let d = Dialect::Ansi;
-        assert_eq!(sql(Kind::Count, "main.t", &[], d), "SELECT COUNT(*)\nFROM \"main\".\"t\";\n");
-        assert_eq!(sql(Kind::Insert, "t", &cols, d), "INSERT INTO \"t\" (\"id\", \"name\")\nVALUES (NULL, NULL);\n");
-        assert_eq!(sql(Kind::Update, "t", &cols, d), "UPDATE \"t\"\nSET \"name\" = NULL\nWHERE \"id\" = NULL;\n");
-        assert_eq!(sql(Kind::Delete, "t", &[], Dialect::MySql), "DELETE FROM `t`\nWHERE <condition>;\n");
+        assert_eq!(sql(Kind::Count, &"main.t".into(), &[], d), "SELECT COUNT(*)\nFROM \"main\".\"t\";\n");
+        assert_eq!(sql(Kind::Insert, &"t".into(), &cols, d), "INSERT INTO \"t\" (\"id\", \"name\")\nVALUES (NULL, NULL);\n");
+        assert_eq!(sql(Kind::Update, &"t".into(), &cols, d), "UPDATE \"t\"\nSET \"name\" = NULL\nWHERE \"id\" = NULL;\n");
+        assert_eq!(sql(Kind::Delete, &"t".into(), &[], Dialect::MySql), "DELETE FROM `t`\nWHERE <condition>;\n");
     }
 }

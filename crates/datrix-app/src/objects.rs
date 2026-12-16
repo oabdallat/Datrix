@@ -7,16 +7,16 @@ use crate::tabs::model::Tab;
 use datrix_application::queries::key_commands;
 use datrix_application::commands::delete_keys;
 use datrix_application::queries::{admin_sql, generate_sql};
-use datrix_core::ColumnInfo;
+use datrix_core::{ColumnInfo, TableRef};
 use iced::Task;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ObjectsMsg {
-    GenSql(String, String, generate_sql::Kind),
+    GenSql(String, TableRef, generate_sql::Kind),
     /// Opens the stored definition of a table or view in a new tab: (session, name, is a view).
-    ShowDdl(String, String, bool),
-    DdlReady(String, String, Result<String, String>),
-    SqlReady(String, String, generate_sql::Kind, Result<Vec<ColumnInfo>, String>),
+    ShowDdl(String, TableRef, bool),
+    DdlReady(String, TableRef, Result<String, String>),
+    SqlReady(String, TableRef, generate_sql::Kind, Result<Vec<ColumnInfo>, String>),
     NewScript(String),
     /// Opens a statement or command in a new tab for review, without running it: (session, tab title, text).
     Script(String, String, String),
@@ -149,7 +149,7 @@ impl App {
         )
     }
 
-    pub(crate) fn generate_sql(&mut self, sess: String, table: String, kind: generate_sql::Kind) -> Task<Msg> {
+    pub(crate) fn generate_sql(&mut self, sess: String, table: TableRef, kind: generate_sql::Kind) -> Task<Msg> {
         use generate_sql::Kind;
         let Some(s) = self.session(&sess) else { return Task::none() };
         match s.cols.get(&table) {
@@ -169,12 +169,12 @@ impl App {
     }
 
     /// Opens the stored definition of a table or view in a new tab: (session, name, is a view).
-    fn show_ddl(&mut self, sess: String, table: String, view: bool) -> Task<Msg> {
+    fn show_ddl(&mut self, sess: String, table: TableRef, view: bool) -> Task<Msg> {
         let Some(sql) = admin_sql::source_query(self.flavor(&sess), self.dialect(&sess), &admin_sql::relation(&table, view)) else {
             return self.update(Msg::Objects(ObjectsMsg::GenSql(sess, table, generate_sql::Kind::Ddl)));
         };
         let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
-        let (name, d) = (table.clone(), self.dialect(&sess));
+        let (name, d) = (table.to_string(), self.dialect(&sess));
         Task::perform(
             blocking(move || {
                 let mut g = take(&conn)?;
@@ -184,7 +184,7 @@ impl App {
         )
     }
 
-    fn ddl_ready(&mut self, sess: String, table: String, r: Result<String, String>) -> Task<Msg> {
+    fn ddl_ready(&mut self, sess: String, table: TableRef, r: Result<String, String>) -> Task<Msg> {
         match r {
             Ok(text) => {
                 self.add_tab(format!("DDL {table}"), &text, Some(sess));
@@ -194,7 +194,7 @@ impl App {
         Task::none()
     }
 
-    fn sql_ready(&mut self, sess: String, table: String, kind: generate_sql::Kind, r: Result<Vec<ColumnInfo>, String>) -> Task<Msg> {
+    fn sql_ready(&mut self, sess: String, table: TableRef, kind: generate_sql::Kind, r: Result<Vec<ColumnInfo>, String>) -> Task<Msg> {
         match r {
             Ok(cols) => {
                 let sql = generate_sql::sql(kind, &table, &cols, self.dialect(&sess));
@@ -203,7 +203,7 @@ impl App {
                 {
                     s.cols.entry(table.clone()).or_insert(cols);
                 }
-                self.add_tab(table, &sql, Some(sess));
+                self.add_tab(table.to_string(), &sql, Some(sess));
             }
             Err(e) => self.status = format!("Could not read columns: {e}"),
         }

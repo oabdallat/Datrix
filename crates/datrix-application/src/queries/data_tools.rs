@@ -1,7 +1,7 @@
 //! Helpers behind the data grid: copy a selection in several formats, turn a cell into a filter,
 //! summarise the numbers in a selection and pretty-print JSON values. No UI, no driver.
 
-use datrix_core::{Dialect, ResultSet, Value};
+use datrix_core::{Dialect, ResultSet, TableRef, Value};
 use std::fmt::Write;
 
 /// How a selection is put on the clipboard.
@@ -83,7 +83,7 @@ fn sql_literal(v: &Value, d: Dialect) -> String {
 
 /// The cells `rows` x `cols` of `rs` (indexes into the result, in the order given) as text.
 /// `table` names the target of `Insert`; without it that format falls back to a placeholder name.
-pub fn copy_text(rs: &ResultSet, rows: &[usize], cols: &[usize], fmt: CopyFmt, headers: bool, table: Option<(&str, Dialect)>) -> String {
+pub fn copy_text(rs: &ResultSet, rows: &[usize], cols: &[usize], fmt: CopyFmt, headers: bool, table: Option<(&TableRef, Dialect)>) -> String {
     let cell = |r: usize, c: usize| rs.rows.get(r).and_then(|row| row.get(c)).unwrap_or(&Value::Null);
     let names: Vec<&str> = cols.iter().map(|&c| rs.columns.get(c).map_or("", String::as_str)).collect();
     let mut out = String::new();
@@ -133,11 +133,11 @@ pub fn copy_text(rs: &ResultSet, rows: &[usize], cols: &[usize], fmt: CopyFmt, h
             out.push_str("\n]");
         }
         CopyFmt::Insert => {
-            let (t, d) = table.map_or(("table_name", Dialect::Ansi), |(t, d)| (t, d));
+            let (t, d) = table.map_or_else(|| (Dialect::Ansi.quote_ident("table_name"), Dialect::Ansi), |(t, d)| (d.quote_table(t), d));
             let col_list = names.iter().map(|n| d.quote_ident(n)).collect::<Vec<_>>().join(", ");
             for &r in rows {
                 let vals = cols.iter().map(|&c| sql_literal(cell(r, c), d)).collect::<Vec<_>>().join(", ");
-                let _ = writeln!(out, "INSERT INTO {} ({col_list}) VALUES ({vals});", d.quote_table(t));
+                let _ = writeln!(out, "INSERT INTO {t} ({col_list}) VALUES ({vals});");
             }
             out.truncate(out.trim_end().len());
         }
@@ -459,8 +459,8 @@ mod tests {
     #[test]
     fn insert_json_and_markdown() {
         let d = Dialect::Ansi;
-        assert_eq!(copy_text(&rs(), &[1], &[0, 1], CopyFmt::Insert, false, Some(("s.t", d))), "INSERT INTO \"s\".\"t\" (\"id\", \"name\") VALUES (2, 'it''s');");
-        assert_eq!(copy_text(&rs(), &[0], &[0, 2], CopyFmt::Insert, false, Some(("t", Dialect::MySql))), "INSERT INTO `t` (`id`, `note`) VALUES (1, NULL);");
+        assert_eq!(copy_text(&rs(), &[1], &[0, 1], CopyFmt::Insert, false, Some((&"s.t".into(), d))), "INSERT INTO \"s\".\"t\" (\"id\", \"name\") VALUES (2, 'it''s');");
+        assert_eq!(copy_text(&rs(), &[0], &[0, 2], CopyFmt::Insert, false, Some((&"t".into(), Dialect::MySql))), "INSERT INTO `t` (`id`, `note`) VALUES (1, NULL);");
         assert_eq!(copy_text(&rs(), &[0], &[0, 2], CopyFmt::Json, false, None), "[\n {\"id\": 1, \"note\": null}\n]");
         let md = copy_text(&rs(), &[0], &[0, 1], CopyFmt::Markdown, false, None);
         assert!(md.starts_with("| id | name |\n| --- | --- |\n| 1 | a\tb |"), "{md}");
