@@ -127,3 +127,17 @@ fn the_form_saves_the_guard_and_a_new_mode_closes_the_session() {
     let r = app.sessions[0].conn.lock().unwrap().execute("CREATE TABLE x(a INT)", 1);
     assert!(r.unwrap_err().to_string().contains("read-only"));
 }
+
+#[test]
+fn a_password_typed_in_the_url_replaces_the_clear_request() {
+    let mut app = saved(&[]);
+    app.saved[0].driver = "jdbc".into();
+    send(&mut app, Msg::Connections(ConnectionsMsg::EditConn("m".into())));
+    let typed = |app: &mut App, url: &str| {
+        app.form.as_mut().unwrap().clear_pw = true;
+        send(app, Msg::Connections(ConnectionsMsg::FormField("url".into(), url.into())));
+        app.form.as_ref().unwrap().clear_pw
+    };
+    assert!(typed(&mut app, "jdbc:x://h/d"), "another host keeps the request");
+    assert!(!typed(&mut app, "jdbc:x://h/d?password=new"));
+}

@@ -1,51 +1,145 @@
 //! Splits a script into statements at top-level `;`, ignoring semicolons inside strings, quoted
 //! identifiers, comments and `$$` bodies. Used by "Run" (statement under the cursor) and "Run script".
 
-/// Lower-cased words of the SQL itself: comments, string literals, quoted identifiers and `$$` bodies are
-/// skipped, so `-- note` before a statement does not hide its keyword and `WHERE a = 'delete'` is not a write.
-pub(crate) fn code_words(sql: &str) -> Vec<String> {
-    let b = sql.as_bytes();
-    let (mut out, mut i) = (vec![], 0usize);
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;
-    while i < b.len() {
-        match b[i] {
-            q @ (b'\'' | b'"' | b'`') => {
-                i += 1;
-                while i < b.len() && !(b[i] == q && b.get(i + 1) != Some(&q)) {
-                    i += if b[i] == q { 2 } else { 1 }; // a doubled quote is an escape
-                }
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'$' if b.get(i + 1) == Some(&b'$') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'$' && b[i + 1] == b'$') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            c if word(c) => {
-                let start = i;
-                while i + 1 < b.len() && word(b[i + 1]) {
-                    i += 1;
-                }
-                out.push(sql[start..=i].to_ascii_lowercase());
-            }
-            _ => {}
+use datrix_core::Dialect;
+
+/// What one database takes as a string, a quoted name or a comment, beyond `'..'`, `".."`, `-- ..` and `/* .. */`.
+#[derive(Clone, Copy)]
+pub(crate) struct Lexis {
+    /// `\` escapes the next character of every string.
+    backslash: bool,
+    /// `\` escapes in `E'..'` only.
+    e_strings: bool,
+    backtick: bool,
+    brackets: bool,
+    /// `$$ .. $$` and `$tag$ .. $tag$`.
+    dollar: bool,
+    hash: bool,
+    nested: bool,
+    /// `--` starts a comment only before a space: `5--1` is 6.
+    spaced_dashes: bool,
+    /// What is in `/*! .. */` (MariaDB also `/*M! .. */`) runs.
+    live_comments: bool,
+}
+
+/// For the editor, which splits and colours text without asking which database it is for.
+const ANY: Lexis = Lexis { backtick: true, dollar: true, ..NONE };
+const NONE: Lexis =
+    Lexis { backslash: false, e_strings: false, backtick: false, brackets: false, dollar: false, hash: false, nested: false, spaced_dashes: false, live_comments: false };
+
+/// Every way a server of this dialect may read a text: a setting can change what a backslash does, and the generic
+/// dialects stand for databases that are not known. A safety check has to hold for all of them.
+pub(crate) fn readings(d: Dialect) -> Vec<Lexis> {
+    let postgres = Lexis { e_strings: true, dollar: true, nested: true, ..NONE };
+    let mysql = Lexis { backslash: true, backtick: true, hash: true, spaced_dashes: true, live_comments: true, ..NONE };
+    let mssql = Lexis { brackets: true, nested: true, ..NONE };
+    let clickhouse = Lexis { backslash: true, backtick: true, hash: true, dollar: true, ..NONE };
+    match d {
+        Dialect::Postgres => vec![postgres, Lexis { backslash: true, ..postgres }],
+        Dialect::MySql => vec![mysql, Lexis { backslash: false, ..mysql }],
+        Dialect::SqlServer => vec![mssql],
+        Dialect::ClickHouse => vec![clickhouse, Lexis { nested: true, ..clickhouse }],
+        // `--x` is a comment everywhere but in MySQL, which is recognised by its banner.
+        Dialect::Ansi | Dialect::Fetch => {
+            let mysql = Lexis { spaced_dashes: false, ..mysql };
+            let sqlite = Lexis { brackets: true, backtick: true, ..NONE };
+            vec![ANY, postgres, Lexis { backslash: true, ..postgres }, mysql, Lexis { backslash: false, ..mysql }, mssql, sqlite, clickhouse]
         }
-        i += 1;
     }
+}
+
+fn word(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80
+}
+
+/// The end of the string, quoted name, comment or `$$` body that starts at `i`; None when none does.
+fn skip(b: &[u8], i: usize, l: Lexis) -> Option<usize> {
+    let at = |n: usize| b.get(n).copied();
+    let line_end = || b[i..].iter().position(|c| *c == b'\n').map_or(b.len(), |n| i + n);
+    let quoted = |close: u8, escapes: bool| {
+        let mut j = i + 1;
+        while let Some(c) = at(j) {
+            if c == close && at(j + 1) != Some(close) {
+                return j + 1;
+            }
+            j += if c == close || (escapes && c == b'\\') { 2 } else { 1 }; // a doubled quote is an escape
+        }
+        b.len()
+    };
+    match b[i] {
+        b'\'' => {
+            let e = l.e_strings && i > 0 && b[i - 1].eq_ignore_ascii_case(&b'e') && (i == 1 || !word(b[i - 2]));
+            Some(quoted(b'\'', l.backslash || e))
+        }
+        b'"' => Some(quoted(b'"', l.backslash && !l.e_strings)), // always a name in PostgreSQL
+        b'`' if l.backtick => Some(quoted(b'`', false)),
+        b'[' if l.brackets => Some(quoted(b']', false)),
+        b'#' if l.hash => Some(line_end()),
+        b'-' if at(i + 1) == Some(b'-') && (!l.spaced_dashes || at(i + 2).is_none_or(|c| c <= b' ')) => Some(line_end()),
+        b'/' if at(i + 1) == Some(b'*') => {
+            if l.live_comments && (b[i + 2..].starts_with(b"!") || b[i + 2..].starts_with(b"M!")) {
+                return None;
+            }
+            let (mut j, mut depth) = (i + 2, 1);
+            while j < b.len() {
+                if b[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        return Some(j);
+                    }
+                } else if l.nested && b[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            Some(b.len())
+        }
+        // `a$$` is a name.
+        b'$' if l.dollar && !(i > 0 && (word(b[i - 1]) || b[i - 1] == b'$')) => {
+            let n = b[i + 1..].iter().position(|c| !word(*c))?;
+            if at(i + 1 + n) != Some(b'$') || b[i + 1].is_ascii_digit() {
+                return None;
+            }
+            let (tag, body) = (&b[i..i + n + 2], i + n + 2);
+            Some(b[body..].windows(tag.len()).position(|w| w == tag).map_or(b.len(), |p| body + p + tag.len()))
+        }
+        _ => None,
+    }
+}
+
+/// The statements of `sql` as one database reads it: byte range, and the lower-cased words of the SQL itself. Comments,
+/// string literals, quoted identifiers and `$$` bodies have no words, so `-- note` before a statement does not hide its
+/// keyword and `WHERE a = 'delete'` is not a write. A statement without words is left out.
+pub(crate) fn worded(sql: &str, l: Lexis) -> Vec<(usize, usize, Vec<String>)> {
+    let b = sql.as_bytes();
+    let (mut out, mut words, mut start, mut i) = (vec![], vec![], 0, 0);
+    while i < b.len() {
+        if let Some(end) = skip(b, i, l) {
+            i = end;
+        } else if word(b[i]) {
+            let from = i;
+            while i < b.len() && (word(b[i]) || b[i] == b'$') {
+                i += 1;
+            }
+            words.push(sql[from..i].to_ascii_lowercase());
+        } else {
+            if b[i] == b';' {
+                out.push((start, i, std::mem::take(&mut words)));
+                start = i + 1;
+            }
+            i += 1;
+        }
+    }
+    out.push((start, b.len(), words));
+    out.retain(|(_, _, w)| !w.is_empty());
     out
+}
+
+pub(crate) fn code_words(sql: &str) -> Vec<String> {
+    worded(sql, ANY).into_iter().flat_map(|(_, _, w)| w).collect()
 }
 
 /// True for a statement that may add, remove or change tables and other objects. On a Redis / Valkey command console
@@ -192,45 +286,13 @@ pub fn statements(sql: &str) -> Vec<(usize, usize)> {
         }
     };
     while i < b.len() {
-        match b[i] {
-            q @ (b'\'' | b'"' | b'`') => {
-                i += 1;
-                while i < b.len() {
-                    if b[i] == q {
-                        if b.get(i + 1) == Some(&q) {
-                            i += 1; // doubled quote is an escape
-                        } else {
-                            break;
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            b'-' if b.get(i + 1) == Some(&b'-') => {
-                while i < b.len() && b[i] != b'\n' {
-                    i += 1;
-                }
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'*' && b[i + 1] == b'/') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b'$' if b.get(i + 1) == Some(&b'$') => {
-                i += 2;
-                while i + 1 < b.len() && !(b[i] == b'$' && b[i + 1] == b'$') {
-                    i += 1;
-                }
-                i += 1;
-            }
-            b';' => {
-                push(start, i, &mut out);
-                start = i + 1;
-            }
-            _ => {}
+        if let Some(end) = skip(b, i, ANY) {
+            i = end;
+            continue;
+        }
+        if b[i] == b';' {
+            push(start, i, &mut out);
+            start = i + 1;
         }
         i += 1;
     }

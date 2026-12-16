@@ -289,10 +289,10 @@ impl Dialect {
             _ => Dialect::Ansi,
         }
     }
-    /// Makes the server refuse writes for the rest of the session, where every server of the dialect can.
+    /// Makes the server refuse writes for the rest of the session, where every server of the dialect can. PostgreSQL
+    /// can too, but behind PgBouncer the setting would reach the other clients of the pool.
     pub fn read_only_session(self) -> Option<&'static str> {
         match self {
-            Dialect::Postgres => Some("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY"),
             Dialect::MySql => Some("SET SESSION TRANSACTION READ ONLY"),
             _ => None,
         }

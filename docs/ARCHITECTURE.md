@@ -149,10 +149,12 @@ or data streams, and before `_delete_by_query`. SQL follows its cursor up to the
 `environment` and `read_only` are saved in `ConnectionConfig::options`, not as fields: the struct is also sent to the
 driver plugins, and a new field would break the installed ones. A read-only connection is wrapped once, when it is
 opened (`application::read_only::wrap`), so the console and every use case pass the same check: only statements known
-to read run. PostgreSQL, MySQL and SQLite sessions are also set read-only on the server
-(`Capabilities::read_only_session`, or the dialect's for ODBC and JDBC). The UI turns its buttons off with
-`App::locked`, which is a convenience, not the guard. On a production connection the editor asks before UPDATE,
-DELETE, DROP and TRUNCATE.
+to read run. The text is read with the quoting and comment rules of the connection's dialect (`sqlsplit::readings`);
+where a setting or an unknown database leaves more than one way to read it, every way must pass. The server refuses
+writes too where it can: MySQL and SQLite by a session setting (`Capabilities::read_only_session`, or the dialect's for
+ODBC and JDBC), PostgreSQL by a read-only transaction around each statement, because older PgBouncer versions hand a
+session setting on to the pool's other clients. The UI turns its buttons off with `App::locked`, which is a
+convenience, not the guard. On a production connection the editor asks before UPDATE, DELETE, DROP and TRUNCATE.
 
 ## Driver install on demand
 

@@ -1,7 +1,7 @@
 mod objects;
 
 use datrix_core::*;
-use postgres::{types::Type, Client, NoTls, SimpleQueryMessage};
+use postgres::{error::SqlState, types::Type, Client, NoTls, SimpleQueryMessage};
 use postgres_native_tls::MakeTlsConnector;
 use std::time::Instant;
 
@@ -104,10 +104,16 @@ fn convert(ty: Option<&Type>, s: Option<&str>) -> Value {
 
 impl PgConn {
     /// Streams a SELECT through a server-side cursor, `FETCH`ing one batch at a time, so memory use
-    /// is bounded by a batch and the consumer can stop at any point. `None` = not cursor-able.
-    fn select_stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<Option<StreamEnd>> {
+    /// is bounded by a batch and the consumer can stop at any point. `None` = not cursor-able; `why` has the error, if one said so.
+    fn select_stream(&mut self, sql: &str, limit: usize, sink: Sink, why: &mut Option<Error>) -> Result<Option<StreamEnd>> {
         let start = Instant::now();
-        let Ok(stmt) = self.0.prepare(sql) else { return Ok(None) };
+        let stmt = match self.0.prepare(sql) {
+            Ok(s) => s,
+            Err(e) => {
+                *why = Some(q(e));
+                return Ok(None);
+            }
+        };
         let types: Vec<Type> = stmt.columns().iter().map(|c| c.type_().clone()).collect();
         let names: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
         let body = sql.trim().trim_end_matches(';');
@@ -120,7 +126,8 @@ impl PgConn {
             Err(_) => return Ok(None),
         };
         let declare = format!("DECLARE datrix_c NO SCROLL CURSOR FOR {body}");
-        if self.0.simple_query(&if in_tx { declare } else { format!("BEGIN READ ONLY; {declare}") }).is_err() {
+        if let Err(e) = self.0.simple_query(&if in_tx { declare } else { format!("BEGIN READ ONLY; {declare}") }) {
+            *why = Some(q(e));
             if !in_tx {
                 let _ = self.0.simple_query("ROLLBACK");
             }
@@ -137,7 +144,10 @@ impl PgConn {
                     Ok(m) => m,
                     // `SELECT nextval(..)` and friends: planning in the read-only cursor transaction succeeds,
                     // the first FETCH is what refuses. Nothing was sent yet, so retry without the cursor.
-                    Err(e) if header.is_some() && e.code() == Some(&postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION) => return Ok(None),
+                    Err(e) if header.is_some() && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) => {
+                        *why = Some(q(e));
+                        return Ok(None);
+                    }
                     Err(e) => return Err(q(e)),
                 };
                 if let Some(columns) = header.take() {
@@ -172,10 +182,10 @@ impl PgConn {
     }
 
     /// Everything that is not a plain SELECT (DDL, DML, multi-statement): buffered.
-    fn run_simple(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
+    fn run_simple(&mut self, sql: &str, limit: usize) -> std::result::Result<ResultSet, postgres::Error> {
         let start = Instant::now();
         let mut rs = ResultSet::default();
-        for m in self.0.simple_query(sql).map_err(q)? {
+        for m in self.0.simple_query(sql)? {
             match m {
                 SimpleQueryMessage::Row(r) => {
                     if rs.columns.is_empty() {
@@ -204,12 +214,18 @@ impl Connection for PgConn {
     }
 
     fn stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
+        let mut why = None;
         if is_select(sql) {
-            if let Some(end) = self.select_stream(sql, limit, sink)? {
+            if let Some(end) = self.select_stream(sql, limit, sink, &mut why)? {
                 return Ok(end);
             }
         }
-        Ok(emit(self.run_simple(sql, limit)?, sink))
+        let rs = self.run_simple(sql, limit).map_err(|e| match why {
+            // The failed attempt above ended the open transaction, and its error is the one that says why.
+            Some(first) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => first,
+            _ => q(e),
+        })?;
+        Ok(emit(rs, sink))
     }
 
     fn canceller(&self) -> Option<Canceller> {
@@ -344,6 +360,10 @@ mod tests {
         assert_eq!(c.execute("SELECT * FROM t_tx", 10).unwrap().rows.len(), 1);
         c.execute("COMMIT", 10).unwrap();
         assert_eq!(c.execute("SELECT * FROM t_tx", 10).unwrap().rows.len(), 1, "the insert survived the SELECT");
+        c.execute("BEGIN", 10).unwrap();
+        let e = c.execute("SELECT * FROM no_such_table", 10).unwrap_err().to_string();
+        assert!(e.contains("no_such_table"), "{e}");
+        c.execute("ROLLBACK", 10).unwrap();
         c.execute("DROP TABLE t_tx", 10).unwrap();
     }
 

@@ -72,7 +72,8 @@ impl App {
     /// True, with the reason in the tab, for text that may write on a read-only connection. (The connection refuses it
     /// too; this comes before any question, and before half a script has run.)
     fn refuse_write(&mut self, id: u64, text: &str, lang: &str) -> bool {
-        if !self.read_only(self.active_tab().session.as_deref()) || read_only::reads(text, lang) {
+        let Some(sess) = self.active_tab().session.clone().filter(|s| self.read_only(Some(s))) else { return false };
+        if read_only::reads(text, lang, self.dialect(&sess)) {
             return false;
         }
         self.status = read_only::REFUSED.into();
@@ -87,7 +88,7 @@ impl App {
         let what = sqlsplit::destructive(text, lang);
         let prod = self.tab(id).and_then(|t| t.session.clone()).filter(|s| self.saved_of(s).is_some_and(|c| c.environment() == Environment::Prod));
         match prod {
-            Some(s) if what.is_some() || read_only::destroys(text, lang) => Some(format!("{} '{s}' is a production connection.", what.unwrap_or("This changes or removes existing data."))),
+            Some(s) if what.is_some() || read_only::destroys(text, lang, self.dialect(&s)) => Some(format!("{} '{s}' is a production connection.", what.unwrap_or("This changes or removes existing data."))),
             _ => what.map(str::to_string),
         }
     }
