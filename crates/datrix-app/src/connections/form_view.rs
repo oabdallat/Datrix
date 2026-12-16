@@ -7,7 +7,7 @@ use crate::icons::Ico;
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn, dbtn, dialog, dinput, monogram, notice, pick, segmented, small, switch};
-use datrix_core::{FieldKind, FieldSpec};
+use datrix_core::{Environment, FieldKind, FieldSpec, OPT_ENVIRONMENT, OPT_READ_ONLY};
 use datrix_plugins as plugins;
 use iced::widget::text::{self};
 use iced::widget::{Column, Row, Space, button, container, row};
@@ -27,8 +27,8 @@ impl Spec<'_> {
     /// Height of the General page, which the other pages keep so that the dialog does not jump.
     fn height(&self, f: &Form) -> f32 {
         let fields = self.fields.iter().filter(|s| !is_toggle(s) && !self.advanced(s)).count();
-        // Name and folder; host and port share a row, but there is a URL below.
-        let rows = 2 + fields + usize::from(self.preset.is_some()) + usize::from(f.original.is_some() && self.provider.is_some_and(|p| p.id != "sqlite"));
+        // Name, folder, environment and access; host and port share a row, but there is a URL below.
+        let rows = 4 + fields + usize::from(self.preset.is_some()) + usize::from(f.original.is_some() && self.provider.is_some_and(|p| p.id != "sqlite"));
         rows as f32 * 39.0
     }
 
@@ -206,6 +206,8 @@ impl App {
             .spacing(10)
             .push(frow("Name", dinput("e.g. Production DB", &f.name).id(CONN_NAME).on_input(|s| Msg::Connections(ConnectionsMsg::FormName(s))).on_submit(submit(f)).width(Fill).into()))
             .push(frow("Folder", pick(folders, FolderOpt(f.folder.clone()), |v| Msg::Connections(ConnectionsMsg::FormFolder(v)))))
+            .push(frow("Environment", environment_choice(f)))
+            .push(frow("Access", read_only_switch(f)))
             .push(th::hline());
         if let Some(p) = spec.provider.filter(|p| p.id != "sqlite" && f.original.is_some()) {
             col = col.push(frow("Driver", variant_choice(p, spec)));
@@ -286,6 +288,23 @@ fn variant_choice<'a>(p: &'static providers::Provider, spec: &Spec) -> El<'a> {
         text(vars[0].label).size(12.5).into()
     };
     row![choice, note].spacing(10).align_y(Center).into()
+}
+
+fn environment_choice<'a>(f: &Form) -> El<'a> {
+    let names = Environment::ALL.map(|e| (e, match e {
+        Environment::None => "None",
+        Environment::Dev => "Dev",
+        Environment::Test => "Test",
+        Environment::Prod => "Prod",
+    }));
+    let cur = f.values.get(OPT_ENVIRONMENT).map_or(Environment::None, |v| Environment::from_key(v));
+    let choice = segmented(&names, cur, |e| Msg::Connections(ConnectionsMsg::FormField(OPT_ENVIRONMENT.into(), e.key().into())));
+    row![choice, hint(if cur == Environment::Prod { "UPDATE, DELETE, DROP and TRUNCATE ask first" } else { "" })].spacing(10).align_y(Center).into()
+}
+
+fn read_only_switch<'a>(f: &Form) -> El<'a> {
+    let on = f.values.get(OPT_READ_ONLY).is_some_and(|v| v == "on");
+    row![switch(on, Msg::Connections(ConnectionsMsg::FormToggle(OPT_READ_ONLY.into(), !on))), text("Read-only").size(12.5), hint("Datrix refuses everything that is not a known read")].spacing(10).align_y(Center).into()
 }
 
 fn ssh_fields<'a>(f: &Form) -> Column<'a, Msg> {

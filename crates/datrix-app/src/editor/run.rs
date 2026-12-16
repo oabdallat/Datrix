@@ -6,6 +6,8 @@ use crate::editor::{EditorMsg, sqlsplit};
 use crate::menu::MenuMsg;
 use crate::tabs::model::Load;
 use datrix_application::queries::fetch_more;
+use datrix_application::read_only;
+use datrix_core::Environment;
 use iced::Task;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -57,11 +59,37 @@ impl App {
             };
             sql = format!("{prefix}{}", sql.trim());
         }
+        if self.refuse_write(id, &sql, lang) {
+            return Task::none();
+        }
         // Asked before the tab changes, so Cancel leaves it as it was.
-        if let Some(what) = sqlsplit::destructive(&sql, lang) {
+        if let Some(what) = self.warning(id, &sql, lang) {
             return self.update(Msg::Menu(MenuMsg::Ask(format!("{what} Run it?"), "Run", Box::new(Msg::Editor(EditorMsg::RunConfirmed(id, sql))))));
         }
         self.update(Msg::Editor(EditorMsg::RunConfirmed(id, sql)))
+    }
+
+    /// True, with the reason in the tab, for text that may write on a read-only connection. (The connection refuses it
+    /// too; this comes before any question, and before half a script has run.)
+    fn refuse_write(&mut self, id: u64, text: &str, lang: &str) -> bool {
+        if !self.read_only(self.active_tab().session.as_deref()) || read_only::reads(text, lang) {
+            return false;
+        }
+        self.status = read_only::REFUSED.into();
+        if let Some(t) = self.tab(id).filter(|t| !t.running && t.table.is_none()) {
+            t.result = Some(Err(read_only::REFUSED.into()));
+        }
+        true
+    }
+
+    /// What to ask before `text` runs, if anything. On a production connection the question names it.
+    fn warning(&mut self, id: u64, text: &str, lang: &str) -> Option<String> {
+        let what = sqlsplit::destructive(text, lang);
+        let prod = self.tab(id).and_then(|t| t.session.clone()).filter(|s| self.saved_of(s).is_some_and(|c| c.environment() == Environment::Prod));
+        match prod {
+            Some(s) if what.is_some() || read_only::destroys(text, lang) => Some(format!("{} '{s}' is a production connection.", what.unwrap_or("This changes or removes existing data."))),
+            _ => what.map(str::to_string),
+        }
     }
 
     pub(super) fn run_script(&mut self) -> Task<Msg> {
@@ -71,7 +99,11 @@ impl App {
         let confirmed = std::mem::take(&mut self.editor.script_confirmed);
         let Some(t) = self.tab(id) else { return Task::none() };
         let text = t.editor.selection().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.editor.text());
-        if let Some(what) = sqlsplit::destructive(&text, lang)
+        // The whole script, before its first statement runs.
+        if self.refuse_write(id, &text, lang) {
+            return Task::none();
+        }
+        if let Some(what) = self.warning(id, &text, lang)
             && !confirmed
         {
             return self.update(Msg::Menu(MenuMsg::Ask(format!("{what} Run the script?"), "Run", Box::new(Msg::Editor(EditorMsg::RunScriptConfirmed)))));

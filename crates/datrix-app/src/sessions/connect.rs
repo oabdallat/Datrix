@@ -7,6 +7,7 @@ use crate::menu::MenuMsg;
 use crate::sessions::{ConnBox, Connected, Hold, Session, SessionsMsg, blocking, objects_or_note};
 use crate::sidebar::tree;
 use datrix_application::queries::probe_dialect;
+use datrix_application::read_only;
 use datrix_plugins as plugins;
 use datrix_tunnel as tunnel;
 use iced::Task;
@@ -47,6 +48,7 @@ impl App {
         self.connect_tab.insert(name.clone(), self.active);
         self.status = format!("Connecting to {name}...");
         let reg = self.registry.clone();
+        let lock = full.read_only().then(|| (self.lang(Some(&name)), self.caps(&name), self.dialect(&name)));
         Task::perform(
             blocking(move || {
                 let mut full = full;
@@ -58,6 +60,9 @@ impl App {
                 let objects = objects_or_note(c.as_mut());
                 let generic = full.driver == "odbc" || (full.driver == "jdbc" && jdbc_preset("jdbc", &full.options).is_none());
                 let dialect = if generic { probe_dialect::execute(c.as_mut()) } else { None };
+                if let Some((lang, caps, d)) = lock {
+                    c = read_only::wrap(c, lang, caps, dialect.unwrap_or(d));
+                }
                 Ok((ConnBox(Arc::new(Mutex::new(c)), cancel), tables, objects, Hold(t.map(Arc::new)), dialect))
             }),
             move |r| Msg::Sessions(SessionsMsg::Connected(name.clone(), r)),

@@ -4,6 +4,7 @@ use crate::app::Msg;
 use crate::icons::{Ico, Tone, icon, logo};
 use crate::theme as th;
 use crate::theme::txt as text;
+use datrix_core::{ConnectionConfig, Environment};
 use iced::widget::text::{self};
 use iced::widget::{Column, Space, button, column, container, mouse_area, pick_list, row, scrollable, text_input, tooltip};
 use iced::{Center, Element, Fill, Theme};
@@ -33,6 +34,9 @@ pub(crate) fn sbtn<'a>(i: Ico, tone: Tone, label: impl text::IntoFragment<'a>, m
 pub(crate) fn one_line<'a>(t: iced::widget::Text<'a, Theme>, max: f32) -> El<'a> {
     container(t.wrapping(text::Wrapping::None)).max_width(max).clip(true).into()
 }
+
+/// Why a control that changes data is off.
+pub(crate) const READ_ONLY: &str = "This connection is read-only";
 
 /// A small hint bubble under a control.
 pub(crate) fn tip<'a>(content: impl Into<El<'a>>, hint: &'static str) -> El<'a> {
@@ -132,6 +136,24 @@ pub(crate) fn empty<'a>(title: &'a str, hint: &'a str) -> El<'a> {
 
 pub(crate) fn meta<'a>(s: impl text::IntoFragment<'a>) -> El<'a> {
     text(s).size(11.5).style(th::t_faint).wrapping(text::Wrapping::None).into()
+}
+
+/// What to know about a connection before touching it: its environment, and a lock when it is read-only.
+pub(crate) fn guard_chips<'a>(c: &ConnectionConfig) -> Option<El<'a>> {
+    let (label, color): (_, fn(&th::Tok) -> iced::Color) = match c.environment() {
+        Environment::None => ("", th::dim),
+        Environment::Dev => ("DEV", th::ok),
+        Environment::Test => ("TEST", th::warn),
+        Environment::Prod => ("PROD", th::red),
+    };
+    let mut r = row![].spacing(4).align_y(Center);
+    if !label.is_empty() {
+        r = r.push(container(text(label).size(9.5).font(th::semibold())).padding([1, 4]).style(th::chip(color)));
+    }
+    if c.read_only() {
+        r = r.push(icon(Ico::Lock, 11.0, Tone::Dim));
+    }
+    (!label.is_empty() || c.read_only()).then(|| r.into())
 }
 
 /// Driver monogram tile (18x16) with a green dot when the connection is live.

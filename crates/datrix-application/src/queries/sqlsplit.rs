@@ -3,7 +3,7 @@
 
 /// Lower-cased words of the SQL itself: comments, string literals, quoted identifiers and `$$` bodies are
 /// skipped, so `-- note` before a statement does not hide its keyword and `WHERE a = 'delete'` is not a write.
-fn code_words(sql: &str) -> Vec<String> {
+pub(crate) fn code_words(sql: &str) -> Vec<String> {
     let b = sql.as_bytes();
     let (mut out, mut i) = (vec![], 0usize);
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80;

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 impl App {
     pub(super) fn select_cell(&mut self, r: usize, c: usize) -> Task<Msg> {
         let (id, shift) = (self.active, self.window.mods.shift());
+        let locked = self.read_only(self.active_tab().session.as_deref());
         let Some(t) = self.tab(id) else { return Task::none() };
         // Shift+click extends the selection to a block.
         if shift && t.selected.is_some() && t.editing.is_none() {
@@ -36,7 +37,7 @@ impl App {
         if t.editing != Some((r, c)) {
             t.edit = t.current(r, c);
         }
-        if double && t.table.is_some() && !t.refreshing() {
+        if double && !locked && t.table.is_some() && !t.refreshing() {
             t.editing = Some((r, c));
             return Task::batch([iced::widget::operation::focus(grid::EDIT_ID), iced::widget::operation::select_all(grid::EDIT_ID)]);
         }
