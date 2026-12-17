@@ -1,10 +1,13 @@
 //! Needs: DATRIX_TEST_PLUGIN_PG=<path to datrix-plugin-postgres exe> and DATRIX_TEST_PG=host:port.
 
-use datrix_core::{ConnectionConfig, Registry, Value};
+use datrix_core::{Connection, ConnectionConfig, Registry, Value};
 use datrix_plugins::*;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
+use datrix_plugin_api::{read_frame, write_frame, Request, Response};
 use std::fs;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 #[test]
 fn signed_install_connect_isolate_and_tamper() {
@@ -96,21 +99,13 @@ fn signed_install_connect_isolate_and_tamper() {
     assert!(end.truncated && seen < 1200);
     assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1, "plugin still answers after an early stop");
 
-    // Cancel ends the process; the connection can be opened again, and cancelled again.
-    let cancel = c.canceller().unwrap();
-    assert!(!c.reopen().unwrap());
-    for _ in 0..2 {
-        cancel();
-        assert!(c.execute("SELECT 1", 1).is_err());
-        assert!(c.reopen().unwrap());
-        assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1);
-    }
+    cancels_on_the_server(&reg, &cfg, c.as_mut(), &plug_dir.join("postgres").join(exe_name("postgres")));
 
     // Crash isolation: kill the plugin process; the host survives and reports an error.
     #[cfg(windows)]
     let _ = std::process::Command::new("taskkill").args(["/F", "/IM", "datrix-plugin-postgres.exe"]).output();
     #[cfg(not(windows))]
-    let _ = std::process::Command::new("pkill").args(["-9", "-f", "datrix-plugin-postgres"]).output();
+    let _ = std::process::Command::new("pkill").args(["-9", "-f", "datrix-e2e-.*datrix-plugin-postgres"]).output();
     let err = c.execute("SELECT 1", 1).unwrap_err().to_string();
     assert!(err.contains("plugin"), "{err}");
     drop(c);
@@ -129,6 +124,76 @@ fn signed_install_connect_isolate_and_tamper() {
     let _ = fs::remove_dir_all(root);
 }
 
+fn cancels_on_the_server(reg: &Registry, cfg: &ConnectionConfig, c: &mut dyn Connection, exe: &std::path::Path) {
+    // Cancel stops the statement on the server, not only the plugin: a write that went on would be committed.
+    let cancel = c.canceller().unwrap();
+    let mut other = reg.connect(cfg).unwrap();
+    let mut left = |what: &str| {
+        let n = other.execute("SELECT (SELECT count(*) FROM e2e_cancel), (SELECT count(*) FROM pg_stat_activity WHERE state = 'active' AND query LIKE 'INSERT INTO e2e_cancel%')", 1).unwrap();
+        assert_eq!(n.rows[0], [Value::Int(0), Value::Int(0)], "{what}: rows written, statements still running");
+    };
+    let slow = "INSERT INTO e2e_cancel SELECT 1 FROM pg_sleep(8)";
+    let later = |ms, f: Box<dyn Fn() + Send>| std::thread::spawn(move || { std::thread::sleep(Duration::from_millis(ms)); f() });
+    c.execute("DROP TABLE IF EXISTS e2e_cancel", 1).unwrap();
+    c.execute("CREATE TABLE e2e_cancel(a int)", 1).unwrap();
+    cancel(); // nothing runs: no effect on what comes next
+    for _ in 0..2 {
+        let (cancel, t) = (cancel.clone(), Instant::now());
+        let stop = later(500, Box::new(move || cancel()));
+        let err = c.execute(slow, 1).unwrap_err().to_string();
+        stop.join().unwrap();
+        assert!(err.contains("cancel") && t.elapsed() < Duration::from_secs(4), "{err} after {:?}", t.elapsed());
+        assert!(!c.closed() && !c.reopen().unwrap(), "the connection stays");
+        left("cancelled");
+    }
+
+    // The host goes away (it crashed, say) while a statement runs: the plugin cancels it and ends.
+    {
+        let mut p = std::process::Command::new(exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+        let (mut tx, mut rx) = (p.stdin.take().unwrap(), p.stdout.take().unwrap());
+        write_frame(&mut tx, &Request::Connect(cfg.clone())).unwrap();
+        assert!(matches!(read_frame(&mut rx).unwrap(), Response::Ok));
+        write_frame(&mut tx, &Request::Execute { sql: slow.into(), limit: 1 }).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        drop((tx, rx));
+        let t = Instant::now();
+        p.wait().unwrap();
+        assert!(t.elapsed() < Duration::from_secs(4), "{:?}", t.elapsed());
+        left("host gone");
+    }
+
+    // A plugin that does not react to Cancel is ended; the connection can be opened again.
+    #[cfg(unix)]
+    {
+        let cancel = cancel.clone();
+        let stuck = later(500, Box::new(move || {
+            let _ = std::process::Command::new("pkill").args(["-STOP", "-f", "datrix-e2e-.*datrix-plugin-postgres"]).output();
+            cancel()
+        }));
+        assert!(c.execute("SELECT pg_sleep(30)", 1).is_err());
+        stuck.join().unwrap();
+        let _ = std::process::Command::new("pkill").args(["-CONT", "-f", "datrix-e2e-.*datrix-plugin-postgres"]).output();
+        assert!(c.closed() && c.reopen().unwrap() && !c.closed());
+        assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1);
+    }
+    c.execute("DROP TABLE e2e_cancel", 1).unwrap();
+}
+
+/// Cancel read after the command's reply was sent (it just finished): the plugin, which cannot cancel, goes on.
+fn late_cancel_is_ignored(exe: &str, cfg: &ConnectionConfig) {
+    let mut p = std::process::Command::new(exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let (mut tx, mut rx) = (p.stdin.take().unwrap(), p.stdout.take().unwrap());
+    write_frame(&mut tx, &Request::Connect(cfg.clone())).unwrap();
+    assert!(matches!(read_frame(&mut rx).unwrap(), Response::Ok));
+    for _ in 0..20 {
+        write_frame(&mut tx, &Request::Execute { sql: "PING".into(), limit: 1 }).unwrap();
+        assert!(matches!(read_frame(&mut rx).expect("the plugin is gone"), Response::Result(_)));
+        write_frame(&mut tx, &Request::Cancel).unwrap();
+    }
+    drop((tx, rx));
+    p.wait().unwrap();
+}
+
 /// Needs: DATRIX_TEST_PLUGIN_REDIS=<path to datrix-plugin-redis exe> and DATRIX_TEST_REDIS=host:port (TLS off).
 #[test]
 fn redis_plugin_console_and_keys_cross_the_process_boundary() {
@@ -136,10 +201,12 @@ fn redis_plugin_console_and_keys_cross_the_process_boundary() {
     let (id, name, fields) = host::probe(exe.as_ref(), std::time::Duration::from_secs(10)).unwrap();
     assert_eq!(id, "redis");
     let mut reg = Registry::default();
-    reg.register(Box::new(ProcessDriver::new(&id, &name, &fields, exe.into())));
+    reg.register(Box::new(ProcessDriver::new(&id, &name, &fields, (&exe).into())));
     let (h, p) = hp.split_once(':').unwrap();
     let options = [("host", h), ("port", p), ("database", "db14"), ("tls", "off")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    let mut c = reg.connect(&ConnectionConfig { name: "t".into(), driver: "redis".into(), options }).unwrap();
+    let cfg = ConnectionConfig { name: "t".into(), driver: "redis".into(), options };
+    late_cancel_is_ignored(&exe, &cfg);
+    let mut c = reg.connect(&cfg).unwrap();
     c.execute("FLUSHDB\nRPUSH e2e:l a b c", 1).unwrap();
     assert_eq!(c.execute("LRANGE e2e:l 0 -1", 10).unwrap().rows, vec![vec![Value::Text("a".into())], vec![Value::Text("b".into())], vec![Value::Text("c".into())]]);
     assert!(c.execute("NOSUCHCOMMAND", 1).unwrap_err().to_string().to_lowercase().contains("unknown"));

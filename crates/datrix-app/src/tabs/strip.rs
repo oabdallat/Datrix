@@ -4,6 +4,7 @@ use crate::app::{App, Msg};
 use crate::drivers::DriversMsg;
 use crate::er::ErMsg;
 use crate::icons::{Ico, Tone, icon};
+use crate::menu::{MenuMsg, Target};
 use crate::tabs::TabsMsg;
 use crate::theme as th;
 use crate::theme::txt as text;
@@ -53,7 +54,7 @@ impl Operation for RevealTab {
 
 impl App {
     /// One tab cell: 2px accent line on top when active, a type marker, the name, then a close button.
-    fn strip_tab<'a>(&self, marker: El<'a>, title: String, on: bool, select: Option<Msg>, close: Msg) -> El<'a> {
+    fn strip_tab<'a>(&self, marker: El<'a>, title: String, on: bool, select: Option<Msg>, close: Msg, menu: Msg) -> El<'a> {
         let title: String = if title.chars().count() > 24 { format!("{}...", title.chars().take(24).collect::<String>()) } else { title };
         let label = button(row![marker, text(title).size(12.5)].spacing(7).align_y(Center)).on_press_maybe(select).padding(Padding { top: 0.0, right: 4.0, bottom: 0.0, left: 12.0 }).style(th::tab_btn(on));
         let x = button(container(icon(Ico::Close, 11.0, Tone::Faint)).center(18)).on_press(close.clone()).padding(0).style(th::ghost);
@@ -67,7 +68,7 @@ impl App {
         if on {
             outer = outer.id(TAB_ON_ID);
         }
-        row![mouse_area(outer).on_middle_press(close), th::vline()].into()
+        row![mouse_area(outer).on_middle_press(close).on_right_press(menu), th::vline()].into()
     }
 
     pub(crate) fn tab_strip(&self) -> El<'_> {
@@ -84,12 +85,12 @@ impl App {
                 Some(chips) => row![marker, chips].spacing(6).align_y(Center).into(),
                 None => marker,
             };
-            tabs = tabs.push(self.strip_tab(marker, t.title.clone(), on, Some(Msg::Tabs(TabsMsg::SelectTab(t.id))), Msg::Tabs(TabsMsg::CloseTab(t.id))));
+            tabs = tabs.push(self.strip_tab(marker, t.title.clone(), on, Some(Msg::Tabs(TabsMsg::SelectTab(t.id))), Msg::Tabs(TabsMsg::CloseTab(t.id)), Msg::Menu(MenuMsg::Open(Target::Tab(t.id)))));
         }
         if let Some(e) = &self.er {
-            tabs = tabs.push(self.strip_tab(icon(Ico::Er, 13.0, Tone::Accent).into(), format!("ER \u{b7} {}", e.session), true, None, Msg::Er(ErMsg::Close)));
+            tabs = tabs.push(self.strip_tab(icon(Ico::Er, 13.0, Tone::Accent).into(), format!("ER \u{b7} {}", e.session), true, None, Msg::Er(ErMsg::Close), Msg::Menu(MenuMsg::Open(Target::Page))));
         } else if self.drivers.open {
-            tabs = tabs.push(self.strip_tab(icon(Ico::Plugins, 13.0, Tone::Accent).into(), "Drivers & plugins".into(), true, None, Msg::Drivers(DriversMsg::Close)));
+            tabs = tabs.push(self.strip_tab(icon(Ico::Plugins, 13.0, Tone::Accent).into(), "Drivers & plugins".into(), true, None, Msg::Drivers(DriversMsg::Close), Msg::Menu(MenuMsg::Open(Target::Page))));
         }
         if self.can_new_query() {
             tabs = tabs.push(container(tip(button(container(icon(Ico::Plus, 14.0, Tone::Dim)).center(24)).on_press(Msg::Tabs(TabsMsg::NewTab)).padding(0).style(th::ghost), "New query \u{b7} Ctrl+T")).padding([0, 6]));

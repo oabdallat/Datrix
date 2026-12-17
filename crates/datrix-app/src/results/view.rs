@@ -54,6 +54,7 @@ impl App {
         match &tab.result {
             None if tab.running => empty("Running...", "Rows appear as they arrive."),
             None if tab.session.is_none() => empty("Not connected", "Pick a connection in the sidebar, or create one with New connection."),
+            None if tab.session.as_deref().is_some_and(|s| self.session(s).is_none()) => empty("Not connected", "This tab belongs to a connection that is not open. Connect to run it."),
             None => empty("Ready", match self.lang(tab.session.as_deref()) {
                 "CMD" => "Write a command and press Ctrl + Enter, or click a key in the sidebar.",
                 _ => "Write a query and press Ctrl + Enter, or right-click a table in the sidebar.",

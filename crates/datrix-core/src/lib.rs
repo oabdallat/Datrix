@@ -464,6 +464,14 @@ pub trait Connection: Send {
     fn canceller(&self) -> Option<Canceller> {
         None
     }
+    /// Whether a transaction is open, where the driver can tell without asking the server.
+    fn in_transaction(&self) -> Option<bool> {
+        None
+    }
+    /// Cancelling had to close the connection, so its transaction is gone; [`reopen`](Self::reopen) opens it again.
+    fn closed(&self) -> bool {
+        false
+    }
     /// Opens the connection again if cancelling closed it; true when that was needed. Whatever was open with it (a
     /// transaction, temporary tables) is gone, so this is only for the start of a piece of work, never inside one.
     fn reopen(&mut self) -> Result<bool> {

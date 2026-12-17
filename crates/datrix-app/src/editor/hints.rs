@@ -7,7 +7,7 @@ use crate::editor::{EditorMsg, sqlsplit};
 use crate::icons::{Ico, Tone, icon};
 use crate::sessions::{RETRY, blocking, with_conn};
 use crate::sidebar::tree;
-use crate::tabs::model::Tab;
+use crate::tabs::model::{Tab, typed_char};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::El;
@@ -59,22 +59,16 @@ impl App {
 
     /// An action of the SQL editor: typing opens or narrows the list, everything else closes it.
     pub(crate) fn edit_sql(&mut self, a: Action) -> Task<Msg> {
-        let typed = match &a {
-            Action::Edit(Edit::Insert(c)) => Some(*c),
-            // An input method hands over ordinary letters one by one as pasted text.
-            Action::Edit(Edit::Paste(s)) if s.chars().count() == 1 => s.chars().next(),
-            _ => None,
-        };
+        let typed = typed_char(&a);
         let narrow = matches!(a, Action::Edit(Edit::Backspace | Edit::Delete)) && self.hints_open();
         let (id, text_height) = (self.active, self.editor.height - 16.0);
         if let Some(t) = self.tab(id) {
-            t.typed |= a.is_edit();
             // The wheel also turns the text of an editor without the focus, which draws no caret to tell the place.
             if let Action::Scroll { lines } = a {
                 let last = t.editor.line_count() as f32 * EDITOR_LH - text_height;
                 t.top = (t.top + lines as f32 * EDITOR_LH).min(last).max(0.0);
             }
-            t.editor.perform(a);
+            t.perform(a);
         }
         if narrow || typed.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ' ' | '(' | '"' | '`' | '[' | ':' | '$' | '#')) {
             let asked = narrow && self.editor.hints.as_ref().is_some_and(|h| h.asked);
@@ -232,8 +226,7 @@ impl App {
         if h.c.start < h.c.end {
             t.editor.move_to(Cursor { position: pos(h.c.end), selection: Some(pos(h.c.start)) });
         }
-        t.typed = true;
-        t.editor.perform(Action::Edit(Edit::Paste(Arc::new(item.insert.clone()))));
+        t.perform(Action::Edit(Edit::Paste(Arc::new(item.insert.clone()))));
         // `schema.` and `count(` lead straight to the next choice.
         if item.insert.ends_with(['.', '(']) { self.suggest(false) } else { Task::none() }
     }
@@ -350,6 +343,12 @@ impl Widget<Msg, Theme, iced::Renderer> for Watch<'_> {
     fn update(&mut self, tree: &mut Tree, event: &Event, layout: Lay<'_>, cursor: mouse::Cursor, renderer: &iced::Renderer, clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, Msg>, viewport: &Rectangle) {
         let before = std::mem::replace(shell.input_method_mut(), InputMethod::Disabled);
         self.editor.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        if matches!(event, Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)))
+            && let Some(p) = cursor.position_in(layout.bounds())
+        {
+            shell.publish(Msg::Editor(EditorMsg::RightClick(p - Vector::new(0.0, 8.0)))); // the editor's top padding
+            shell.capture_event();
+        }
         if matches!(event, Event::Window(iced::window::Event::RedrawRequested(_))) {
             let caret = match shell.input_method() {
                 InputMethod::Enabled { cursor, .. } => Some(cursor.position()),

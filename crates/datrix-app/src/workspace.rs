@@ -5,11 +5,11 @@ use crate::editor::EditorMsg;
 use crate::icons::{Ico, Tone, icon};
 use crate::results::import::import_bar;
 use crate::results::{ResTab, ResultsMsg, TableView};
-use crate::tabs::TabsMsg;
+use crate::sessions::SessionsMsg;
 use crate::tabs::model::Tab;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, input, one_line, pick, sbtn, segmented, small, tip};
+use crate::widgets::{El, input, one_line, sbtn, segmented, small, tip};
 use iced::widget::{Column, Space, button, column, container, row};
 use iced::{Center, Fill};
 
@@ -91,13 +91,18 @@ impl App {
             }
         }
         let who: El = match tab.session.as_deref() {
-            // The only way to move a script to another connection.
-            Some(s) if self.sessions.len() > 1 && !tab.running => {
-                let open = self.sessions.iter().map(|s| s.name.clone()).collect();
-                let choice = container(pick(open, s.to_string(), |s| Msg::Tabs(TabsMsg::UseSession(s)))).width(if narrow { 140.0 } else { 220.0 });
-                tip(row![container(Space::new()).width(7).height(7).style(th::dot(true)), choice].spacing(6).align_y(Center), "The connection this tab runs on")
+            Some(s) => {
+                let open = self.session(s).is_some();
+                let name = one_line(text(s).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 });
+                let who = tip(row![container(Space::new()).width(7).height(7).style(th::dot(open)), name].spacing(6).align_y(Center), "The connection this tab belongs to");
+                if open {
+                    who
+                } else {
+                    let busy = self.connecting.contains(s);
+                    let connect = sbtn(Ico::Plug, Tone::Ink, if busy { "Connecting..." } else { "Connect" }, (!busy).then(|| Msg::Sessions(SessionsMsg::Connect(s.to_string()))), th::subtle);
+                    row![who, connect].spacing(6).align_y(Center).into()
+                }
             }
-            Some(s) => row![container(Space::new()).width(7).height(7).style(th::dot(true)), one_line(text(s).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 })].spacing(6).align_y(Center).into(),
             None => text("Not connected").size(12).style(th::t_faint).into(),
         };
         t = t.push(container(Space::new()).width(1).height(16).style(th::divider)).push(who);

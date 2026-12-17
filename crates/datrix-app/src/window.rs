@@ -6,7 +6,7 @@ use crate::editor::view::EDITOR_ID;
 use crate::menu::MenuMsg;
 use crate::platform::{on_screen, set_big_icon};
 use crate::results::edits::EditsMsg;
-use crate::sessions::SessionsMsg;
+use crate::sessions::{Conn, SessionsMsg, blocking, wait_free};
 use crate::sidebar::{SIDEBAR_MAX, SIDEBAR_MIN, SidebarMsg};
 use crate::widgets::DIALOG_ID;
 use iced::advanced::widget::operation::{self, Operation, Outcome};
@@ -116,7 +116,13 @@ impl App {
             // Close: the window's rectangle and state as it is now, then save and close.
             WindowMsg::CloseNow => {
                 let s = self.window.size;
-                iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, true)))
+                let place = move || iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, true)));
+                let stopped = self.stop_all();
+                if stopped.is_empty() {
+                    return place();
+                }
+                self.status = "Stopping what still runs...".into();
+                Task::perform(blocking(move || { wait_free(&stopped); Ok(()) }), |_| ()).then(move |()| place())
             }
             // Asked in this order (size when the event fired, then position, then maximized), a maximize at
             // any point in between shows up in the last answer and the rectangle is not taken.
@@ -153,16 +159,36 @@ impl App {
         }
     }
 
+    /// Stops the statements that still run, and returns their connections.
+    fn stop_all(&mut self) -> Vec<Conn> {
+        let running: Vec<u64> = self.tabs.iter().filter(|t| t.running).map(|t| t.id).collect();
+        running.into_iter().filter_map(|id| self.stop_tab(id)).collect()
+    }
+
     fn ask_quit(&mut self) -> Task<Msg> {
         let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
-        if pending.is_empty() {
+        let mut text = vec![];
+        if !pending.is_empty() {
+            text.push(format!("{} has uncommitted changes. Quitting rolls them back. Cancel, then use Commit in the toolbar to keep them.", pending.join(", ")));
+        }
+        let list = |names: Vec<String>| {
+            let more = if names.len() > 5 { format!(" and {} more", names.len() - 5) } else { String::new() };
+            format!("{}{more}.", names[..names.len().min(5)].join(", "))
+        };
+        // Rows of a table tab are only being read: nothing to ask about.
+        let running: Vec<String> = self.tabs.iter().filter(|t| t.running && t.table.is_none()).map(|t| format!("'{}'", t.title)).collect();
+        if !running.is_empty() {
+            text.push(format!("Still running, and stopped when you quit: {}", list(running)));
+        }
+        let unsaved: Vec<String> = self.tabs.iter().filter_map(|t| Some(format!("'{}' ({})", t.title, t.unsaved()?))).collect();
+        if !unsaved.is_empty() {
+            text.push(format!("Not saved anywhere, and lost when you quit: {}", list(unsaved)));
+        }
+        if text.is_empty() {
             return self.update(Msg::Window(WindowMsg::CloseNow));
         }
-        self.update(Msg::Menu(MenuMsg::Ask(
-            format!("{} has uncommitted changes. Quitting rolls them back. Cancel, then use Commit in the toolbar to keep them.", pending.join(", ")),
-            "Roll back and quit",
-            Box::new(Msg::Window(WindowMsg::CloseNow)),
-        )))
+        let ok = if pending.is_empty() { "Quit" } else { "Roll back and quit" };
+        self.update(Msg::Menu(MenuMsg::Ask(text.join("\n\n"), ok, Box::new(Msg::Window(WindowMsg::CloseNow)))))
     }
 
     /// ...and whether it is maximized.

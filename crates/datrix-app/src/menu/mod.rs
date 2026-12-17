@@ -49,6 +49,12 @@ pub(crate) enum Target {
     Column(String),
     /// A cell (row, column) of the active tab's grid.
     Cell(usize, usize),
+    /// A tab of the strip.
+    Tab(u64),
+    /// The tab of the page drawn over the others (ER diagram, Drivers).
+    Page,
+    /// The SQL editor of the active tab.
+    Editor,
     /// More export formats for the active result.
     Export,
     Blank,
@@ -162,10 +168,13 @@ impl App {
     }
 
     fn ask(&mut self, mut text: String, ok: &'static str, then: Msg) -> Task<Msg> {
-        if let Msg::Connections(ConnectionsMsg::DeleteConn(n)) = &then
-            && !self.pending_sessions(n).is_empty()
-        {
-            text.push_str(" It has uncommitted changes, which will be rolled back.");
+        if let Msg::Connections(ConnectionsMsg::DeleteConn(n)) = &then {
+            if let Some(running) = self.queries_on(n) {
+                text.push_str(&format!(" Still running on it, and stopped when you delete it: {running}."));
+            }
+            if !self.pending_sessions(n).is_empty() {
+                text.push_str(" It has uncommitted changes, which will be rolled back.");
+            }
         }
         self.menu = None;
         self.confirm = Some(Confirm { text, ok, then });
@@ -261,7 +270,7 @@ impl App {
         .padding(22)
         .width(400)
         .style(th::menu_box);
-        mouse_area(container(dialog).center(Fill).style(th::scrim)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).on_middle_press(Msg::Noop).into()
+        mouse_area(container(dialog).center(Fill).style(th::scrim)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
     }
 }
 

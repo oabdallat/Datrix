@@ -192,7 +192,7 @@ impl App {
             .max_width(840)
             .max_height(580)
             .style(th::dialog);
-        mouse_area(container(card).center(Fill).padding(16).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).into()
+        mouse_area(container(card).center(Fill).padding(16).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
     }
 
     /// Another window may have switched the history off: that holds here too, and is not to be overwritten. Never the

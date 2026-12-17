@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// An app whose store is a folder of its own, removed at the end.
-struct Kept {
-    app: App,
+pub(super) struct Kept {
+    pub(super) app: App,
     dir: PathBuf,
 }
 
@@ -30,7 +30,7 @@ impl Drop for Kept {
 
 impl Kept {
     /// A query tab with `sql` on a database with one table `t` holding 1 and 2.
-    fn new(name: &str, sql: &str) -> Self {
+    pub(super) fn new(name: &str, sql: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("datrix-app-history-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = browsing(&["CREATE TABLE t(a INT)", "INSERT INTO t VALUES (1), (2)"], "t");
@@ -39,7 +39,7 @@ impl Kept {
         Self { app, dir }
     }
 
-    fn history(&self) -> Vec<HistoryEntry> {
+    pub(super) fn history(&self) -> Vec<HistoryEntry> {
         self.app.store.as_ref().unwrap().history().unwrap()
     }
 
@@ -194,7 +194,7 @@ fn a_statement_belongs_to_the_connection_it_started_on() {
     let running = k.app.update(Msg::Editor(EditorMsg::Run));
     let id = k.app.active;
     send(&mut k.app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into())));
-    assert_eq!(k.app.tab(id).unwrap().session, None);
+    assert_eq!(k.app.tab(id).unwrap().session.as_deref(), Some("m"));
     k.app.tab(id).unwrap().session = Some("staging".into());
     super::finish(&mut k.app, running);
     let all = k.history();
@@ -229,6 +229,11 @@ fn a_statement_never_moves_to_another_database_unasked() {
     click(&mut k.app, 1);
     assert_eq!((k.text(), k.app.active_tab().session.as_deref()), ("SELECT 1".to_string(), None));
     assert!(k.app.status.contains("prod"), "{}", k.app.status);
+    // A connection that only is not open gets its tab.
+    k.app.saved.push(datrix_core::ConnectionConfig { name: "prod".into(), driver: "sqlite".into(), options: Default::default() });
+    click(&mut k.app, 1);
+    click(&mut k.app, 1);
+    assert_eq!((k.text(), k.app.active_tab().session.as_deref()), ("SELECT 1".to_string(), Some("prod")));
 }
 
 #[test]
@@ -248,7 +253,7 @@ fn a_change_that_beat_the_stop_button_is_no_failure() {
     send(&mut k.app, Msg::Editor(EditorMsg::CancelRun));
     let (id, run) = (k.app.active, k.app.active_tab().run);
     let end = datrix_core::StreamEnd { affected: Some(500), elapsed_ms: 1, truncated: false };
-    send(&mut k.app, Msg::Editor(EditorMsg::Stream(id, run, StreamEvent::End(Ok(end)))));
+    send(&mut k.app, Msg::Editor(EditorMsg::Stream(id, run, StreamEvent::End(Ok(end), Default::default()))));
     let all = k.history();
     assert_eq!((all[0].rows, all[0].error.as_deref()), (Some(500), None));
 }

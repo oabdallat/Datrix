@@ -75,6 +75,9 @@ impl App {
             Some("This connection has uncommitted changes: commit or roll them back before changing Read-only".to_string())
         } else if relock.as_ref().is_some_and(|o| self.connecting.iter().any(|n| nested(n, o))) {
             Some("This connection is being opened: wait for it before changing Read-only".to_string())
+        } else if let Some(running) = original.as_deref().filter(|o| *o != cfg.name || relock.is_some()).and_then(|o| self.queries_on(o)) {
+            // Both close the connection, which stops what runs on it.
+            Some(format!("Still running on this connection: {running}. Wait for it or stop it before changing the name or Read-only"))
         } else if let Some(e) = self.name_problem(&cfg.name) {
             Some(e)
         } else {
@@ -106,7 +109,8 @@ impl App {
                 }
                 if let Some(o) = original.filter(|o| *o != cfg.name) {
                     self.sidebar.layout.rename_conn(&o, &cfg.name);
-                    let _ = self.update(Msg::Sessions(SessionsMsg::DisconnectNow(o)));
+                    let _ = self.update(Msg::Sessions(SessionsMsg::DisconnectNow(o.clone())));
+                    self.move_tabs(&o, Some(&cfg.name));
                 }
                 if let Some(f) = self.form.take() {
                     self.sidebar.layout.place(&cfg.name, &f.folder);

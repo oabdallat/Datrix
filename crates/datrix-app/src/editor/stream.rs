@@ -3,13 +3,13 @@
 use crate::app::{App, Msg};
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::results::grid;
-use crate::sessions::take_in_tx;
+use crate::sessions::{Held, Stop, not_connected, take_in_tx};
 use crate::tabs::model::Load;
+use datrix_application::commands::transaction;
 use datrix_application::queries::fetch_more;
 use datrix_core::{Batch, ResultSet, StreamEnd};
 use iced::Task;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Rows one query run reads before it offers "Fetch more".
 pub(crate) const ROW_LIMIT: usize = 100_000;
@@ -21,12 +21,34 @@ pub(crate) const MAX_ROWS: usize = 1_000_000;
 #[derive(Debug, Clone)]
 pub(crate) enum StreamEvent {
     Batch(Batch),
-    End(Result<StreamEnd, String>),
+    End(Result<StreamEnd, String>, TxAfter),
+}
+
+/// What a statement that ended did to the manual transaction it was to run in.
+#[derive(Debug, Clone, Default)]
+pub(crate) enum TxAfter {
+    #[default]
+    Same,
+    /// None is open on this connection (any more): it was rolled back, or BEGIN was never reached.
+    Gone(Weak<Mutex<Held>>),
+    /// Open, but the database takes nothing but ROLLBACK.
+    Broken(Weak<Mutex<Held>>),
 }
 
 impl App {
     pub(super) fn stream_event(&mut self, id: u64, run: u64, ev: StreamEvent) -> Task<Msg> {
+        // First, as it is about the connection: the tab may be gone.
+        let note = match &ev {
+            StreamEvent::End(r, tx) => self.tx_note(r.is_err(), tx),
+            StreamEvent::Batch(_) => "",
+        };
         if self.tab(id).is_none_or(|t| t.run != run) {
+            if !note.is_empty() {
+                match self.tab(id).filter(|t| t.running) {
+                    Some(t) => t.said = Some(note.into()), // shown when the run that replaced this one ends
+                    None => self.status = note.into(),
+                }
+            }
             return Task::none();
         }
         match ev {
@@ -34,8 +56,25 @@ impl App {
                 self.rows_arrived(id, b);
                 Task::none()
             }
-            StreamEvent::End(r) => self.run_ended(id, r),
+            StreamEvent::End(r, _) => {
+                let next = self.run_ended(id, r);
+                if !note.is_empty() {
+                    self.status = format!("{} \u{b7} {note}", self.status);
+                }
+                next
+            }
         }
+    }
+
+    /// Takes in what a run did to the manual transaction, and says what the user must know of it.
+    fn tx_note(&mut self, failed: bool, tx: &TxAfter) -> &'static str {
+        let (TxAfter::Gone(c) | TxAfter::Broken(c)) = tx else { return "" };
+        let Some(s) = self.sessions.iter_mut().find(|s| std::ptr::addr_eq(Arc::as_ptr(&s.conn), c.as_ptr())) else { return "" };
+        if matches!(tx, TxAfter::Broken(_)) {
+            return "the open transaction can only be rolled back now";
+        }
+        // (It went well: that was a COMMIT or ROLLBACK the user typed.)
+        if std::mem::take(&mut s.pending) && failed { "no transaction is open now: uncommitted changes were rolled back" } else { "" }
     }
 
     fn rows_arrived(&mut self, id: u64, mut b: Batch) {
@@ -65,11 +104,10 @@ impl App {
 
     fn run_ended(&mut self, id: u64, r: Result<StreamEnd, String>) -> Task<Msg> {
         let Some(t) = self.tab(id) else { return Task::none() };
-        let cancelled = t.stop.as_ref().is_some_and(|f| f.load(Ordering::Relaxed));
+        let cancelled = t.stop.as_ref().is_some_and(|s| s.pressed());
         t.running = false;
         t.stop = None;
         t.hold = cancelled || r.is_err();
-        let lost_tx = std::mem::take(&mut t.lost_tx);
         let said = t.said.take();
         let start = match std::mem::take(&mut t.load) {
             Load::Fresh => None,
@@ -100,9 +138,6 @@ impl App {
         };
         if let Some(s) = said {
             self.status = format!("{s} \u{b7} {}", self.status);
-        }
-        if cancelled && lost_tx {
-            self.status.push_str(" \u{b7} the open transaction was rolled back");
         }
         if let Some(why) = unkept {
             self.status = format!("{} \u{b7} {why}", self.status);
@@ -196,25 +231,39 @@ impl App {
     /// (kept for paging); `load` says where the rows go.
     pub(crate) fn start_stream(&mut self, tab_id: u64, shown_sql: String, run_sql: String, load: Load, asked: usize) -> Task<Msg> {
         let sql = run_sql;
-        let Some(sess) = self.tab(tab_id).and_then(|t| t.session.clone()) else {
+        let sess = self.tab(tab_id).and_then(|t| t.session.clone());
+        let Some((sess, conn)) = sess.as_deref().and_then(|n| self.session(n)).map(|s| (s.name.clone(), s.conn.clone())) else {
+            self.status = not_connected(sess.as_deref());
+            let why = self.status.clone();
             if let Some(t) = self.tab(tab_id) {
                 t.running = false;
-                t.result = Some(Err("Not connected. Click a connection in the sidebar first.".into()));
+                t.end_script();
+                // More rows for the ones on screen: those stay.
+                if matches!(load, Load::Fresh) {
+                    t.result = Some(Err(why));
+                }
             }
             return Task::none();
         };
-        let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
         // Manual commit: open the transaction before the first statement after a Commit / Rollback.
         // Not for rows read because the user scrolled: that must not leave a transaction open behind their back.
         let scrolled = self.tab(tab_id).is_some_and(|t| t.table.is_some()) && matches!(load, Load::Append(_) | Load::Replace { keep_selection: true, .. });
         let (begin, in_tx) = if scrolled { (None, false) } else { self.enter_tx(&sess) };
-        let stop = Arc::new(AtomicBool::new(false));
+        let d = self.dialect(&sess);
+        // Still running here, on a connection that was closed: its end will find another run in this tab.
+        if let Some(t) = self.tab(tab_id).filter(|t| t.running)
+            && let Some((conn, started)) = t.user_run.take()
+        {
+            let old = t.sql.clone();
+            self.remember(conn, old, started, started.elapsed().as_millis() as u64, (None, Some("Another statement was run in its tab before it ended".into())));
+        }
+        let mut stop = Arc::new(Stop::default());
         let mut run = 0;
         self.status = if matches!(load, Load::Fresh) { "Running..." } else { "Loading rows..." }.into();
         if let Some(t) = self.tab(tab_id) {
-            t.run += 1;
+            stop = t.new_run(&conn);
             run = t.run;
-            t.running = true;
+            t.reading_columns = false;
             if matches!(load, Load::Fresh) {
                 t.can_more = false;
                 t.result = None;
@@ -225,25 +274,39 @@ impl App {
             t.asked = asked;
             t.hold = false;
             t.sql = shown_sql;
-            t.stop = Some(stop.clone());
         }
         // Rows travel worker -> UI in batches over a small bounded channel: a slow UI slows the
         // driver down instead of buffering the whole result.
         let (tx, rx) = tokio::sync::mpsc::channel(4);
         std::thread::spawn(move || {
+            let mut tx_after = TxAfter::Same;
             let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut g = take_in_tx(&conn, begin, in_tx, &stop)?;
-                g.stream(&sql, asked, &mut |b| {
-                    if stop.load(Ordering::Relaxed) || tx.blocking_send(StreamEvent::Batch(b)).is_err() {
+                let mut g = take_in_tx(&conn, begin, in_tx, &stop).inspect_err(|_| {
+                    // (Busy: then the next statement finds out, see `Held`.)
+                    if in_tx && conn.try_lock().is_ok_and(|mut g| !g.still_in_tx()) {
+                        tx_after = TxAfter::Gone(Arc::downgrade(&conn));
+                    }
+                })?;
+                // Also for rows that are not read for the transaction: they are read inside it all the same.
+                let had_tx = g.tx;
+                let r = g.stream(&sql, asked, &mut |b| {
+                    if stop.pressed() || tx.blocking_send(StreamEvent::Batch(b)).is_err() {
                         std::ops::ControlFlow::Break(())
                     } else {
                         std::ops::ControlFlow::Continue(())
                     }
-                })
-                .map_err(|e| e.to_string())
+                });
+                stop.done();
+                if had_tx && !g.still_in_tx() {
+                    tx_after = TxAfter::Gone(Arc::downgrade(&conn));
+                } else if had_tx && (r.is_err() || stop.pressed()) && transaction::broken(g.as_mut(), d) {
+                    tx_after = TxAfter::Broken(Arc::downgrade(&conn));
+                }
+                r.map_err(|e| e.to_string())
             }))
             .unwrap_or_else(|_| Err("driver crashed".to_string()));
-            let _ = tx.blocking_send(StreamEvent::End(out));
+            stop.done();
+            let _ = tx.blocking_send(StreamEvent::End(out, tx_after));
         });
         let events = iced::futures::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|e| (e, rx)) });
         Task::run(events, move |ev| Msg::Editor(EditorMsg::Stream(tab_id, run, ev)))

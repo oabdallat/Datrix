@@ -12,7 +12,7 @@ use datrix_tunnel as tunnel;
 use iced::Task;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -33,7 +33,121 @@ pub(crate) enum SessionsMsg {
     FksLoaded(String, Result<Vec<ForeignKey>, String>),
 }
 
-pub(crate) type Conn = Arc<Mutex<Box<dyn Connection>>>;
+pub(crate) type Conn = Arc<Mutex<Held>>;
+
+/// An open connection and whether the user's (manual commit) transaction is really open on it. The app's own idea of that,
+/// `Session::pending`, runs behind, and a statement sent without a BEGIN that was needed is committed at once.
+pub(crate) struct Held {
+    pub(crate) db: Box<dyn Connection>,
+    pub(crate) tx: bool,
+}
+
+impl Held {
+    pub(crate) fn new(db: Box<dyn Connection>) -> Self {
+        Self { db, tx: false }
+    }
+
+    /// Notices a transaction that went without a COMMIT or ROLLBACK from the app.
+    pub(crate) fn still_in_tx(&mut self) -> bool {
+        self.tx &= !self.db.closed() && self.db.in_transaction() != Some(false);
+        self.tx
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Box<dyn Connection>;
+    fn deref(&self) -> &Self::Target {
+        &self.db
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.db
+    }
+}
+
+#[derive(Default, PartialEq)]
+enum Phase {
+    /// Something else has the connection.
+    #[default]
+    Waiting,
+    Running,
+    Done,
+}
+
+/// Stops one run: what the Stop button and the thread doing the work share.
+#[derive(Default)]
+pub(crate) struct Stop {
+    pressed: AtomicBool,
+    /// [`cancel`](Self::cancel) was called: a thread repeats it.
+    cancelling: AtomicBool,
+    phase: Mutex<Phase>,
+    /// The run it replaced on the same connection, which may still have to end before this one starts.
+    replaced: Option<Arc<Stop>>,
+}
+
+impl Stop {
+    pub(crate) fn after(replaced: Option<Arc<Stop>>) -> Self {
+        Self { replaced, ..Self::default() }
+    }
+
+    /// The run ends at its next batch of rows.
+    pub(crate) fn press(&self) {
+        self.pressed.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn pressed(&self) -> bool {
+        self.pressed.load(Ordering::Relaxed)
+    }
+
+    fn enter(&self, p: Phase) {
+        *self.phase.lock().unwrap_or_else(|e| e.into_inner()) = p;
+    }
+
+    /// The run is about to give the connection back: a cancel from now on would hit someone else's statement.
+    pub(crate) fn done(&self) {
+        self.enter(Phase::Done);
+    }
+
+    /// Interrupts the run if it has the connection; false once it is over.
+    fn hit(&self, cancel: &Canceller) -> bool {
+        let phase = self.phase.lock().unwrap_or_else(|e| e.into_inner());
+        if *phase == Phase::Running {
+            cancel();
+        }
+        *phase != Phase::Done
+    }
+
+    /// [`press`](Self::press), and interrupts the statement on the server until the run is over: it is several requests
+    /// (BEGIN, the statement...), and a cancel that comes between two of them has no effect.
+    pub(crate) fn cancel(self: &Arc<Self>, cancel: &Canceller) {
+        if let Some(old) = &self.replaced {
+            old.cancel(cancel);
+        }
+        self.press();
+        let again = self.cancelling.swap(true, Ordering::Relaxed);
+        if !self.hit(cancel) || again {
+            return;
+        }
+        let (stop, cancel) = (self.clone(), cancel.clone());
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            while stop.hit(&cancel) {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+}
+
+/// Waits until nothing runs on `conns`, so that the server is told to stop before the way to it (an SSH tunnel, this
+/// process) is gone. Not for ever: a plugin whose statement cannot be stopped is ended after about 5 seconds.
+pub(crate) fn wait_free(conns: &[Conn]) {
+    let until = Instant::now() + Duration::from_secs(7);
+    while Instant::now() < until && conns.iter().any(|c| matches!(c.try_lock(), Err(TryLockError::WouldBlock))) {
+        std::thread::sleep(Duration::from_millis(30));
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct ConnBox(pub(crate) Conn, pub(crate) Option<Canceller>);
@@ -76,31 +190,52 @@ fn objects_or_note(c: &mut dyn Connection) -> (Vec<DbObject>, Option<String>) {
 }
 
 /// The connection for one piece of work outside the user's transaction, opened again if Stop closed it.
-pub(crate) fn take(c: &Conn) -> Result<MutexGuard<'_, Box<dyn Connection>>, String> {
-    take_in_tx(c, None, false, &AtomicBool::new(false))
+pub(crate) fn take(c: &Conn) -> Result<MutexGuard<'_, Held>, String> {
+    take_in_tx(c, None, false, &Stop::default())
 }
+
+const TX_GONE: &str = "Not run: the transaction it belongs to is gone (rolled back by Stop, an error or a lost connection). Press Rollback if the toolbar still offers it, then run it again";
 
 /// Like [`take`] for a statement the user asked for: opens the manual transaction with `begin`. `in_tx` without `begin`:
 /// it relies on one that is open, so it must not go on when that was lost. Nor when the user pressed `stop` while it
 /// waited for its turn.
-pub(crate) fn take_in_tx<'a>(c: &'a Conn, begin: Option<Dialect>, in_tx: bool, stop: &AtomicBool) -> Result<MutexGuard<'a, Box<dyn Connection>>, String> {
+pub(crate) fn take_in_tx<'a>(c: &'a Conn, begin: Option<Dialect>, in_tx: bool, stop: &Stop) -> Result<MutexGuard<'a, Held>, String> {
     // A driver panic poisons the mutex; the connection is still usable (or errors normally), so recover.
     let mut g = c.lock().unwrap_or_else(|e| e.into_inner());
-    if stop.load(Ordering::Relaxed) {
-        return Err("Cancelled".into());
+    stop.enter(Phase::Running);
+    let r = prepare(&mut g, begin, in_tx, stop);
+    if r.is_err() {
+        stop.done();
     }
-    if g.reopen().map_err(|e| e.to_string())? && in_tx && begin.is_none() {
-        return Err("Stop closed the connection and rolled its transaction back; nothing was run".into());
+    r.map(|()| g)
+}
+
+fn prepare(g: &mut Held, begin: Option<Dialect>, in_tx: bool, stop: &Stop) -> Result<(), String> {
+    let go_on = || if stop.pressed() { Err("Cancelled".to_string()) } else { Ok(()) };
+    go_on()?;
+    if !g.still_in_tx() && in_tx && begin.is_none() {
+        return Err(TX_GONE.into());
     }
+    g.reopen().map_err(|e| e.to_string())?;
+    go_on()?; // pressed while it connected
     if let Some(d) = begin {
         transaction::begin(g.as_mut(), d).map_err(|e| e.to_string())?;
+        g.tx = true;
+        go_on()?;
     }
-    Ok(g)
+    Ok(())
 }
 
 pub(crate) fn with_conn<T>(c: &Conn, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Result<T>) -> Result<T, String> {
-    let mut g = take(c)?;
-    f(g.as_mut()).map_err(|e| e.to_string())
+    with_conn_until(c, &Stop::default(), f)
+}
+
+/// [`with_conn`] that `stop` can interrupt.
+pub(crate) fn with_conn_until<T>(c: &Conn, stop: &Stop, f: impl FnOnce(&mut dyn Connection) -> datrix_core::Result<T>) -> Result<T, String> {
+    let mut g = take_in_tx(c, None, false, stop)?;
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(g.as_mut())));
+    stop.done(); // after a panic too, or a cancel would go on for ever
+    r.unwrap_or_else(|_| Err(datrix_core::Error::Query("driver crashed".into()))).map_err(|e| e.to_string())
 }
 
 /// How long a failed read of columns or foreign keys is left alone.
@@ -132,6 +267,11 @@ pub(crate) struct Session {
     pub(crate) manual: bool,
     /// A transaction is open (manual mode, something ran since the last Commit / Rollback).
     pub(crate) pending: bool,
+}
+
+/// Why nothing ran in a tab of connection `sess`.
+pub(crate) fn not_connected(sess: Option<&str>) -> String {
+    sess.map_or_else(|| "Not connected. Click a connection in the sidebar first.".into(), |s| format!("Not connected to {s}. Click it in the sidebar first."))
 }
 
 impl App {

@@ -4,12 +4,13 @@ use crate::app::{App, Msg};
 use crate::editor::stream::ROW_LIMIT;
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::menu::MenuMsg;
+use crate::sessions::Conn;
 use crate::tabs::model::Load;
 use datrix_application::queries::fetch_more;
 use datrix_application::read_only;
 use datrix_core::Environment;
 use iced::Task;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Instant;
 
 impl App {
@@ -149,7 +150,8 @@ impl App {
     /// One connection runs one statement at a time. Another would wait unseen and run later, perhaps after the user gave
     /// up on it, so it is refused: true, with the reason in the status bar. (Pages of a table are short: those wait.)
     pub(crate) fn refuse_busy(&mut self, sess: &str) -> bool {
-        let Some(t) = self.tabs.iter().find(|t| t.running && t.table.is_none() && t.session.as_deref() == Some(sess)) else { return false };
+        let Some(conn) = self.session(sess).map(|s| Arc::as_ptr(&s.conn)) else { return false };
+        let Some(t) = self.tabs.iter().find(|t| t.running && t.table.is_none() && std::ptr::addr_eq(t.ran_on.as_ptr(), conn)) else { return false };
         self.status = format!("Not run: '{}' is still running on {sess}. Wait for it or press Stop", t.title);
         true
     }
@@ -161,26 +163,28 @@ impl App {
             if t.result.is_none() {
                 t.result = Some(Err("Cancelled".into()));
             }
+            self.status = "Cancelled".into();
+        } else {
+            self.status = "Cancelling...".into();
         }
-        let t = self.active_tab();
-        if let Some(f) = &t.stop {
-            f.store(true, Ordering::Relaxed);
-        }
-        let sess = t.session.clone();
-        // Stops a statement that is still thinking (no rows yet). Not on a thread of its own: it only ends the plugin's
-        // process, and one that came late would hit the next statement.
-        if let Some(s) = self.sessions.iter_mut().find(|s| Some(&s.name) == sess.as_ref())
-            && let Some(c) = s.cancel.clone()
-        {
-            c();
-            // It closes the connection (see `Connection::reopen`), which rolls back what was open.
-            let lost = std::mem::take(&mut s.pending);
-            if let Some(t) = self.tab(id) {
-                t.lost_tx |= lost;
-            }
-        }
-        self.status = "Cancelling...".into();
+        self.stop_tab(id);
         Task::none()
+    }
+
+    /// Stops what runs in a tab, on the server too. Returns its connection, which is free again once that worked.
+    pub(crate) fn stop_tab(&mut self, id: u64) -> Option<Conn> {
+        let t = self.tab(id)?;
+        let (stop, ran_on) = (t.stop.clone(), t.ran_on.clone());
+        let Some(s) = self.sessions.iter().find(|s| std::ptr::addr_eq(Arc::as_ptr(&s.conn), ran_on.as_ptr())) else {
+            stop.inspect(|s| s.press());
+            return None;
+        };
+        match (stop, &s.cancel) {
+            (Some(stop), Some(c)) => stop.cancel(c),
+            (Some(stop), None) => stop.press(),
+            (None, _) => {}
+        }
+        Some(s.conn.clone())
     }
 
     /// Re-runs the tab's last SQL to show fresh data, but only when it is a read: a DML statement is

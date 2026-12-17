@@ -14,7 +14,6 @@ use crate::tabs::strip::TABS_ID;
 use iced::Task;
 use iced::widget::{scrollable, text_editor};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
 pub(crate) enum TabsMsg {
@@ -23,9 +22,12 @@ pub(crate) enum TabsMsg {
     CloseTab(u64),
     /// Close without asking.
     CloseTabNow(u64),
-    /// The connection picked in the active tab's own toolbar.
-    UseSession(String),
+    /// Several at once, with one question for all of them.
+    CloseTabs(Vec<u64>),
+    CloseTabsNow(Vec<u64>),
     SelectTab(u64),
+    /// The SQL of a tab in a new one, on this connection.
+    CopyTab(u64, String),
     /// The wheel turned over the tab strip.
     TabWheel(iced::mouse::ScrollDelta),
 }
@@ -42,20 +44,18 @@ impl App {
             }
             TabsMsg::NewTab if !self.can_new_query() => Task::none(),
             TabsMsg::NewTab => self.new_tab(),
-            TabsMsg::CloseTab(id) => match self.tabs.iter().find(|t| t.id == id) {
-                Some(t) if t.typed && !t.editor.text().trim().is_empty() => {
-                    let text = format!("The SQL typed in '{}' is not saved anywhere. Close the tab and lose it?", t.title);
-                    self.update(Msg::Menu(MenuMsg::Ask(text, "Close tab", Box::new(Msg::Tabs(TabsMsg::CloseTabNow(id))))))
-                }
-                _ => self.close_tab(id),
-            },
+            TabsMsg::CloseTab(id) => self.ask_close(vec![id], "Close tab", TabsMsg::CloseTabNow(id)),
             TabsMsg::CloseTabNow(id) => self.close_tab(id),
-            TabsMsg::UseSession(name) => {
-                let id = self.active;
-                if !self.active_tab().running {
-                    self.set_session(id, &name);
+            TabsMsg::CloseTabs(ids) => self.ask_close(ids.clone(), "Close tabs", TabsMsg::CloseTabsNow(ids)),
+            TabsMsg::CloseTabsNow(ids) => Task::batch(ids.into_iter().map(|id| self.close_tab(id)).collect::<Vec<_>>()),
+            TabsMsg::CopyTab(id, sess) => {
+                let Some(t) = self.tab(id) else { return Task::none() };
+                let (title, sql, typed) = (t.title.clone(), t.editor.text(), t.typed);
+                let copy = self.add_tab(title, &sql, Some(sess));
+                if let Some(t) = self.tab(copy) {
+                    t.typed = typed;
                 }
-                Task::none()
+                iced::widget::operation::focus(EDITOR_ID)
             }
             TabsMsg::SelectTab(id) => {
                 self.active = id;
@@ -72,14 +72,38 @@ impl App {
     }
 
     fn new_tab(&mut self) -> Task<Msg> {
-        let wanted = self.wanted.take().filter(|s| self.session(s).is_some());
-        if wanted.is_some() {
+        let sess = self.next_session().map(str::to_string);
+        if self.wanted.take().is_some() {
             self.status.clear(); // the "a new tab uses ..." hint is done
         }
-        let sess = wanted.or_else(|| self.active_tab().session.clone());
         let n = if self.home { 1 } else { self.tabs.len() + 1 };
         self.add_tab(format!("Query {n}"), "", sess);
         iced::widget::operation::focus(EDITOR_ID)
+    }
+
+    /// Does `then`, which closes the tabs `ids`, after a question if that loses something.
+    fn ask_close(&mut self, ids: Vec<u64>, ok: &'static str, then: TabsMsg) -> Task<Msg> {
+        let closing = || self.tabs.iter().filter(|t| ids.contains(&t.id));
+        let mut text = vec![];
+        let in_tx = |t: &Tab| t.running && t.session.as_deref().and_then(|s| self.session(s)).is_some_and(|s| s.pending);
+        // Rows of a table are only being read: nothing to ask about, unless stopping that costs a transaction.
+        let running: Vec<&Tab> = closing().filter(|t| t.running && (t.table.is_none() || in_tx(t))).collect();
+        match &running[..] {
+            [] => {}
+            [t] => text.push(format!("'{}' is still running. Closing its tab stops it.", t.title)),
+            more => text.push(format!("{} of the {} tabs to close are still running. Closing them stops that.", more.len(), ids.len())),
+        }
+        if running.iter().any(|t| in_tx(t)) {
+            text.push("It runs in an open transaction, and stopping it can roll back the changes not committed yet.".into());
+        }
+        let unsaved: Vec<(&Tab, String)> = closing().filter_map(|t| Some((t, t.unsaved()?.to_string()))).collect();
+        match &unsaved[..] {
+            [] => {}
+            [(t, what)] if ids.len() == 1 => text.push(format!("'{}' has {what} not saved anywhere. Close the tab and lose that?", t.title)),
+            more => text.push(format!("{} of the {} tabs to close have typed SQL or cell edits not saved anywhere. Close them and lose that?", more.len(), ids.len())),
+        }
+        let then = Msg::Tabs(then);
+        if text.is_empty() { self.update(then) } else { self.update(Msg::Menu(MenuMsg::Ask(text.join("\n\n"), ok, Box::new(then)))) }
     }
 
     fn close_tab(&mut self, id: u64) -> Task<Msg> {
@@ -87,11 +111,9 @@ impl App {
         if self.home {
             return Task::none(); // only the hidden placeholder is left
         }
+        self.stop_tab(id);
         let mut gone = self.tabs.remove(pos);
         self.remember_unfinished(&mut gone, "The tab was closed while it ran");
-        if let Some(f) = &gone.stop {
-            f.store(true, Ordering::Relaxed); // a query still streaming into a closed tab stops
-        }
         if self.tabs.is_empty() {
             // Closing the last tab is allowed: show the empty state, keeping the connection for "New query".
             // That placeholder is not meant to be seen, so a page drawn over the tabs stays.
@@ -104,9 +126,14 @@ impl App {
         Task::none()
     }
 
-    /// "New query" needs a connection: the active tab's (or the kept placeholder's) session.
+    /// The open connection a new tab belongs to: the one last picked, else the active tab's (or the kept placeholder's).
+    fn next_session(&self) -> Option<&str> {
+        [&self.wanted, &self.active_tab().session].into_iter().flatten().map(String::as_str).find(|s| self.session(s).is_some())
+    }
+
+    /// "New query" needs a connection.
     pub(crate) fn can_new_query(&self) -> bool {
-        self.active_tab().session.is_some()
+        self.next_session().is_some()
     }
 
     pub(crate) fn add_tab(&mut self, title: String, sql: &str, session: Option<String>) -> u64 {
@@ -125,6 +152,7 @@ impl App {
             title,
             session,
             editor: text_editor::Content::with_text(sql),
+            undo: Default::default(),
             result: None,
             widths: vec![],
             scroll_y: 0.0,
@@ -143,7 +171,8 @@ impl App {
             run: 0,
             user_run: None,
             stop: None,
-            lost_tx: false,
+            reading_columns: false,
+            ran_on: Default::default(),
             typed: false,
             top: 0.0,
             insert_error: None,
@@ -171,34 +200,34 @@ impl App {
         id
     }
 
-    /// A connection was picked in the sidebar: an empty or disconnected tab follows it. A tab showing a table keeps its
-    /// session (its rows, keys and refresh SQL belong to it), and so does one with a script or a result, which must not
-    /// end up running somewhere else.
+    /// A connection was picked in the sidebar. A tab belongs to the connection it was made on, so its SQL cannot end up
+    /// running somewhere else: only a tab without one (or the hidden placeholder) takes it, a new tab does otherwise.
     pub(crate) fn bind_session(&mut self, tab: u64, name: &str) {
         self.wanted = None;
-        let Some(t) = self.tab(tab) else { return };
-        if t.session.as_deref() == Some(name) {
+        let home = self.home;
+        let Some(t) = self.tab(tab).filter(|t| t.session.as_deref() != Some(name)) else { return };
+        if !home && (t.session.is_some() || t.table.is_some()) {
+            let own = t.session.as_deref().unwrap_or("another connection");
+            self.status = format!("This tab belongs to {own}; a new tab (Ctrl+T) uses {name}");
+            self.wanted = Some(name.to_string());
             return;
         }
-        let own = t.session.as_deref().unwrap_or("another connection");
-        if t.table.is_some() {
-            self.status = format!("This tab shows a table of {own}; a new tab (Ctrl+T) uses {name}");
-        } else if t.session.is_some() && (t.result.is_some() || t.running || !t.editor.text().trim().is_empty()) {
-            self.status = format!("This tab stays on {own}; a new tab (Ctrl+T) uses {name}");
-        } else {
-            return self.set_session(tab, name);
-        }
-        self.wanted = Some(name.to_string());
-    }
-
-    /// Moves a tab to a session, without the result of the one before.
-    fn set_session(&mut self, tab: u64, name: &str) {
-        let Some(t) = self.tab(tab).filter(|t| t.session.as_deref() != Some(name)) else { return };
+        // Without the result of the connection before, if that was deleted.
         t.session = Some(name.to_string());
         t.result = None;
         t.selected = None;
         t.editing = None;
         t.pending.clear();
+    }
+
+    /// A saved connection got another name, or was deleted (None): its tabs follow, those of its databases too.
+    pub(crate) fn move_tabs(&mut self, from: &str, to: Option<&str>) {
+        for t in &mut self.tabs {
+            let Some(s) = t.session.as_deref().filter(|s| !self.saved.iter().any(|c| c.name == *s)) else { continue };
+            if let Some(db) = s.strip_prefix(from).filter(|r| r.is_empty() || r.starts_with(" / ")) {
+                t.session = to.map(|to| format!("{to}{db}"));
+            }
+        }
     }
 
     pub(crate) fn tab(&mut self, id: u64) -> Option<&mut Tab> {

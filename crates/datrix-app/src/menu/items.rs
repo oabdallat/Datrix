@@ -2,6 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::connections::{ConnectionsMsg, FolderOpt};
+use crate::editor::EditorMsg;
 use crate::er::ErMsg;
 use crate::icons::Ico;
 use crate::menu::{MenuMsg, Mi, Target, danger, exports, groups, item, sub, table_name};
@@ -11,13 +12,61 @@ use crate::results::edits::EditsMsg;
 use crate::results::transfer::TransferMsg;
 use crate::sessions::SessionsMsg;
 use crate::sidebar::{SidebarMsg, tree};
+use crate::tabs::TabsMsg;
 use datrix_application::queries::admin_sql::Admin;
 use datrix_application::queries::data_tools::{CopyFmt, Op};
 use datrix_application::queries::key_commands::KeyAction;
 use datrix_application::queries::{admin_sql, key_commands};
 use datrix_core::{DbObject, Value};
+use iced::widget::text_editor::{Action, Edit};
 
 impl App {
+    fn tab_menu(&self, id: u64) -> Vec<Mi> {
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let Some(pos) = ids.iter().position(|i| *i == id) else { return vec![] };
+        let close = |i, label: &str, ids: Vec<u64>| (!ids.is_empty()).then(|| item(i, label, Msg::Tabs(TabsMsg::CloseTabs(ids))));
+        let others = ids.iter().copied().filter(|i| *i != id).collect();
+        let query = self.tabs[pos].table.is_none() && !self.tabs[pos].editor.text().trim().is_empty();
+        let open = self.sessions.iter().filter(|_| query).map(|s| item(Ico::Database, s.name.clone(), Msg::Tabs(TabsMsg::CopyTab(id, s.name.clone())))).collect();
+        groups(vec![
+            sub(Ico::Copy, "Copy to a new tab on", open).into_iter().collect(),
+            vec![item(Ico::Close, "Close", Msg::Tabs(TabsMsg::CloseTab(id)))],
+            [close(Ico::Close, "Close others", others), close(Ico::Left, "Close all to the left", ids[..pos].to_vec()), close(Ico::Right, "Close all to the right", ids[pos + 1..].to_vec())].into_iter().flatten().collect(),
+            vec![item(Ico::Close, "Close all", Msg::Tabs(TabsMsg::CloseTabs(ids)))],
+        ])
+    }
+
+    fn page_menu(&self) -> Vec<Mi> {
+        let left: Vec<u64> = self.tabs.iter().filter(|_| !self.home).map(|t| t.id).collect();
+        groups(vec![
+            vec![item(Ico::Close, "Close", Msg::Tabs(TabsMsg::CloseActive))], // the page goes first
+            if left.is_empty() { vec![] } else { vec![item(Ico::Left, "Close all to the left", Msg::Tabs(TabsMsg::CloseTabs(left)))] },
+        ])
+    }
+
+    fn editor_menu(&self) -> Vec<Mi> {
+        let t = self.active_tab();
+        let mut history = vec![];
+        if t.undo.can(false) {
+            history.push(item(Ico::Undo, "Undo", Msg::Editor(EditorMsg::Undo)));
+        }
+        if t.undo.can(true) {
+            history.push(item(Ico::Redo, "Redo", Msg::Editor(EditorMsg::Redo)));
+        }
+        let paste = item(Ico::Paste, "Paste", Msg::Editor(EditorMsg::Paste));
+        let clipboard = match t.editor.selection() {
+            Some(s) => vec![
+                item(Ico::Cut, "Cut", Msg::Editor(EditorMsg::Cut)),
+                item(Ico::Copy, "Copy", Msg::CopyText(s)),
+                paste,
+                item(Ico::Trash, "Delete", Msg::Editor(EditorMsg::Edit(Action::Edit(Edit::Delete)))),
+            ],
+            None => vec![paste],
+        };
+        let all = if t.editor.is_empty() { vec![] } else { vec![item(Ico::Check, "Select all", Msg::Editor(EditorMsg::Edit(Action::SelectAll)))] };
+        groups(vec![history, clipboard, all])
+    }
+
     pub(super) fn menu_items(&self, t: &Target) -> Vec<Mi> {
         match t {
             Target::Blank => vec![
@@ -39,6 +88,9 @@ impl App {
                 ),
             ],
             Target::Conn(n) => self.connection_menu(n),
+            Target::Tab(id) => self.tab_menu(*id),
+            Target::Page => self.page_menu(),
+            Target::Editor => self.editor_menu(),
             Target::Export => {
                 let mut v = exports(|v| Msg::Transfer(TransferMsg::Export(v)));
                 if let Some(t) = Some(self.active_tab()).filter(|t| t.table.is_some()) {

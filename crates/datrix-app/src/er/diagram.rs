@@ -2,9 +2,11 @@
 //! referenced column. Layout is computed once on load; drawing is cached on a canvas.
 
 use datrix_core::{ColumnInfo, ForeignKey, TableRef};
-use iced::mouse;
+use crate::app::Msg;
+use crate::er::ErMsg;
+use iced::{keyboard, mouse, window};
 use iced::widget::canvas::{self, Cache, Frame, Geometry, Path, Stroke, Text};
-use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
+use iced::{Color, Event, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 pub const MAX_TABLES: usize = 80;
 const ROW_H: f32 = 20.0;
@@ -16,6 +18,20 @@ const PAD: f32 = 30.0;
 /// How far from the tables the middle of the lines in a gap runs.
 const LANE_X: f32 = 20.0;
 const LANE_Y: f32 = 15.0;
+
+/// One click of the zoom buttons or turn of the wheel.
+pub const STEP: f32 = 1.2;
+const ZOOM_MIN: f32 = 0.05;
+const ZOOM_MAX: f32 = 3.0;
+/// Smaller than this on screen, text cannot be read and is not drawn.
+const TEXT_MIN: f32 = 4.0;
+
+/// What part of the diagram shows: the point of it in the middle of the page, and px of screen per px of diagram.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Camera {
+    pub center: Point,
+    pub zoom: f32,
+}
 
 pub struct Node {
     pub name: TableRef,
@@ -108,6 +124,25 @@ pub fn build(tables: Vec<(TableRef, Vec<ColumnInfo>)>, fks: Vec<ForeignKey>) -> 
 }
 
 impl Er {
+    /// All of it, but not larger than life.
+    pub fn fit(&self, pane: Size) -> Camera {
+        let zoom = (pane.width / self.size.width).min(pane.height / self.size.height);
+        Camera { center: Point::new(self.size.width / 2.0, self.size.height / 2.0), zoom: zoom.clamp(ZOOM_MIN, 1.0) }
+    }
+
+    /// Moves the diagram by `by` px of screen. The middle of the page stays on it, so it cannot get lost.
+    fn pan(&self, cam: Camera, by: Vector) -> Camera {
+        let to = cam.center - by * (1.0 / cam.zoom);
+        Camera { center: Point::new(to.x.clamp(0.0, self.size.width), to.y.clamp(0.0, self.size.height)), ..cam }
+    }
+
+    /// Zooms around the place `at`, given from the middle of the page.
+    pub fn zoom(&self, cam: Camera, factor: f32, at: Vector) -> Camera {
+        let zoom = (cam.zoom * factor).clamp(ZOOM_MIN, ZOOM_MAX);
+        let center = cam.center + at * (1.0 / cam.zoom) - at * (1.0 / zoom);
+        self.pan(Camera { center, zoom }, Vector::ZERO)
+    }
+
     fn node(&self, name: &TableRef) -> Option<&Node> {
         self.nodes.iter().find(|n| n.name == *name)
     }
@@ -140,15 +175,79 @@ impl Er {
 pub struct View<'a> {
     pub er: &'a Er,
     pub cache: &'a Cache,
+    pub cam: Camera,
+    /// Ctrl is held: a touchpad zooms too.
+    pub zooming: bool,
 }
 
-impl<M> canvas::Program<M> for View<'_> {
-    type State = ();
+#[derive(Default)]
+pub struct Hand {
+    /// A drag in progress: where the pointer was last.
+    grab: Option<Point>,
+    /// Where this frame's events moved the camera so far; the app hears of it only after the last of them.
+    cam: Option<Camera>,
+}
 
-    fn draw(&self, _: &(), renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
+impl canvas::Program<Msg> for View<'_> {
+    type State = Hand;
+
+    fn update(&self, hand: &mut Hand, event: &Event, bounds: Rectangle, cursor: mouse::Cursor) -> Option<canvas::Action<Msg>> {
+        let cam = hand.cam.unwrap_or(self.cam);
+        let to = match event {
+            Event::Window(window::Event::RedrawRequested(_)) => {
+                hand.cam = None;
+                return None;
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left | mouse::Button::Middle)) => {
+                hand.grab = cursor.position_over(bounds);
+                return hand.grab.map(|_| canvas::Action::capture());
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left | mouse::Button::Middle)) => return hand.grab.take().map(|_| canvas::Action::request_redraw()),
+            // Also outside the page, until the button is let go.
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let from = std::mem::replace(hand.grab.as_mut()?, *position);
+                self.er.pan(cam, *position - from)
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let at = cursor.position_over(bounds)? - bounds.center();
+                match *delta {
+                    // A touchpad moves in both directions, as it does everywhere else.
+                    mouse::ScrollDelta::Pixels { x, y } if !self.zooming => self.er.pan(cam, Vector::new(x, y)),
+                    mouse::ScrollDelta::Pixels { y, .. } => self.er.zoom(cam, STEP.powf(y / 60.0), at),
+                    mouse::ScrollDelta::Lines { y, .. } => self.er.zoom(cam, STEP.powf(y), at),
+                }
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed { key: keyboard::Key::Character(c), modifiers, .. }) if modifiers.command() && cursor.is_over(bounds) => match c.as_str() {
+                "+" | "=" => self.er.zoom(cam, STEP, Vector::ZERO),
+                "-" => self.er.zoom(cam, 1.0 / STEP, Vector::ZERO),
+                "0" => self.er.zoom(cam, 1.0 / cam.zoom, Vector::ZERO),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        hand.cam = Some(to);
+        Some(canvas::Action::publish(Msg::Er(ErMsg::Look(Some(to)))).and_capture())
+    }
+
+    fn mouse_interaction(&self, hand: &Hand, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
+        match hand.grab {
+            Some(_) => mouse::Interaction::Grabbing,
+            None if cursor.is_over(bounds) => mouse::Interaction::Grab,
+            None => mouse::Interaction::default(),
+        }
+    }
+
+    fn draw(&self, _: &Hand, renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let k = crate::theme::tok(theme);
         let (text_c, dim_c, line_c, fill_c, head_c, accent) = (k.ink, k.line, k.accent, k.panel, k.side, k.accent);
         let g = self.cache.draw(renderer, bounds.size(), |f: &mut Frame| {
+            let Camera { center, zoom } = self.cam;
+            f.translate(Vector::new(bounds.width / 2.0, bounds.height / 2.0));
+            f.scale(zoom);
+            f.translate(Vector::new(-center.x, -center.y));
+            // (Line widths are px of screen at any zoom.)
+            let half = Size::new(bounds.width / zoom / 2.0, bounds.height / zoom / 2.0);
+            let shown = Rectangle::new(Point::new(center.x - half.width, center.y - half.height), half * 2.0);
             // Relationships under the boxes.
             for pts in (0..self.er.fks.len()).filter_map(|i| self.er.route(i)) {
                 let (first, last) = (pts[0], pts[pts.len() - 1]);
@@ -159,11 +258,11 @@ impl<M> canvas::Program<M> for View<'_> {
                     }
                     pb.line_to(last);
                 });
-                f.stroke(&path, Stroke::default().with_color(line_c).with_width(1.6));
+                f.stroke(&path, Stroke::default().with_color(line_c).with_width((1.6 * zoom).clamp(0.7, 2.5)));
                 f.fill(&Path::circle(first, 3.5), line_c); // many side
                 f.fill(&Path::rectangle(Point::new(last.x - 3.5, last.y - 3.5), Size::new(7.0, 7.0)), line_c); // one side
             }
-            for n in &self.er.nodes {
+            for n in self.er.nodes.iter().filter(|n| Rectangle::new(n.pos, n.size).intersects(&shown)) {
                 let shape = Path::rounded_rectangle(n.pos, n.size, 6.0.into());
                 f.fill(&shape, fill_c);
                 f.stroke(&shape, Stroke::default().with_color(dim_c).with_width(1.0));
@@ -176,8 +275,11 @@ impl<M> canvas::Program<M> for View<'_> {
                     font: crate::theme::ui(),
                     ..Text::default()
                 };
+                if 15.0 * zoom < TEXT_MIN {
+                    continue;
+                }
                 f.fill_text(t(n.name.to_string(), n.pos.x + 10.0, n.pos.y + 7.0, 15.0, text_c));
-                for (i, c) in n.cols.iter().enumerate() {
+                for (i, c) in n.cols.iter().enumerate().filter(|_| 13.0 * zoom >= TEXT_MIN) {
                     let y = n.pos.y + HEAD_H + i as f32 * ROW_H + 3.0;
                     let name = if c.primary_key { format!("{}  PK", c.name) } else { c.name.clone() };
                     f.fill_text(t(name, n.pos.x + 10.0, y, 13.0, if c.primary_key { accent } else { text_c }));
@@ -240,6 +342,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_camera_fits_moves_and_zooms() {
+        let er = build((0..30).map(|i| (format!("t{i}").into(), vec![col("id")])).collect(), vec![]);
+        let pane = Size::new(400.0, 300.0);
+        let all = er.fit(pane);
+        assert!(all.zoom < 1.0 && er.size.width * all.zoom <= 400.1 && er.size.height * all.zoom <= 300.1);
+        assert_eq!(er.fit(Size::new(9000.0, 9000.0)).zoom, 1.0);
+        // What is under the pointer stays there.
+        let (at, under) = (Vector::new(50.0, -20.0), |c: Camera| c.center + Vector::new(50.0, -20.0) * (1.0 / c.zoom));
+        let near = er.zoom(all, 2.0, at);
+        assert!((near.zoom / all.zoom - 2.0).abs() < 0.001 && under(near).distance(under(all)) < 0.01);
+        // The diagram follows the pointer, and stays in reach.
+        assert!((er.pan(near, Vector::new(10.0, 0.0)).center.x - (near.center.x - 10.0 / near.zoom)).abs() < 0.01);
+        assert_eq!(er.pan(near, Vector::new(1e6, 1e6)).center, Point::ORIGIN);
+        assert_eq!((er.zoom(all, 1e6, Vector::ZERO).zoom, er.zoom(all, 1e-6, Vector::ZERO).zoom), (ZOOM_MAX, ZOOM_MIN));
     }
 
     #[test]

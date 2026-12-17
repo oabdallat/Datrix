@@ -85,6 +85,15 @@ UI thread            worker thread (one per run)           database
   interrupts a statement that has produced nothing yet: SQLite interrupt handle, PostgreSQL cancel
   request, MySQL `KILL QUERY` from a second connection. Plugins stream over protocol v3 with a
   per-batch `Continue(bool)` handshake; a v2 plugin falls back to `Execute`.
+* Across the process boundary, `Cancel` (protocol v5) is the one request sent while another runs: the plugin reads its
+  stdin on a thread of its own and calls the driver's canceller. Killing the plugin is not a cancel, as a server may
+  finish (and commit) a statement whose client has left. The host repeats it every second and ends the process after 5;
+  it does so at once for older plugins, and a driver without a canceller ends itself. Only then is the connection
+  `closed()`, its transaction lost, until `reopen()`. Quitting, disconnecting and closing a tab stop what runs the same way first,
+  and a plugin whose stdin closes (the host crashed) cancels too.
+* One run is several requests, so the app repeats the cancel until the run gives the connection back (`sessions::Stop`),
+  and never after. Whether the manual transaction survived is asked of the connection, not assumed (`sessions::Held`):
+  without the BEGIN it needs, a statement would be committed at once, so it is refused instead.
 * Postgres reads SELECTs through a server-side cursor (`FETCH FORWARD n`), MySQL and SQLite iterate
   lazily. ODBC fetches `BATCH_ROWS` at a time through a bound text buffer and cancels with `SQLCancel` on the
   running statement handle (the one ODBC call that is legal from another thread). JDBC's Java sidecar
@@ -120,7 +129,6 @@ written then. The History page reads the file each time it opens.
 
 ## Next on this architecture
 
-* Mid-query cancel through the plugin process (today a plugin cancels at the next batch).
 * Persistent workspace layout (open tabs and their SQL).
 * Typed driver capabilities from the plugin manifest instead of `for_driver(id)`.
 

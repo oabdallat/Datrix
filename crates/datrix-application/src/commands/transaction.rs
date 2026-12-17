@@ -20,10 +20,17 @@ pub fn begin(conn: &mut dyn Connection, d: Dialect) -> Result<bool> {
     Ok(true)
 }
 
-/// Commits (or rolls back) the open transaction.
-pub fn end(conn: &mut dyn Connection, commit: bool) -> Result<()> {
-    conn.execute(if commit { "COMMIT" } else { "ROLLBACK" }, 1)?;
-    Ok(())
+/// PostgreSQL refuses everything but ROLLBACK after a statement of the transaction failed or was stopped.
+pub fn broken(conn: &mut dyn Connection, d: Dialect) -> bool {
+    d == Dialect::Postgres && conn.execute("SELECT 1", 1).is_err()
+}
+
+/// Commits (or rolls back) the open transaction. False when it could only be rolled back: PostgreSQL answers COMMIT
+/// with a rollback then, and no error.
+pub fn end(conn: &mut dyn Connection, d: Dialect, commit: bool) -> Result<bool> {
+    let commits = commit && !broken(conn, d);
+    conn.execute(if commits { "COMMIT" } else { "ROLLBACK" }, 1)?;
+    Ok(commits == commit)
 }
 
 /// Why [`atomic`] failed, and how many of its writes are in the database all the same.
@@ -68,10 +75,10 @@ mod tests {
         c.execute("CREATE TABLE t(id INTEGER)", 1).unwrap();
         assert!(begin(c.as_mut(), Dialect::Ansi).unwrap());
         c.execute("INSERT INTO t VALUES (1)", 1).unwrap();
-        end(c.as_mut(), false).unwrap();
+        assert!(end(c.as_mut(), Dialect::Ansi, false).unwrap());
         assert!(begin(c.as_mut(), Dialect::Ansi).unwrap());
         c.execute("INSERT INTO t VALUES (2)", 1).unwrap();
-        end(c.as_mut(), true).unwrap();
+        assert!(end(c.as_mut(), Dialect::Ansi, true).unwrap());
         assert_eq!(c.execute("SELECT id FROM t", 10).unwrap().rows.len(), 1);
         assert!(!begin(c.as_mut(), Dialect::Fetch).unwrap(), "Oracle and Db2 send no BEGIN");
     }
@@ -95,9 +102,16 @@ mod tests {
             insert(c.as_mut(), &[1]).unwrap();
             assert_eq!(insert(c.as_mut(), &[2, 1]).unwrap_err().kept, 0, "{d:?}");
             insert(c.as_mut(), &[3]).unwrap();
-            end(c.as_mut(), true).unwrap();
+            assert!(end(c.as_mut(), d, true).unwrap());
             let ids: Vec<String> = c.execute("SELECT id FROM dx_atomic ORDER BY id", 10).unwrap().rows.iter().map(|r| r[0].to_string()).collect();
             assert_eq!(ids, ["1", "3"], "{d:?}");
+            // A failed statement: PostgreSQL commits nothing, and that is not reported as a commit.
+            assert!(begin(c.as_mut(), d).unwrap());
+            c.execute("INSERT INTO dx_atomic VALUES (9)", 1).unwrap();
+            assert!(c.execute("INSERT INTO dx_atomic VALUES (1)", 1).is_err());
+            let committed = end(c.as_mut(), d, true).unwrap();
+            let kept = c.execute("SELECT id FROM dx_atomic WHERE id = 9", 1).unwrap().rows.len() == 1;
+            assert_eq!((committed, kept), (d != Dialect::Postgres, d != Dialect::Postgres), "{d:?}");
             c.execute("DROP TABLE dx_atomic", 1).unwrap();
         }
     }

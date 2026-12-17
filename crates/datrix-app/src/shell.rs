@@ -94,7 +94,7 @@ impl App {
         let sess = if self.home { None } else { t.session.as_deref() };
         let mut left = row![].spacing(8).align_y(Center);
         if let Some(s) = sess {
-            left = left.push(container(Space::new()).width(7).height(7).style(th::dot(true))).push(text(s).size(11.5).style(th::t_dim));
+            left = left.push(container(Space::new()).width(7).height(7).style(th::dot(self.session(s).is_some()))).push(text(s).size(11.5).style(th::t_dim));
             if let Some(c) = self.saved_of(s) {
                 let name = datrix_core::KNOWN_DRIVERS.iter().find(|k| k.id == c.driver).map(|k| k.name.to_string()).unwrap_or_else(|| c.driver.clone());
                 left = left.push(text(name).size(11.5).style(th::t_faint));

@@ -25,6 +25,7 @@ icons! {
     More = "ellipsis", Left = "chevron-left", Sliders = "sliders",
     Layers = "layers", Hash = "hash", Func = "function", Users = "users", Zap = "zap", Index = "list-tree", Shield = "shield", Loader = "loader",
     Drive = "hard-drive", Activity = "activity", Lock = "lock", Clock = "clock", Info = "info", Undo = "undo-2",
+    Redo = "redo-2", Cut = "scissors", Paste = "clipboard",
 }
 
 /// Which theme colour tints the icon.
