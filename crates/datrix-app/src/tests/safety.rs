@@ -5,10 +5,12 @@ use crate::app::{App, Msg};
 use crate::drivers::DriversMsg;
 use crate::editor::EditorMsg;
 use crate::menu::MenuMsg;
+use crate::results::edits::EditsMsg;
 use crate::sessions::{Held, Session, SessionsMsg};
 use crate::settings::SettingsMsg;
 use crate::tabs::TabsMsg;
-use datrix_core::{Canceller, ColumnInfo, Connection, Result, ResultSet, TableInfo};
+use crate::window::WindowMsg;
+use datrix_core::{Canceller, ColumnInfo, Connection, ConnectionConfig, Result, ResultSet, TableInfo};
 use iced::widget::text_editor::{Action, Edit};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -68,6 +70,86 @@ fn a_tab_waits_for_its_connection_to_come_back() {
     assert_eq!((app.active, app.active_tab().session.as_deref()), (tab, Some("m")));
 }
 
+/// A saved connection `m` to a file with table `t`, its table tab and a query tab, disconnected.
+fn closed(name: &str) -> (App, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!("datrix-closed-{name}-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let cfg = ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options: [("path".to_string(), path.display().to_string())].into() };
+    let mut db = datrix_core::Driver::connect(&datrix_sqlite::SqliteDriver, &cfg).unwrap();
+    for q in ["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)", "INSERT INTO t VALUES (1, 'x')"] {
+        db.execute(q, 1).unwrap();
+    }
+    let mut app = browsing(&["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)", "INSERT INTO t VALUES (1, 'x')"], "t");
+    app.saved.push(cfg);
+    send(&mut app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into())));
+    (app, path)
+}
+
+#[test]
+fn work_on_a_closed_connection_offers_to_connect_and_goes_on() {
+    let (mut app, path) = closed("run");
+    let table = app.active;
+    let q = app.add_tab("q".into(), "SELECT a FROM t", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert!(app.confirm.as_ref().is_some_and(|c| !c.danger && c.text.contains("'m'")));
+    super::Window::open().frames(&mut app, 0.0, vec![]);
+    // Not now: nothing runs.
+    send(&mut app, Msg::Window(WindowMsg::Escape));
+    assert!(app.confirm.is_none() && app.sessions.is_empty() && app.active_tab().result.is_none());
+    // Enter connects, and the statement runs.
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    send(&mut app, Msg::Window(WindowMsg::EnterKey));
+    assert_eq!((app.active, rows(&app)), (q, vec!["x".to_string()]));
+
+    // A cell edit is saved by its key, which has to be read again first.
+    send(&mut app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into())));
+    send(&mut app, Msg::Tabs(TabsMsg::SelectTab(table)));
+    app.tab(table).unwrap().pending.insert((0, 1), Some("y".into()));
+    send(&mut app, Msg::Edits(EditsMsg::SaveEdits));
+    send(&mut app, Msg::Menu(MenuMsg::ConfirmYes));
+    assert!(app.active_tab().pending.is_empty(), "{}", app.status);
+    send(&mut app, Msg::Tabs(TabsMsg::SelectTab(q)));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert_eq!(rows(&app), ["y"]);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_resumed_action_stays_with_its_tab() {
+    let (mut app, path) = closed("moved");
+    let q = app.add_tab("q".into(), "DELETE FROM t WHERE a = 'x'", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    let connecting = app.update(Msg::Menu(MenuMsg::ConfirmYes));
+    let other = app.add_tab("other".into(), "DELETE FROM t", Some("m".into()));
+    finish(&mut app, connecting);
+    assert!(app.session("m").is_some() && app.resume.is_empty());
+    assert!([q, other].iter().all(|&id| app.tab(id).unwrap().result.is_none()), "{}", app.status);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_failed_connect_says_why_in_a_dialog() {
+    let (mut app, path) = closed("failed");
+    let _ = std::fs::remove_file(path);
+    app.saved[0].options.insert("path".into(), "/no/such/folder/x.db".into());
+    app.add_tab("q".into(), "SELECT 1", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    send(&mut app, Msg::Menu(MenuMsg::ConfirmYes));
+    let c = app.confirm.as_ref().unwrap();
+    assert_eq!((c.title.as_str(), c.ok), ("Could not connect", "Edit connection"));
+    assert!(app.connecting.is_empty() && app.resume.is_empty());
+}
+
+#[test]
+fn a_schema_refresh_keeps_table_tabs_editable() {
+    let mut app = browsing(&["CREATE TABLE t(id INTEGER PRIMARY KEY, a TEXT)", "INSERT INTO t VALUES (1, 'x')"], "t");
+    send(&mut app, Msg::Sessions(SessionsMsg::RefreshConn("m".into())));
+    let id = app.active;
+    app.tab(id).unwrap().pending.insert((0, 1), Some("y".into()));
+    send(&mut app, Msg::Edits(EditsMsg::SaveEdits));
+    assert!(app.active_tab().pending.is_empty(), "{}", app.status);
+}
+
 #[test]
 fn a_run_on_a_closed_connection_leaves_the_new_one_alone() {
     let mut app = editor("SELECT 1; SELECT 2");
@@ -102,12 +184,18 @@ fn tabs_follow_a_renamed_connection_and_lose_a_deleted_one() {
 struct Mortal {
     db: Box<dyn Connection>,
     dead: Arc<AtomicBool>,
+    /// The server ended it, on "die".
+    lost: bool,
 }
 
 impl Connection for Mortal {
     fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
         while sql == "sleep" && !self.dead.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(2));
+        }
+        if sql == "die" {
+            self.dead.store(true, Ordering::SeqCst);
+            self.lost = true;
         }
         if self.dead.load(Ordering::SeqCst) {
             return Err(datrix_core::Error::Query("plugin crashed or unreachable: Broken pipe".into()));
@@ -121,7 +209,11 @@ impl Connection for Mortal {
     fn closed(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
     }
+    fn lost(&self) -> bool {
+        self.lost
+    }
     fn reopen(&mut self) -> Result<bool> {
+        self.lost = false;
         let was = self.dead.swap(false, Ordering::SeqCst);
         if was {
             let _ = self.db.execute("ROLLBACK", 1); // what the server does with a lost connection
@@ -138,11 +230,16 @@ impl Connection for Mortal {
 
 pub(super) fn mortal(sql: &str) -> App {
     let mut app = editor(sql);
+    make_mortal(&mut app);
+    app
+}
+
+/// The first session of `app` runs on a [`Mortal`] connection from now on.
+fn make_mortal(app: &mut App) {
     let s = app.sessions.remove(0);
     let Ok(db) = Arc::try_unwrap(s.conn) else { panic!("the connection is in use") };
-    let conn = Mortal { db: db.into_inner().unwrap().db, dead: Default::default() };
+    let conn = Mortal { db: db.into_inner().unwrap().db, dead: Default::default(), lost: false };
     app.sessions.push(Session { cancel: conn.canceller(), conn: Arc::new(Mutex::new(Held::new(Box::new(conn)))), ..s });
-    app
 }
 
 pub(super) fn run(app: &mut App, sql: &str) {
@@ -169,6 +266,132 @@ fn a_stopped_connection_works_again_without_its_transaction() {
     send(&mut app, Msg::Sessions(SessionsMsg::Rollback("m".into())));
     run(&mut app, "SELECT a FROM t ORDER BY a");
     assert_eq!(rows(&app), ["1", "2"]);
+}
+
+#[test]
+fn a_connection_the_server_closed_is_offered_again() {
+    let mut app = mortal("SELECT 1");
+    let (other, n) = (app.active, app.sessions.len());
+    app.add_tab("q2".into(), "SELECT 2", Some("m".into()));
+    run(&mut app, "die");
+    assert_eq!(app.sessions.len(), n - 1, "no green dot on it");
+    let c = app.confirm.as_ref().unwrap();
+    assert!(c.ok == "Reconnect" && matches!(&c.then, Msg::Sessions(SessionsMsg::Reconnect(m)) if m == "m"), "it does not run the statement again");
+    assert!(matches!(&app.active_tab().result, Some(Err(e)) if e.contains("plugin crashed")), "the reason stays in the tab");
+    assert_eq!(app.tab(other).unwrap().session.as_deref(), Some("m"));
+}
+
+#[test]
+fn a_connection_lost_behind_the_users_back_opens_no_dialog() {
+    let mut app = mortal("SELECT 1");
+    let _ = app.sessions[0].conn.lock().unwrap().execute("die", 1);
+    send(&mut app, Msg::Sessions(SessionsMsg::FksLoaded("m".into(), Err("gone".into()))));
+    assert!(app.sessions.is_empty() && app.confirm.is_none() && app.status.contains("was lost"), "{}", app.status);
+}
+
+#[test]
+fn manual_commit_survives_a_lost_connection() {
+    let (mut app, path) = closed("manual");
+    send(&mut app, Msg::Sessions(SessionsMsg::Connect("m".into())));
+    make_mortal(&mut app);
+    app.sessions[0].manual = true;
+    app.add_tab("q".into(), "DELETE FROM t", Some("m".into()));
+    run(&mut app, "die");
+    send(&mut app, Msg::Menu(MenuMsg::ConfirmYes));
+    run(&mut app, "DELETE FROM t");
+    send(&mut app, Msg::Sessions(SessionsMsg::Rollback("m".into())));
+    run(&mut app, "SELECT a FROM t");
+    assert_eq!(rows(&app), ["x"], "the DELETE could be rolled back");
+    // A connection the user closes starts over, as before.
+    send(&mut app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into())));
+    send(&mut app, Msg::Sessions(SessionsMsg::Connect("m".into())));
+    assert!(!app.sessions[0].manual);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn what_changed_while_it_connected_is_not_run() {
+    let (mut app, path) = closed("changed");
+    let q = app.add_tab("q".into(), "SELECT a FROM t", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    let connecting = app.update(Msg::Menu(MenuMsg::ConfirmYes));
+    type_text(&mut app, "DELETE FROM t; ");
+    finish(&mut app, connecting);
+    assert!(app.session("m").is_some() && app.tab(q).unwrap().result.is_none() && app.status.contains("Not run"), "{}", app.status);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_confirmed_script_does_not_confirm_the_next_one() {
+    let (mut app, path) = closed("script");
+    send(&mut app, Msg::Sessions(SessionsMsg::Connect("m".into())));
+    app.add_tab("q".into(), "DELETE FROM t; SELECT 1", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::RunScript));
+    assert!(app.confirm.as_ref().unwrap().text.contains("Run the script?"));
+    send(&mut app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into()))); // meanwhile
+    send(&mut app, Msg::Menu(MenuMsg::ConfirmYes));
+    assert_eq!(app.confirm.as_ref().unwrap().title, "Not connected");
+    send(&mut app, Msg::Menu(MenuMsg::ConfirmNo));
+    send(&mut app, Msg::Sessions(SessionsMsg::Connect("m".into())));
+    send(&mut app, Msg::Editor(EditorMsg::RunScript));
+    assert!(app.confirm.as_ref().is_some_and(|c| c.text.contains("Run the script?")), "{}", app.status);
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn reconnecting_leaves_the_tab_in_front_alone() {
+    let (mut app, path) = closed("front");
+    send(&mut app, Msg::Sessions(SessionsMsg::Connect("m".into())));
+    make_mortal(&mut app);
+    also_connected(&mut app, "dev");
+    let q = app.add_tab("q".into(), "x", Some("m".into()));
+    let dying = app.update(Msg::Editor(EditorMsg::RunConfirmed(q, "die".into())));
+    app.add_tab("dev".into(), "SELECT 1", Some("dev".into()));
+    finish(&mut app, dying);
+    send(&mut app, Msg::Menu(MenuMsg::ConfirmYes));
+    assert!(app.session("m").is_some());
+    send(&mut app, Msg::Tabs(TabsMsg::NewTab));
+    assert_eq!(app.active_tab().session.as_deref(), Some("dev"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_lost_connection_leaves_its_other_databases_in_the_sidebar() {
+    let mut app = mortal("SELECT 1");
+    also_connected(&mut app, "m / sales");
+    assert_eq!(app.orphans("m").count(), 0, "under the row of their server");
+    run(&mut app, "die");
+    assert_eq!(app.orphans("m").map(|s| s.name.as_str()).collect::<Vec<_>>(), ["m / sales"]);
+}
+
+#[test]
+fn no_rows_is_not_said_before_the_end() {
+    let mut app = editor("x");
+    let id = app.active;
+    let running = app.update(Msg::Editor(EditorMsg::RunConfirmed(id, "SELECT a FROM t WHERE a > 5".into())));
+    let run = app.active_tab().run;
+    let head = datrix_core::Batch { columns: vec!["a".into()], rows: vec![] };
+    send(&mut app, Msg::Editor(EditorMsg::Stream(id, run, crate::editor::stream::StreamEvent::Batch(head))));
+    assert!(app.active_tab().result.is_some() && app.active_tab().no_rows().is_none());
+    finish(&mut app, running);
+    assert_eq!(app.active_tab().no_rows(), Some("The query returned none."));
+}
+
+#[test]
+fn losing_uncommitted_changes_is_always_said() {
+    for dialog in [false, true] {
+        let mut app = mortal("SELECT 1");
+        app.sessions[0].manual = true;
+        run(&mut app, "DELETE FROM t");
+        if dialog {
+            send(&mut app, Msg::Settings(crate::settings::SettingsMsg::Show));
+        }
+        let _ = app.sessions[0].conn.lock().unwrap().execute("die", 1);
+        send(&mut app, Msg::Sessions(SessionsMsg::FksLoaded("m".into(), Err("gone".into()))));
+        let said = app.confirm.as_ref().map_or(&app.status, |c| &c.text);
+        assert!(said.contains("rolled back"), "{said}");
+        assert_eq!(app.confirm.is_some(), !dialog);
+    }
 }
 
 #[test]

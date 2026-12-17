@@ -84,6 +84,9 @@ impl Connection for ReadOnly {
     fn closed(&self) -> bool {
         self.inner.closed()
     }
+    fn lost(&self) -> bool {
+        self.inner.lost()
+    }
     fn reopen(&mut self) -> Result<bool> {
         let new = self.inner.reopen()?;
         if new {

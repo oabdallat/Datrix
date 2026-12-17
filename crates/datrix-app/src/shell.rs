@@ -11,7 +11,7 @@ use crate::settings::SettingsMsg;
 use crate::tabs::TabsMsg;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, ibtn, one_line, sbtn, segmented, small, tip};
+use crate::widgets::{El, count_of, ibtn, one_line, sbtn, segmented, small, tip};
 use datrix_core::Dialect;
 use iced::widget::{Space, column, container, row};
 use iced::{Center, Fill};
@@ -83,7 +83,7 @@ impl App {
         }
         t = t
             .push(Space::new().width(Fill))
-            .push(small(Ico::Plugins, "Drivers & plugins", Msg::Drivers(DriversMsg::Show), self.drivers.open))
+            .push(small(Ico::Plugins, "Drivers & plugins", Msg::Drivers(DriversMsg::Show), false))
             .push(small(Ico::Sliders, "Settings", Msg::Settings(SettingsMsg::Show), false));
         column![container(t).height(36).padding([0, 10]).width(Fill).align_y(Center).style(th::chrome), th::hline()].into()
     }
@@ -108,7 +108,7 @@ impl App {
             let c = t.editor.cursor().position;
             text(format!("Ln {}, Col {}", c.line + 1, c.column + 1)).size(11.5).style(th::t_dim).into()
         } else if let Some(Ok(rs)) = &t.result {
-            let rows = text(format!("{} rows", rs.rows.len())).size(11.5).style(th::t_dim);
+            let rows = text(count_of(rs.rows.len() as u64, "row")).size(11.5).style(th::t_dim);
             match sel_info(t, rs) {
                 Some(info) => row![text(info).size(11.5).style(th::t_accent), Space::new().width(16), rows].into(),
                 None => rows.into(),
@@ -116,7 +116,7 @@ impl App {
         } else {
             Space::new().into()
         };
-        column![th::hline(), container(row![left, Space::new().width(Fill), right].align_y(Center)).height(th::STATUS_H - 1.0).padding([0, 12]).width(Fill).style(th::chrome)].into()
+        column![th::hline(), container(row![left, Space::new().width(Fill), right].align_y(Center)).height(th::STATUS_H - 1.0).padding([0, 12]).width(Fill).align_y(Center).style(th::chrome)].into()
     }
 
     /// Shown when every tab has been closed.

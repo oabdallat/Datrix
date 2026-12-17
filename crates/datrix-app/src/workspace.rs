@@ -67,8 +67,17 @@ impl App {
                 t = t.push(tip(container(input("Find in rows", &tab.find).on_input(|s| Msg::Results(ResultsMsg::FindText(s))).on_submit(Msg::Results(ResultsMsg::FindNext))).width(150), "Enter jumps to the next cell containing this text (loaded rows)"));
             }
         }
+        if let Some(s) = tab.session.as_deref().filter(|s| self.session(s).is_none()) {
+            t = t.push(self.connect_button(s));
+        }
         let t = t.push(Space::new().width(Fill)).push(self.sql_toggle(tab));
         column![container(t).height(36).padding([0, 10]).width(Fill).align_y(Center).style(th::chrome), th::hline()].into()
+    }
+
+    /// Opens the closed connection `s` of a tab.
+    fn connect_button<'a>(&self, s: &str) -> El<'a> {
+        let busy = self.connecting.contains(s);
+        sbtn(Ico::Plug, Tone::Ink, if busy { "Connecting..." } else { "Connect" }, (!busy).then(|| Msg::Sessions(SessionsMsg::Connect(s.to_string()))), th::subtle).into()
     }
 
     /// Toolbar of a query tab: the run buttons and the connection they use.
@@ -98,9 +107,7 @@ impl App {
                 if open {
                     who
                 } else {
-                    let busy = self.connecting.contains(s);
-                    let connect = sbtn(Ico::Plug, Tone::Ink, if busy { "Connecting..." } else { "Connect" }, (!busy).then(|| Msg::Sessions(SessionsMsg::Connect(s.to_string()))), th::subtle);
-                    row![who, connect].spacing(6).align_y(Center).into()
+                    row![who, self.connect_button(s)].spacing(6).align_y(Center).into()
                 }
             }
             None => text("Not connected").size(12).style(th::t_faint).into(),

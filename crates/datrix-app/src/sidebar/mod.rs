@@ -218,6 +218,8 @@ impl App {
         };
         let label = place_label(&dest);
         match key.split_once(':') {
+            // (Not a database of a connection: it stays with that.)
+            Some(("c", name)) if self.saved.iter().all(|c| c.name != name) => return,
             Some(("c", name)) => return self.move_conn(name, &dest),
             Some(("f", path)) => match self.sidebar.layout.move_folder(path, &dest) {
                 Ok(new) => {

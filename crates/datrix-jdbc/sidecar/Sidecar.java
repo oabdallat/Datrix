@@ -77,6 +77,19 @@ public class Sidecar {
         send("OK");
     }
 
+    /** The error ended the connection. */
+    static boolean lost(Throwable t) {
+        if (conn == null) return false;
+        for (int i = 0; t != null && i < 10; t = t.getCause(), i++) {
+            String state = t instanceof SQLException ? ((SQLException) t).getSQLState() : null;
+            // Connection exception: this one, or one the server has to another server.
+            if (state != null && state.startsWith("08")) {
+                try { return !conn.isValid(5); } catch (Throwable e) { return true; }
+            }
+        }
+        try { return conn.isClosed(); } catch (Throwable e) { return false; }
+    }
+
     static void exec(String[] a) throws Exception {
         // EXEC limit sql. Rows are sent as they are read; CANCEL ends the result early (END 1).
         int limit = Integer.parseInt(a[1]);
@@ -279,7 +292,7 @@ public class Sidecar {
                         String cause = c.getMessage() != null ? c.getMessage() : c.toString();
                         if (!m.contains(cause)) m += " <- " + cause; // drivers often wrap a cause and repeat its text
                     }
-                    send("ERR", m);
+                    send(lost(t) ? "LOST" : "ERR", m);
                 }
             });
         }

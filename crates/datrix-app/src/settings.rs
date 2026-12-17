@@ -7,7 +7,7 @@ use crate::theme as th;
 use crate::theme::Accent;
 use crate::theme::txt as text;
 use crate::theme;
-use crate::widgets::{El, dbtn, heading, section, segmented, small, switch, tip};
+use crate::widgets::{El, dbtn, heading, section, scrim, segmented, small, switch, tip};
 use iced::widget::{Space, button, column, container, mouse_area, row, scrollable};
 use iced::{Center, Fill, Task};
 
@@ -192,7 +192,7 @@ impl App {
             .max_width(840)
             .max_height(580)
             .style(th::dialog);
-        mouse_area(container(card).center(Fill).padding(16).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
+        scrim(container(card).center(Fill).padding(16)).on_press(Msg::Noop).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
     }
 
     /// Another window may have switched the history off: that holds here too, and is not to be overwritten. Never the

@@ -21,7 +21,6 @@ pub(crate) enum WindowMsg {
     Resized(Size),
     GlobalUp,
     Escape,
-    Tick,
     /// Quit without asking.
     CloseNow,
     /// The window moved: its new spot is the one to reopen at (unless it moved because it was maximized).
@@ -141,9 +140,9 @@ impl App {
             }
             WindowMsg::Escape => self.escape(),
             WindowMsg::GlobalUp => self.mouse_up(),
-            WindowMsg::Tick => {
-                self.spin = (self.spin + 0.9) % std::f32::consts::TAU;
-                Task::none()
+            // Enter takes the safe answer of a question only; Ctrl+Enter held down (Run) does not answer what it caused.
+            WindowMsg::EnterKey if self.confirm.is_some() => {
+                if self.confirm.as_ref().is_some_and(|c| !c.danger) && !self.window.mods.command() { self.update(Msg::Menu(MenuMsg::ConfirmYes)) } else { Task::none() }
             }
             // Step 2 of the wizard has no text box: Enter (not F2) means Continue.
             WindowMsg::EnterKey if self.form.as_ref().is_some_and(|f| f.step == Step::Driver) => self.update(Msg::Connections(ConnectionsMsg::ConfirmDriver)),
@@ -259,7 +258,11 @@ impl App {
                 self.form = None;
             }
         }
-        (self.menu, self.sidebar.drag, self.confirm) = (None, None, None);
+        (self.menu, self.sidebar.drag) = (None, None);
+        // It belongs to the question, not to the cell edit or new row behind it.
+        if self.confirm.is_some() {
+            return self.close_confirm();
+        }
         let id = self.active;
         if let Some(t) = self.tab(id) {
             t.editing = None;

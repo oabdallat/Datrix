@@ -211,7 +211,7 @@ impl App {
             Some(unfolded),
             icon(Ico::Database, 14.0, if nested.is_some() { Tone::Ink } else { Tone::Dim }).into(),
             text(o.name.clone()).size(12.5).font(if cur { th::medium() } else { th::ui() }).wrapping(text::Wrapping::None).into(),
-            Some(if self.connecting.contains(&derived) { spinner(12.0, self.spin).into() } else { meta(o.detail.clone()) }),
+            Some(if self.connecting.contains(&derived) { spinner(12.0).into() } else { meta(o.detail.clone()) }),
         );
         let item = self.tree_item(format!("o:{}/{idx}", s.name), b, false, Target::Object(s.name.clone(), o.clone()));
         col = col.push(item.on_press(Msg::Objects(ObjectsMsg::OpenObject(s.name.clone(), idx))).interaction(Interaction::Pointer));
@@ -223,7 +223,7 @@ impl App {
     }
 
     /// [`name_tip`], but not over an open menu or dialog.
-    fn row_tip<'a>(&self, content: El<'a>, name: &str, room: f32) -> El<'a> {
+    pub(super) fn row_tip<'a>(&self, content: El<'a>, name: &str, room: f32) -> El<'a> {
         if self.dialog_open() { content } else { name_tip(content, name, room) }
     }
 

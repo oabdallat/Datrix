@@ -7,7 +7,7 @@ use crate::sessions::{blocking, take};
 use crate::sidebar::tree;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, btn, heading, notice, tip};
+use crate::widgets::{El, btn, count_of, heading, notice, tip};
 use datrix_application::queries::schema_snapshot;
 use datrix_core::TableRef;
 use iced::widget::{Column, Space, container, responsive, row, stack};
@@ -98,7 +98,7 @@ impl App {
                 } else if d.fks.is_empty() {
                     "No foreign keys found (ODBC drivers cannot report them).".to_string()
                 } else {
-                    format!("{} tables, {} relationships. Drag to move, wheel to zoom. Round end = foreign key column, square end = referenced column.", d.nodes.len(), d.fks.len())
+                    format!("{}, {}. Drag to move, wheel to zoom. Round end = foreign key column, square end = referenced column.", count_of(d.nodes.len() as u64, "table"), count_of(d.fks.len() as u64, "relationship"))
                 };
                 let mut c = Column::new().spacing(10).push(text(note).size(12).style(th::t_dim));
                 if d.skipped > 0 {

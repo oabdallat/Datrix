@@ -152,6 +152,9 @@ impl App {
         } else {
             v.push(item(Ico::Plug, "Connect", Msg::Sessions(SessionsMsg::Connect(n.to_string()))));
         }
+        if !self.saved.iter().any(|c| c.name == n) {
+            return v; // a database of a connection
+        }
         v.push(Mi::Sep);
         v.push(item(Ico::Edit, "Edit connection", Msg::Connections(ConnectionsMsg::EditConn(n.to_string()))));
         v.push(item(Ico::Copy, "Duplicate", Msg::Connections(ConnectionsMsg::DuplicateConn(n.to_string()))));

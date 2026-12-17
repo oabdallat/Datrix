@@ -64,8 +64,8 @@ struct RedisConn {
     db: i64,
 }
 
-fn q(e: impl std::fmt::Display) -> Error {
-    Error::Query(e.to_string())
+fn q(e: redis::RedisError) -> Error {
+    if e.is_io_error() { Error::Connect(e.to_string()) } else { Error::Query(e.to_string()) }
 }
 
 /// Splits one console line like redis-cli: spaces separate arguments, `"..."` understands `\n \r \t \" \\ \xHH`,

@@ -1,5 +1,6 @@
 //! Cell edits, staged until Save writes them.
 
+use crate::widgets::count_of;
 use crate::app::{App, Msg};
 use crate::results::grid;
 use crate::sessions::{blocking, take_in_tx, Stop};
@@ -298,7 +299,7 @@ impl App {
                 n += 1;
             }
         }
-        self.status = format!("Pasted {n} cell(s); Save writes them, Cancel drops them");
+        self.status = format!("Pasted {}; Save writes them, Cancel drops them", count_of(n as u64, "cell"));
         Task::none()
     }
 

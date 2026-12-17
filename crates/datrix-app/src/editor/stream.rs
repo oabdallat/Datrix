@@ -1,5 +1,6 @@
 //! Streaming a result from its worker thread into the tab.
 
+use crate::widgets::count_of;
 use crate::app::{App, Msg};
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::results::grid;
@@ -180,9 +181,9 @@ impl App {
             (true, false) => format!(" \u{b7} stopped at {n} rows"),
         };
         let mut status = match end.affected {
-            Some(k) => format!("{k} row(s) affected \u{b7} {} ms", end.elapsed_ms),
-            None if cancelled => format!("Cancelled \u{b7} {n} row(s) loaded"),
-            None => format!("{n} row(s) \u{b7} {} ms{more}", end.elapsed_ms),
+            Some(k) => format!("{} affected \u{b7} {} ms", count_of(k, "row"), end.elapsed_ms),
+            None if cancelled => format!("Cancelled \u{b7} {} loaded", count_of(n as u64, "row")),
+            None => format!("{} \u{b7} {} ms{more}", count_of(n as u64, "row"), end.elapsed_ms),
         };
         // Only a schema change needs the (expensive) metadata crawl; plain DML does not.
         let changed = t.session.clone().filter(|_| (end.affected.is_some() || lang == "CMD") && sqlsplit::changes_schema(&t.sql, lang));
@@ -216,7 +217,7 @@ impl App {
         let script = t.script;
         t.end_script();
         let (status, shown) = match script {
-            _ if cancelled => (format!("Cancelled \u{b7} {n} row(s) loaded"), (n == 0).then(|| "Cancelled".to_string())),
+            _ if cancelled => (format!("Cancelled \u{b7} {} loaded", count_of(n as u64, "row")), (n == 0).then(|| "Cancelled".to_string())),
             Some((done, total)) => (format!("Script stopped at statement {} of {total}: {e}", done + 1), Some(e)),
             None if n == 0 => ("Error".to_string(), Some(e)),
             None => (format!("Stopped after {n} rows: {e}"), None),

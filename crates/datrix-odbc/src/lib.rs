@@ -55,8 +55,10 @@ struct Odbc {
 /// Bytes reserved per cell when fetching rows.
 const MAX_CELL: usize = 8192;
 
-fn q(e: impl std::fmt::Display) -> Error {
-    Error::Query(e.to_string())
+fn q(e: odbc_api::Error) -> Error {
+    // SQLSTATE class 08: connection exception.
+    let lost = matches!(&e, odbc_api::Error::Diagnostics { record, .. } if record.state.0.starts_with(b"08"));
+    if lost { Error::Connect(e.to_string()) } else { Error::Query(e.to_string()) }
 }
 
 /// Clears the running-statement slot when the statement is about to be freed.
@@ -92,12 +94,8 @@ impl Statement for Closing<'_> {
     }
 }
 
-impl Connection for Odbc {
-    fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
-        collect(|sink| self.stream(sql, limit, sink))
-    }
-
-    fn stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
+impl Odbc {
+    fn run(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
         let start = Instant::now();
         let running = self.running.clone();
         let mut stmt = self.conn.preallocate().map_err(q)?;
@@ -146,6 +144,27 @@ impl Connection for Odbc {
             let _ = sink(Batch { columns, rows: vec![] }); // empty result still reports its columns
         }
         Ok(end(truncated, None))
+    }
+}
+
+impl Connection for Odbc {
+    fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
+        collect(|sink| self.stream(sql, limit, sink))
+    }
+
+    fn stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
+        let r = self.run(sql, limit, sink);
+        match r {
+            // Some drivers report it like any other error.
+            Err(Error::Query(m)) if self.conn.is_dead().unwrap_or(false) => Err(Error::Connect(m)),
+            // Or it is about a connection the server has to another server: then this one still answers (if only with
+            // an error: not every database takes this statement).
+            Err(Error::Connect(m)) => {
+                let lost = matches!(self.run("SELECT 1", 1, &mut |_| std::ops::ControlFlow::Continue(())), Err(Error::Connect(_))) || self.conn.is_dead().unwrap_or(false);
+                Err(if lost { Error::Connect(m) } else { Error::Query(m) })
+            }
+            r => r,
+        }
     }
 
     fn canceller(&self) -> Option<Canceller> {
@@ -352,6 +371,32 @@ mod tests {
         c.execute(&format!("DROP TABLE {}", d.quote_table(&t)), 1).unwrap();
 
         streams_and_cancels(&mut c, series, slow, one);
+
+        // A server behind this one that cannot be reached: its SQLSTATE is the one of a lost connection.
+        if flavor == "postgresql" {
+            c.execute("CREATE EXTENSION IF NOT EXISTS dblink", 1).unwrap();
+            let r = c.execute("SELECT * FROM dblink('host=127.0.0.1 port=1', 'SELECT 1') AS t(a int)", 1);
+            assert!(matches!(r, Err(Error::Query(_))), "{r:?}");
+        }
+        // The server ends the session: not the same as a statement that failed.
+        let (me, kill) = match flavor.as_str() {
+            "postgresql" => ("SELECT pg_backend_pid()", "SELECT pg_terminate_backend"),
+            "mysql" | "mariadb" => ("SELECT CONNECTION_ID()", "KILL "),
+            "sqlserver" => ("SELECT @@SPID", "KILL "),
+            _ => return,
+        };
+        // Microsoft's driver opens an idle connection again by itself, unless told not to.
+        let mut own = cfg.clone();
+        if flavor == "sqlserver" {
+            own.options.get_mut("connection_string").unwrap().push_str(";ConnectRetryCount=0");
+        }
+        let mut c = OdbcDriver.connect(&own).unwrap();
+        let id = c.execute(me, 1).unwrap().rows[0][0].to_string();
+        let sql = if kill.starts_with("SELECT") { format!("{kill}({id})") } else { format!("{kill}{id}") };
+        OdbcDriver.connect(&cfg).unwrap().execute(&sql, 1).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let r = c.execute(one, 1);
+        assert!(matches!(r, Err(Error::Connect(_))), "{r:?}");
     }
 
     /// Batched streaming, the row limit, an early stop, column names of an empty result, and a cancel

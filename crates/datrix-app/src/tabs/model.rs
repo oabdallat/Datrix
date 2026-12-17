@@ -1,5 +1,6 @@
 //! What one tab holds: its SQL, its rows, the selection and the edits staged on them.
 
+use crate::widgets::count_of;
 use crate::results::edits::Staged;
 use crate::results::{TableView, grid};
 use crate::sessions::{Conn, Held, Stop};
@@ -154,6 +155,24 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    /// Why the grid is empty, once that is known: the columns come before the first rows.
+    pub(crate) fn no_rows(&self) -> Option<&'static str> {
+        if self.running || !matches!(&self.result, Some(Ok(rs)) if rs.rows.is_empty()) {
+            return None;
+        }
+        Some(match (&self.table, self.browse.filter.trim().is_empty()) {
+            _ if self.hold => "Stopped before the first rows came.",
+            (Some(_), true) => "This table is empty.",
+            (Some(_), false) => "No row matches the filter.",
+            (None, _) => "The query returned none.",
+        })
+    }
+
+    /// Everything in the tab that an action reads: the SQL and its cursor, the cells selected and edited, the filter.
+    pub(crate) fn input(&self) -> String {
+        format!("{:?}", (self.editor.text(), self.editor.cursor(), (self.selected, self.anchor), (self.editing, &self.edit, &self.pending), &self.inserting, (&self.filter, &self.browse.filter, &self.order), self.view))
+    }
+
     /// What is lost when the tab closes, if anything.
     pub(crate) fn unsaved(&self) -> Option<&'static str> {
         let sql = self.typed && !self.editor.text().trim().is_empty();
@@ -295,7 +314,7 @@ impl Tab {
     pub(crate) fn state(&self) -> String {
         match &self.result {
             _ if self.running => "Running...".into(),
-            Some(Ok(rs)) if !rs.columns.is_empty() => format!("{} row(s) \u{b7} {} ms", rs.rows.len(), rs.elapsed_ms),
+            Some(Ok(rs)) if !rs.columns.is_empty() => format!("{} \u{b7} {} ms", count_of(rs.rows.len() as u64, "row"), rs.elapsed_ms),
             Some(Err(_)) => "Error".into(),
             _ => "Ready".into(),
         }

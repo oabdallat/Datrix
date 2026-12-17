@@ -1,8 +1,10 @@
 //! Lucide icons (ISC, see assets/icons/LICENSE) embedded as SVG and tinted from the theme.
 
 use crate::theme as th;
+use iced::widget::canvas::{self, Canvas, Path, Stroke, path::Arc};
 use iced::widget::{svg, Svg};
-use iced::{Color, Theme};
+use iced::{Color, Event, Radians, Rectangle, Renderer, Theme, mouse, window};
+use std::time::{Duration, Instant};
 
 macro_rules! icons {
     ($($v:ident = $f:literal),* $(,)?) => {
@@ -23,7 +25,7 @@ icons! {
     Unplug = "unplug", Table = "table-2", Eye = "eye", Download = "download", Upload = "file-up",
     Export = "file-down", Copy = "copy", Refresh = "refresh-cw", Script = "square-terminal", Plug = "plug", Key = "key-round", AddRow = "list-plus", Check = "check", Alert = "circle-alert",
     More = "ellipsis", Left = "chevron-left", Sliders = "sliders",
-    Layers = "layers", Hash = "hash", Func = "function", Users = "users", Zap = "zap", Index = "list-tree", Shield = "shield", Loader = "loader",
+    Layers = "layers", Hash = "hash", Func = "function", Users = "users", Zap = "zap", Index = "list-tree", Shield = "shield",
     Drive = "hard-drive", Activity = "activity", Lock = "lock", Clock = "clock", Info = "info", Undo = "undo-2",
     Redo = "redo-2", Cut = "scissors", Paste = "clipboard",
 }
@@ -62,9 +64,33 @@ pub fn icon(i: Ico, size: f32, tone: Tone) -> Svg<'static, Theme> {
         .style(move |t: &Theme, _| svg::Style { color: Some(color(t, tone)) })
 }
 
-/// A spinning arc; `angle` (radians) comes from the app's tick.
-pub fn spinner(size: f32, angle: f32) -> Svg<'static, Theme> {
-    icon(Ico::Loader, size, Tone::Accent).rotation(iced::Rotation::Floating(iced::Radians(angle)))
+/// A spinning arc. It asks for the next frame itself: turned by messages, every step would rebuild the whole view.
+pub struct Spinner;
+
+pub fn spinner<M>(size: f32) -> Canvas<Spinner, M> {
+    canvas::Canvas::new(Spinner).width(size).height(size)
+}
+
+impl<M> canvas::Program<M> for Spinner {
+    /// When it was first drawn.
+    type State = Option<Instant>;
+
+    fn update(&self, start: &mut Self::State, event: &Event, _: Rectangle, _: mouse::Cursor) -> Option<canvas::Action<M>> {
+        let Event::Window(window::Event::RedrawRequested(now)) = event else { return None };
+        start.get_or_insert(*now);
+        // Not simply the next frame: where nothing waits for the screen that would take a whole CPU core.
+        Some(canvas::Action::request_redraw_at(*now + Duration::from_millis(16)))
+    }
+
+    fn draw(&self, start: &Self::State, renderer: &Renderer, theme: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<canvas::Geometry> {
+        let turns = start.map_or(0.0, |s| s.elapsed().as_secs_f32() / 0.8).fract();
+        let from = turns * std::f32::consts::TAU;
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let arc = Arc { center: frame.center(), radius: bounds.width / 2.0 - 1.0, start_angle: Radians(from), end_angle: Radians(from + 1.5 * std::f32::consts::PI) };
+        let stroke = Stroke::default().with_width(1.5).with_color(color(theme, Tone::Accent)).with_line_cap(canvas::LineCap::Round);
+        frame.stroke(&Path::new(|p| p.arc(arc)), stroke);
+        vec![frame.into_geometry()]
+    }
 }
 
 /// Brand logo of a driver (`jdbc:oracle` counts as `oracle`), tinted in its brand colour, when we ship one.

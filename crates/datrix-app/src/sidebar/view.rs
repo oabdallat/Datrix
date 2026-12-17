@@ -11,7 +11,7 @@ use crate::sidebar::folders::FOLDER_INPUT;
 use crate::sidebar::{Drag, SidebarMsg, tree};
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, btn, guard_chips, input, meta, monogram, section, small, name_tip};
+use crate::widgets::{El, btn, guard_chips, input, meta, monogram, section, small};
 use datrix_core::ConnectionConfig;
 use iced::widget::text::{self};
 use iced::widget::{Column, Space, button, column, container, mouse_area, row, scrollable};
@@ -52,6 +52,7 @@ impl App {
         )
         .height(32)
         .width(Fill)
+        .align_y(Center)
         .padding(Padding { top: 0.0, right: 8.0, bottom: 0.0, left: 14.0 });
         let filter = container(input("Filter connections", &self.sidebar.filter).on_input(|s| Msg::Sidebar(SidebarMsg::Filter(s)))).padding(Padding { top: 0.0, right: 8.0, bottom: 8.0, left: 8.0 });
 
@@ -147,6 +148,12 @@ impl App {
         self.sessions.iter().any(|s| of(s) && self.filter_hits(s, needle))
     }
 
+    /// Open databases of connection `conn` that its tree cannot show, because it is not open itself (it was lost).
+    pub(crate) fn orphans(&self, conn: &str) -> impl Iterator<Item = &Session> {
+        let nested = self.session(conn).is_none().then(|| format!("{conn} / "));
+        self.sessions.iter().filter(move |s| nested.as_ref().is_some_and(|n| s.name.starts_with(n)))
+    }
+
     /// A connection row and, when it is live and unfolded, its schema tree.
     fn conn_row<'a>(&'a self, mut col: Column<'a, Msg>, c: &'a ConnectionConfig, depth: u8, active_sess: Option<&str>) -> Column<'a, Msg> {
         let connected = self.session(&c.name);
@@ -157,7 +164,7 @@ impl App {
         let count = |s: &Session| if found { tree::hits(&s.tables, &s.objects, self.sidebar.show_system, &needle) } else { tree::summary(&s.tables, &s.objects, self.sidebar.show_system).0 };
         let chips = guard_chips(c);
         let chips_w = if chips.is_some() { 50.0 } else { 0.0 };
-        let state: Option<El> = if self.connecting.contains(&c.name) { Some(spinner(12.0, self.spin).into()) } else { connected.map(|s| meta(count(s).to_string())) };
+        let state: Option<El> = if self.connecting.contains(&c.name) { Some(spinner(12.0).into()) } else { connected.map(|s| meta(count(s).to_string())) };
         let body = trow(
             8.0 + f32::from(depth) * 14.0,
             connected.is_some().then_some(!shut),
@@ -165,10 +172,25 @@ impl App {
             text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
             (chips.is_some() || state.is_some()).then(|| row![].push(chips).push(state).spacing(6).align_y(Center).into()),
         );
-        let body = name_tip(body, &c.name, self.sidebar.width - f32::from(depth) * 14.0 - 100.0 - chips_w);
+        let body = self.row_tip(body, &c.name, self.sidebar.width - f32::from(depth) * 14.0 - 100.0 - chips_w);
         col = col.push(self.rowbox(format!("c:{}", c.name), Target::Conn(c.name.clone()), body, is_active, false));
         if let Some(s) = connected.filter(|_| !shut) {
             col = self.session_rows(col, s, &c.name, depth, false);
+        }
+        for s in self.orphans(&c.name) {
+            let shut = self.sidebar.shut_conns.contains(&s.name) && !self.filter_hits(s, &needle);
+            let db = s.name[c.name.len() + 3..].to_string();
+            let body = trow(
+                8.0 + f32::from(depth + 1) * 14.0,
+                Some(!shut),
+                icon(Ico::Database, 14.0, Tone::Ink).into(),
+                text(db).size(12.5).wrapping(text::Wrapping::None).into(),
+                Some(meta(count(s).to_string())),
+            );
+            col = col.push(self.rowbox(format!("c:{}", s.name), Target::Conn(s.name.clone()), body, active_sess == Some(s.name.as_str()), false));
+            if !shut {
+                col = self.session_rows(col, s, &c.name, depth + 1, true);
+            }
         }
         col
     }

@@ -5,13 +5,14 @@ mod objects;
 
 use crate::app::{App, Msg};
 use crate::connections::ConnectionsMsg;
+use crate::editor::view::EDITOR_ID;
 use crate::icons::{Ico, Tone, icon};
 use crate::platform::cursor_now;
 use crate::results::transfer::Fmt;
 use crate::sidebar::tree;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, READ_ONLY, tip};
+use crate::widgets::{El, READ_ONLY, scrim, tip};
 use datrix_core::{DbObject, TableRef};
 use iced::widget::{Space, button, column, container, mouse_area, row};
 use iced::{Center, Element, Fill, Padding, Point, Task};
@@ -69,11 +70,17 @@ pub(crate) struct Menu {
     pub(crate) row: Option<String>,
 }
 
-/// A dialog asking before something destructive; `then` runs on "yes".
+/// A dialog with a question; `then` runs on "yes".
 pub(crate) struct Confirm {
+    pub(crate) title: String,
+    pub(crate) icon: (Ico, Tone),
     pub(crate) text: String,
     pub(crate) ok: &'static str,
+    /// "Yes" loses something: its button is red, and Enter does not press it.
+    pub(crate) danger: bool,
     pub(crate) then: Msg,
+    /// The SQL editor had the focus when it opened.
+    pub(crate) refocus: bool,
 }
 
 const MENU_W: f32 = 236.0;
@@ -156,14 +163,12 @@ impl App {
                 Task::none()
             }
             MenuMsg::Ask(text, ok, then) => self.ask(text, ok, *then),
-            MenuMsg::ConfirmYes => match self.confirm.take() {
-                Some(c) => self.update(c.then),
-                None => Task::none(),
-            },
-            MenuMsg::ConfirmNo => {
-                self.confirm = None;
-                Task::none()
+            MenuMsg::ConfirmYes => {
+                let Some(c) = self.confirm.take() else { return Task::none() };
+                let focus = self.refocus(&c);
+                focus.chain(self.update(c.then))
             }
+            MenuMsg::ConfirmNo => self.close_confirm(),
         }
     }
 
@@ -176,9 +181,24 @@ impl App {
                 text.push_str(" It has uncommitted changes, which will be rolled back.");
             }
         }
+        self.open_confirm(Confirm { title: "Are you sure?".into(), icon: (Ico::Alert, Tone::Danger), text, ok, danger: true, then, refocus: false })
+    }
+
+    /// Shows the question. The text box in front of it loses the focus, or it would go on taking what is typed.
+    pub(crate) fn open_confirm(&mut self, c: Confirm) -> Task<Msg> {
         self.menu = None;
-        self.confirm = Some(Confirm { text, ok, then });
-        Task::none()
+        self.confirm = Some(Confirm { refocus: self.editor.caret.is_some(), ..c });
+        iced_runtime::task::effect(iced_runtime::Action::widget(iced::advanced::widget::operation::focusable::unfocus()))
+    }
+
+    /// Closes the question unanswered.
+    pub(crate) fn close_confirm(&mut self) -> Task<Msg> {
+        self.confirm.take().map_or_else(Task::none, |c| self.refocus(&c))
+    }
+
+    /// The SQL editor gets the focus back that `c` took from it.
+    fn refocus(&self, c: &Confirm) -> Task<Msg> {
+        if c.refocus { iced::widget::operation::focus(EDITOR_ID) } else { Task::none() }
     }
 
     /// One menu panel. With `main`, hovering a row opens (or closes) the submenu beside it.
@@ -255,13 +275,13 @@ impl App {
     pub(crate) fn confirm_layer<'a>(&'a self, c: &'a Confirm) -> El<'a> {
         let dialog = container(
             column![
-                row![icon(Ico::Alert, 18.0, Tone::Danger), text("Are you sure?").size(16).font(th::semibold())].spacing(10).align_y(Center),
+                row![icon(c.icon.0, 18.0, c.icon.1), text(c.title.as_str()).size(16).font(th::semibold())].spacing(10).align_y(Center),
                 text(c.text.as_str()).size(12.5).style(th::t_dim).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                 Space::new().height(6),
                 row![
                     Space::new().width(Fill),
                     button(text("Cancel").size(13)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).padding([7, 14]).style(th::ghost),
-                    button(text(c.ok).size(13)).on_press(Msg::Menu(MenuMsg::ConfirmYes)).padding([7, 14]).style(th::danger),
+                    button(text(c.ok).size(13)).on_press(Msg::Menu(MenuMsg::ConfirmYes)).padding([7, 14]).style(if c.danger { th::danger } else { th::primary }),
                 ]
                 .spacing(8),
             ]
@@ -270,7 +290,7 @@ impl App {
         .padding(22)
         .width(400)
         .style(th::menu_box);
-        mouse_area(container(dialog).center(Fill).style(th::scrim)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
+        scrim(container(dialog).center(Fill)).on_press(Msg::Menu(MenuMsg::ConfirmNo)).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
     }
 }
 

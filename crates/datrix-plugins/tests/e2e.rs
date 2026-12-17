@@ -177,6 +177,13 @@ fn cancels_on_the_server(reg: &Registry, cfg: &ConnectionConfig, c: &mut dyn Con
         assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1);
     }
     c.execute("DROP TABLE e2e_cancel", 1).unwrap();
+
+    // The server ends the session: that is known at once, and the connection can be opened again.
+    assert!(c.execute("SELEC nope", 1).is_err() && !c.lost());
+    let e = c.execute("SELECT pg_terminate_backend(pg_backend_pid())", 1).unwrap_err().to_string();
+    assert!(e.starts_with("connection lost: ") && c.lost() && c.closed(), "{e}");
+    assert!(c.reopen().unwrap() && !c.lost() && !c.closed());
+    assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1);
 }
 
 /// Cancel read after the command's reply was sent (it just finished): the plugin, which cannot cancel, goes on.
@@ -214,6 +221,10 @@ fn redis_plugin_console_and_keys_cross_the_process_boundary() {
     assert!(objs.iter().any(|o| o.kind == "key" && o.name == "e2e:l" && o.ddl == "LRANGE \"e2e:l\" 0 999"), "{objs:?}");
     assert!(!reg.get("redis").unwrap().capabilities().transactions);
     c.execute("FLUSHDB", 1).unwrap();
+    assert!(!c.lost());
+    let _ = c.execute("CLIENT KILL TYPE normal SKIPME no", 1);
+    assert!(c.execute("PING", 1).is_err() && c.lost() && c.reopen().unwrap());
+    c.execute("PING", 1).unwrap();
 }
 
 /// Needs: DATRIX_TEST_PLUGIN_ELASTIC=<path to datrix-plugin-elastic exe> and DATRIX_TEST_ELASTIC=host:port (plain HTTP).
