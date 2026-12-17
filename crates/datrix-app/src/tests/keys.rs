@@ -54,7 +54,7 @@ pub(crate) fn keys_app() -> (App, Log) {
     s.name = "r".into();
     s.objects = conn.objects().unwrap();
     s.nodes = tree::default_open(&[], &s.objects);
-    s.conn = Arc::new(Mutex::new(Box::new(conn)));
+    s.conn = Arc::new(Mutex::new(crate::sessions::Held::new(Box::new(conn))));
     log.lock().unwrap().clear();
     (app, log)
 }

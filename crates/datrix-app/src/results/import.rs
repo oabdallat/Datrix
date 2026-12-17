@@ -2,7 +2,7 @@
 
 use crate::app::{App, Msg};
 use crate::results::transfer::TransferMsg;
-use crate::sessions::{blocking, take_in_tx, with_conn};
+use crate::sessions::{blocking, take_in_tx, with_conn, Stop};
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, btn};
@@ -11,7 +11,6 @@ use datrix_core::TableRef;
 use iced::widget::{container, row};
 use iced::{Center, Fill, Task};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 impl App {
     pub(super) fn pick_import(&mut self) -> Task<Msg> {
@@ -73,7 +72,7 @@ impl App {
         self.status = format!("Importing {} rows...", p.rows.len());
         Task::perform(
             blocking(move || {
-                let mut g = take_in_tx(&conn, begin, in_tx, &AtomicBool::new(false))?;
+                let mut g = take_in_tx(&conn, begin, in_tx, &Stop::default())?;
                 import_csv::run(g.as_mut(), &table, &p, bs, in_tx)
             }),
             move |r| Msg::Transfer(TransferMsg::ImportDone(id, r)),

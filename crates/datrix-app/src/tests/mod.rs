@@ -9,6 +9,7 @@ mod polish;
 mod read_only;
 mod safety;
 mod scripts;
+mod stopping;
 mod suggestions;
 mod tab_strip;
 
@@ -32,7 +33,7 @@ pub(super) fn browsing(sql: &[&str], table: &str) -> App {
     let mut app = App::with_store(Err(datrix_store::StoreError::Io("test".into())));
     app.sessions.push(Session {
         name: "m".into(),
-        conn: Arc::new(Mutex::new(conn)),
+        conn: Arc::new(Mutex::new(crate::sessions::Held::new(conn))),
         dialect: Some(Dialect::Ansi),
         _tunnel: Default::default(),
         tables: vec![],

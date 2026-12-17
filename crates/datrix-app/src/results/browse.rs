@@ -4,15 +4,13 @@ use crate::app::{App, Msg};
 use crate::editor::sqlsplit;
 use crate::editor::stream::MAX_ROWS;
 use crate::results::{ResultsMsg, grid};
-use crate::sessions::{SessionsMsg, blocking, not_connected, take, with_conn};
+use crate::sessions::{SessionsMsg, blocking, not_connected, take, with_conn_until};
 use crate::tabs::model::{Browse, Load};
 use datrix_application::queries::data_tools::Op;
 use datrix_application::queries::{browse_table, data_tools};
 use datrix_core::{ResultSet, TableRef, Value};
 use iced::Task;
 use iced::widget::{scrollable, text_editor};
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 impl App {
     pub(super) fn apply_filter(&mut self) -> Task<Msg> {
@@ -163,20 +161,20 @@ impl App {
             return self.read_table(id, keep);
         }
         let conn = s.conn.clone();
-        if let Some(t) = self.tab(id) {
-            if let Some(f) = t.stop.take() {
-                f.store(true, Ordering::Relaxed); // whatever was still loading is replaced
-            }
-            t.run += 1;
-            t.running = true;
-            t.ran_on = Arc::downgrade(&conn);
-            if !keep {
-                t.result = None;
-            }
+        let Some(t) = self.tab(id) else { return Task::none() };
+        let stop = t.new_run(&conn);
+        t.reading_columns = true;
+        if !keep {
+            t.result = None;
         }
         self.status = "Running...".into();
         let t2 = table.clone();
-        Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t2))), move |r| Msg::Sessions(SessionsMsg::ColumnsLoaded(sess.clone(), table.clone(), r)))
+        let s = stop.clone();
+        // Stopped, it says nothing about the table: another tab that waits for the same columns goes on waiting for its own.
+        Task::perform(blocking(move || with_conn_until(&conn, &s, |c| c.columns(&t2))), move |r| {
+            (r.is_ok() || !stop.pressed()).then(|| Msg::Sessions(SessionsMsg::ColumnsLoaded(sess.clone(), table.clone(), r)))
+        })
+        .and_then(Task::done)
     }
 
     /// Reads a table tab's rows from the start. With `keep` it reads as many as are shown, with the filter they

@@ -4,8 +4,9 @@ use crate::app::{App, Msg};
 use crate::connections::{After, ConnectionsMsg};
 use crate::drivers::jdbc_preset;
 use crate::menu::MenuMsg;
-use crate::sessions::{ConnBox, Connected, Hold, Session, SessionsMsg, blocking, objects_or_note};
+use crate::sessions::{Conn, ConnBox, Connected, Held, Hold, Session, SessionsMsg, blocking, objects_or_note, wait_free};
 use crate::sidebar::tree;
+use crate::tabs::model::Tab;
 use datrix_application::queries::probe_dialect;
 use datrix_application::read_only;
 use datrix_plugins as plugins;
@@ -63,7 +64,7 @@ impl App {
                 if let Some((lang, caps, d)) = lock {
                     c = read_only::wrap(c, lang, caps, dialect.unwrap_or(d));
                 }
-                Ok((ConnBox(Arc::new(Mutex::new(c)), cancel), tables, objects, Hold(t.map(Arc::new)), dialect))
+                Ok((ConnBox(Arc::new(Mutex::new(Held::new(c))), cancel), tables, objects, Hold(t.map(Arc::new)), dialect))
             }),
             move |r| Msg::Sessions(SessionsMsg::Connected(name.clone(), r)),
         )
@@ -116,28 +117,57 @@ impl App {
     }
 
     pub(super) fn disconnect(&mut self, name: String) -> Task<Msg> {
-        if self.pending_sessions(&name).is_empty() {
-            return self.update(Msg::Sessions(SessionsMsg::DisconnectNow(name)));
+        let mut text = vec![];
+        if let Some(running) = self.queries_on(&name) {
+            text.push(format!("Still running on {name}, and stopped when you disconnect: {running}."));
         }
-        self.update(Msg::Menu(MenuMsg::Ask(
-            format!("{name} has uncommitted changes. Disconnecting rolls them back. Cancel, then use Commit in the toolbar to keep them."),
-            "Roll back and disconnect",
-            Box::new(Msg::Sessions(SessionsMsg::DisconnectNow(name))),
-        )))
+        let pending = !self.pending_sessions(&name).is_empty();
+        if pending {
+            text.push(format!("{name} has uncommitted changes. Disconnecting rolls them back. Cancel, then use Commit in the toolbar to keep them."));
+        }
+        let now = Msg::Sessions(SessionsMsg::DisconnectNow(name));
+        if text.is_empty() {
+            return self.update(now);
+        }
+        let ok = if pending { "Roll back and disconnect" } else { "Stop and disconnect" };
+        self.update(Msg::Menu(MenuMsg::Ask(text.join("\n\n"), ok, Box::new(now))))
+    }
+
+    /// Names the tabs whose statement still runs on connection `name` or one of its databases.
+    pub(crate) fn queries_on(&self, name: &str) -> Option<String> {
+        let titles: Vec<String> = self.running_on(name).into_iter().filter(|t| t.table.is_none()).map(|t| format!("'{}'", t.title)).collect();
+        (!titles.is_empty()).then(|| titles.join(", "))
+    }
+
+    /// Tabs with a run on connection `name` or one of its databases.
+    fn running_on(&self, name: &str) -> Vec<&Tab> {
+        let nested = format!("{name} / ");
+        let conns: Vec<_> = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&nested)).map(|s| Arc::as_ptr(&s.conn)).collect();
+        self.tabs.iter().filter(|t| t.running && conns.contains(&t.ran_on.as_ptr())).collect()
     }
 
     /// Disconnect without asking (the caller already did, or there is nothing pending).
     pub(super) fn disconnect_now(&mut self, name: String) -> Task<Msg> {
         let nested = format!("{name} / ");
         let gone: Vec<String> = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&nested)).map(|s| s.name.clone()).collect();
-        self.sessions.retain(|s| !gone.contains(&s.name));
+        let running: Vec<u64> = self.running_on(&name).iter().map(|t| t.id).collect();
+        let stopped: Vec<Conn> = running.into_iter().filter_map(|id| self.stop_tab(id)).collect();
+        let (closed, open) = std::mem::take(&mut self.sessions).into_iter().partition::<Vec<_>, _>(|s| gone.contains(&s.name));
+        self.sessions = open;
+        if !stopped.is_empty() {
+            // The cancel may go through the session's SSH tunnel.
+            std::thread::spawn(move || {
+                wait_free(&stopped);
+                drop(closed);
+            });
+        }
         self.status = format!("Disconnected from {name}");
         // The tabs stay with their connection and work again once it is open.
         for t in self.tabs.iter_mut().filter(|t| t.session.as_ref().is_some_and(|x| gone.contains(x))) {
             t.running &= !t.awaits_columns(); // the column list will not come any more
             if t.script.is_some() {
                 t.end_script(); // its other statements must not run on a connection opened later
-                self.status = format!("Disconnected from {name} \u{b7} the script in '{}' ends after its current statement", t.title);
+                self.status = format!("Disconnected from {name} \u{b7} the script in '{}' was stopped", t.title);
             }
         }
         self.sidebar.shut_conns.remove(&name);

@@ -29,6 +29,14 @@ fn q(e: rusqlite::Error) -> Error {
 }
 
 impl Connection for SqliteConn {
+    /// SQLite rolls the whole transaction back when a write is interrupted, and on some errors (disk full).
+    fn in_transaction(&self) -> Option<bool> {
+        Some(!self.0.is_autocommit())
+    }
+    fn canceller(&self) -> Option<Canceller> {
+        let h = self.0.get_interrupt_handle();
+        Some(std::sync::Arc::new(move || h.interrupt()))
+    }
     fn execute(&mut self, sql: &str, limit: usize) -> Result<ResultSet> {
         let start = Instant::now();
         let mut stmt = self.0.prepare(sql).map_err(q)?;

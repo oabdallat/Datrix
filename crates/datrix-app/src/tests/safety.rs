@@ -5,7 +5,7 @@ use crate::app::{App, Msg};
 use crate::drivers::DriversMsg;
 use crate::editor::EditorMsg;
 use crate::menu::MenuMsg;
-use crate::sessions::{Session, SessionsMsg};
+use crate::sessions::{Held, Session, SessionsMsg};
 use crate::settings::SettingsMsg;
 use crate::tabs::TabsMsg;
 use datrix_core::{Canceller, ColumnInfo, Connection, Result, ResultSet, TableInfo};
@@ -14,14 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-fn editor(sql: &str) -> App {
+pub(super) fn editor(sql: &str) -> App {
     let mut app = browsing(&["CREATE TABLE t(a INT)", "INSERT INTO t VALUES (1), (2)"], "t");
     app.add_tab("q".into(), sql, Some("m".into()));
     app
 }
 
 /// A second open connection called `name`, like the first one otherwise.
-fn also_connected(app: &mut App, name: &str) {
+pub(super) fn also_connected(app: &mut App, name: &str) {
     let mut other = browsing(&[], "none");
     app.sessions.push(Session { name: name.into(), ..other.sessions.remove(0) });
 }
@@ -98,7 +98,7 @@ fn tabs_follow_a_renamed_connection_and_lose_a_deleted_one() {
     assert_eq!(names(&app), ["", "", "my"]);
 }
 
-/// A connection that dies when it is cancelled and can be opened again, as every plugin's does. It sleeps on "sleep".
+/// A connection that dies when it is cancelled and can be opened again, as a plugin's does when its server does not stop. It sleeps on "sleep".
 struct Mortal {
     db: Box<dyn Connection>,
     dead: Arc<AtomicBool>,
@@ -118,6 +118,9 @@ impl Connection for Mortal {
         let dead = self.dead.clone();
         Some(Arc::new(move || dead.store(true, Ordering::SeqCst)))
     }
+    fn closed(&self) -> bool {
+        self.dead.load(Ordering::SeqCst)
+    }
     fn reopen(&mut self) -> Result<bool> {
         let was = self.dead.swap(false, Ordering::SeqCst);
         if was {
@@ -133,16 +136,16 @@ impl Connection for Mortal {
     }
 }
 
-fn mortal(sql: &str) -> App {
+pub(super) fn mortal(sql: &str) -> App {
     let mut app = editor(sql);
     let s = app.sessions.remove(0);
     let Ok(db) = Arc::try_unwrap(s.conn) else { panic!("the connection is in use") };
-    let conn = Mortal { db: db.into_inner().unwrap(), dead: Default::default() };
-    app.sessions.push(Session { cancel: conn.canceller(), conn: Arc::new(Mutex::new(Box::new(conn))), ..s });
+    let conn = Mortal { db: db.into_inner().unwrap().db, dead: Default::default() };
+    app.sessions.push(Session { cancel: conn.canceller(), conn: Arc::new(Mutex::new(Held::new(Box::new(conn)))), ..s });
     app
 }
 
-fn run(app: &mut App, sql: &str) {
+pub(super) fn run(app: &mut App, sql: &str) {
     let id = app.active;
     send(app, Msg::Editor(EditorMsg::RunConfirmed(id, sql.into())));
 }
@@ -155,6 +158,7 @@ fn a_stopped_connection_works_again_without_its_transaction() {
     assert!(app.sessions[0].pending);
     let id = app.active;
     let sleeping = app.update(Msg::Editor(EditorMsg::RunConfirmed(id, "sleep".into())));
+    std::thread::sleep(Duration::from_millis(50)); // stopped before it starts, it would not cost the connection
     send(&mut app, Msg::Editor(EditorMsg::CancelRun));
     finish(&mut app, sleeping);
     assert!(!app.sessions[0].pending && app.status.contains("rolled back"), "{}", app.status);
@@ -247,4 +251,49 @@ fn quitting_asks_about_everything_it_would_lose() {
     app.sessions[0].pending = true;
     let (text, ok) = quit(&mut app).unwrap();
     assert!(text.contains("uncommitted") && text.contains("'q' (typed SQL)") && ok == "Roll back and quit", "{text}");
+}
+
+#[test]
+fn quitting_stops_what_still_runs() {
+    let mut app = mortal("x");
+    let id = app.active;
+    let sleeping = app.update(Msg::Editor(EditorMsg::RunConfirmed(id, "sleep".into())));
+    let _ = app.update(Msg::Window(crate::window::WindowMsg::Close));
+    let asked = app.confirm.take().unwrap().text;
+    assert!(asked.contains("Still running") && asked.contains("'q'"), "{asked}");
+    let _ = app.update(Msg::Window(crate::window::WindowMsg::CloseNow));
+    finish(&mut app, sleeping); // for ever, if it was not stopped
+    assert!(!app.active_tab().running && app.status.contains("Cancelled"), "{}", app.status);
+}
+
+/// A connection whose server stops the statement when asked, so its transaction goes on.
+#[test]
+fn stop_keeps_the_transaction_when_the_server_stops_the_statement() {
+    let mut app = editor("x");
+    app.sessions[0].manual = true;
+    let interrupt = app.sessions[0].conn.lock().unwrap().canceller(); // SQLite's
+    app.sessions[0].cancel = interrupt;
+    run(&mut app, "DELETE FROM t");
+    let id = app.active;
+    let forever = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c";
+    let running = app.update(Msg::Editor(EditorMsg::RunConfirmed(id, forever.into())));
+    let cancel = app.sessions[0].cancel.clone().unwrap();
+    std::thread::spawn(move || for _ in 0..50 { std::thread::sleep(Duration::from_millis(20)); cancel() });
+    send(&mut app, Msg::Editor(EditorMsg::CancelRun));
+    finish(&mut app, running);
+    assert!(app.sessions[0].pending && !app.status.contains("rolled back"), "{}", app.status);
+}
+
+#[test]
+fn a_stopped_first_statement_leaves_no_transaction_behind() {
+    let mut app = editor("x");
+    app.sessions[0].manual = true;
+    let conn = app.sessions[0].conn.clone();
+    let held = conn.lock().unwrap();
+    let id = app.active;
+    let waiting = app.update(Msg::Editor(EditorMsg::RunConfirmed(id, "DELETE FROM t".into())));
+    send(&mut app, Msg::Editor(EditorMsg::CancelRun));
+    drop(held);
+    finish(&mut app, waiting);
+    assert!(!app.sessions[0].pending, "BEGIN never ran, so the next statement has to send it");
 }

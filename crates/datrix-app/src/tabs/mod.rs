@@ -14,7 +14,6 @@ use crate::tabs::strip::TABS_ID;
 use iced::Task;
 use iced::widget::{scrollable, text_editor};
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
 pub(crate) enum TabsMsg {
@@ -45,21 +44,9 @@ impl App {
             }
             TabsMsg::NewTab if !self.can_new_query() => Task::none(),
             TabsMsg::NewTab => self.new_tab(),
-            TabsMsg::CloseTab(id) => match self.tabs.iter().find(|t| t.id == id) {
-                Some(t) if let Some(what) = t.unsaved() => {
-                    let text = format!("'{}' has {what} not saved anywhere. Close the tab and lose that?", t.title);
-                    self.update(Msg::Menu(MenuMsg::Ask(text, "Close tab", Box::new(Msg::Tabs(TabsMsg::CloseTabNow(id))))))
-                }
-                _ => self.close_tab(id),
-            },
+            TabsMsg::CloseTab(id) => self.ask_close(vec![id], "Close tab", TabsMsg::CloseTabNow(id)),
             TabsMsg::CloseTabNow(id) => self.close_tab(id),
-            TabsMsg::CloseTabs(ids) => match self.tabs.iter().filter(|t| ids.contains(&t.id) && t.unsaved().is_some()).count() {
-                0 => self.update(Msg::Tabs(TabsMsg::CloseTabsNow(ids))),
-                n => {
-                    let text = format!("{n} of the {} tabs to close have typed SQL or cell edits not saved anywhere. Close them and lose that?", ids.len());
-                    self.update(Msg::Menu(MenuMsg::Ask(text, "Close tabs", Box::new(Msg::Tabs(TabsMsg::CloseTabsNow(ids))))))
-                }
-            },
+            TabsMsg::CloseTabs(ids) => self.ask_close(ids.clone(), "Close tabs", TabsMsg::CloseTabsNow(ids)),
             TabsMsg::CloseTabsNow(ids) => Task::batch(ids.into_iter().map(|id| self.close_tab(id)).collect::<Vec<_>>()),
             TabsMsg::CopyTab(id, sess) => {
                 let Some(t) = self.tab(id) else { return Task::none() };
@@ -94,16 +81,39 @@ impl App {
         iced::widget::operation::focus(EDITOR_ID)
     }
 
+    /// Does `then`, which closes the tabs `ids`, after a question if that loses something.
+    fn ask_close(&mut self, ids: Vec<u64>, ok: &'static str, then: TabsMsg) -> Task<Msg> {
+        let closing = || self.tabs.iter().filter(|t| ids.contains(&t.id));
+        let mut text = vec![];
+        let in_tx = |t: &Tab| t.running && t.session.as_deref().and_then(|s| self.session(s)).is_some_and(|s| s.pending);
+        // Rows of a table are only being read: nothing to ask about, unless stopping that costs a transaction.
+        let running: Vec<&Tab> = closing().filter(|t| t.running && (t.table.is_none() || in_tx(t))).collect();
+        match &running[..] {
+            [] => {}
+            [t] => text.push(format!("'{}' is still running. Closing its tab stops it.", t.title)),
+            more => text.push(format!("{} of the {} tabs to close are still running. Closing them stops that.", more.len(), ids.len())),
+        }
+        if running.iter().any(|t| in_tx(t)) {
+            text.push("It runs in an open transaction, and stopping it can roll back the changes not committed yet.".into());
+        }
+        let unsaved: Vec<(&Tab, String)> = closing().filter_map(|t| Some((t, t.unsaved()?.to_string()))).collect();
+        match &unsaved[..] {
+            [] => {}
+            [(t, what)] if ids.len() == 1 => text.push(format!("'{}' has {what} not saved anywhere. Close the tab and lose that?", t.title)),
+            more => text.push(format!("{} of the {} tabs to close have typed SQL or cell edits not saved anywhere. Close them and lose that?", more.len(), ids.len())),
+        }
+        let then = Msg::Tabs(then);
+        if text.is_empty() { self.update(then) } else { self.update(Msg::Menu(MenuMsg::Ask(text.join("\n\n"), ok, Box::new(then)))) }
+    }
+
     fn close_tab(&mut self, id: u64) -> Task<Msg> {
         let Some(pos) = self.tabs.iter().position(|t| t.id == id) else { return Task::none() };
         if self.home {
             return Task::none(); // only the hidden placeholder is left
         }
+        self.stop_tab(id);
         let mut gone = self.tabs.remove(pos);
         self.remember_unfinished(&mut gone, "The tab was closed while it ran");
-        if let Some(f) = &gone.stop {
-            f.store(true, Ordering::Relaxed); // a query still streaming into a closed tab stops
-        }
         if self.tabs.is_empty() {
             // Closing the last tab is allowed: show the empty state, keeping the connection for "New query".
             // That placeholder is not meant to be seen, so a page drawn over the tabs stays.
@@ -161,8 +171,8 @@ impl App {
             run: 0,
             user_run: None,
             stop: None,
+            reading_columns: false,
             ran_on: Default::default(),
-            lost_tx: false,
             typed: false,
             top: 0.0,
             insert_error: None,

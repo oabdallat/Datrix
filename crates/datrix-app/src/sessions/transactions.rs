@@ -50,13 +50,19 @@ impl App {
     pub(super) fn end_transaction(&mut self, sess: String, commit: bool) -> Task<Msg> {
         let Some(s) = self.session(&sess).filter(|s| s.pending) else { return Task::none() };
         let what = if commit { "Committed" } else { "Rolled back" };
-        let conn = s.conn.clone();
+        let (conn, d) = (s.conn.clone(), self.dialect(&sess));
         Task::perform(
             blocking(move || {
                 let mut g = conn.lock().unwrap_or_else(|e| e.into_inner());
-                transaction::end(g.as_mut(), commit).map_err(|e| e.to_string())
+                // Gone already: there is nothing to end, only to say.
+                let as_asked = g.still_in_tx() && transaction::end(g.as_mut(), d, commit).map_err(|e| e.to_string())?;
+                g.tx = false;
+                Ok(as_asked)
             }),
-            move |r| Msg::Sessions(SessionsMsg::TxDone(sess.clone(), what, r)),
+            move |r| {
+                let what = if commit && matches!(r, Ok(false)) { "Not committed but rolled back, as a statement had failed or was stopped" } else { what };
+                Msg::Sessions(SessionsMsg::TxDone(sess.clone(), what, r.map(|_| ())))
+            },
         )
     }
 }

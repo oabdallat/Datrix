@@ -78,6 +78,12 @@ impl Connection for ReadOnly {
     fn canceller(&self) -> Option<Canceller> {
         self.inner.canceller()
     }
+    fn in_transaction(&self) -> Option<bool> {
+        self.inner.in_transaction()
+    }
+    fn closed(&self) -> bool {
+        self.inner.closed()
+    }
     fn reopen(&mut self) -> Result<bool> {
         let new = self.inner.reopen()?;
         if new {

@@ -4,19 +4,23 @@
 //! One plugin process serves exactly one connection, so a crash only ever loses that connection.
 //! Plugins must never write anything else to stdout.
 
-use datrix_core::{Batch, ColumnInfo, Connection, ConnectionConfig, Driver, FieldKind, ForeignKey, ResultSet, StreamEnd, TableInfo, TableRef};
+use datrix_core::{Batch, Canceller, ColumnInfo, Connection, ConnectionConfig, Driver, FieldKind, ForeignKey, ResultSet, StreamEnd, TableInfo, TableRef};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{self, Read, Write};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 /// Newest protocol this build speaks. v3 adds streaming (`Stream`/`Continue`, `Batch`/`End`), v4 adds
-/// `Objects`. New variants are appended, so an older plugin (down to [`MIN_PROTOCOL`]) still works:
+/// `Objects`, v5 adds `Cancel`. New variants are appended, so an older plugin (down to [`MIN_PROTOCOL`]) still works:
 /// the host just avoids requests it would not understand.
-pub const PROTOCOL: u32 = 4;
+pub const PROTOCOL: u32 = 5;
 pub const MIN_PROTOCOL: u32 = 2;
 /// First protocol with streaming results.
 pub const STREAM_PROTOCOL: u32 = 3;
 /// First protocol with the `Objects` request.
 pub const OBJECTS_PROTOCOL: u32 = 4;
+/// First protocol with the `Cancel` request.
+pub const CANCEL_PROTOCOL: u32 = 5;
 /// Largest frame accepted from either side; stops a buggy/malicious peer from forcing huge allocations.
 pub const MAX_FRAME: usize = 256 * 1024 * 1024;
 
@@ -43,6 +47,9 @@ pub enum Request {
     Continue(bool),
     /// Protocol 4+.
     Objects,
+    /// Protocol 5+. Stop the running statement on the server. The one request sent while another is running, and the one
+    /// without a reply: the statement's own reply (usually an error) is the answer.
+    Cancel,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -81,11 +88,57 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(r: &mut R) -> io::Result<T> {
     postcard::from_bytes(&buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+/// How long a statement may go on after the host is gone before the plugin gives up on cancelling it.
+const LAST_WORDS: Duration = Duration::from_secs(5);
+
+/// Reads requests on a thread of its own, so `Cancel` gets through while a statement runs. When the host is gone (it quit
+/// or crashed) it cancels what still runs: a server often finishes a statement whose client has left.
+fn requests(canceller: Arc<Mutex<Option<Canceller>>>, busy: Arc<Mutex<bool>>) -> mpsc::Receiver<Request> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let cancel = || {
+            let c = canceller.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            c.map(|c| c()).is_some()
+        };
+        let mut stdin = io::stdin().lock();
+        while let Ok(req) = read_frame::<_, Request>(&mut stdin) {
+            match req {
+                Request::Cancel => {
+                    // A driver that cannot cancel: ending the process is all there is, and the host reconnects. Not once the
+                    // reply is on its way (the lock keeps it back): the host would not know why the next request fails.
+                    let busy = busy.lock().unwrap_or_else(|e| e.into_inner());
+                    if *busy && !cancel() {
+                        std::process::exit(1);
+                    }
+                }
+                req => {
+                    *busy.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                    if tx.send(req).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+        drop(tx); // an idle plugin ends here, with `serve`
+        for _ in 0..LAST_WORDS.as_secs() {
+            std::thread::sleep(Duration::from_millis(200));
+            cancel();
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        std::process::exit(1);
+    });
+    rx
+}
+
 /// Entry point for a plugin executable: `fn main() { datrix_plugin_api::serve(&MyDriver) }`.
 pub fn serve(driver: &dyn Driver) {
-    let (mut stdin, mut stdout) = (io::stdin().lock(), io::stdout().lock());
+    let mut stdout = io::stdout().lock();
+    let canceller = Arc::new(Mutex::new(None));
+    let busy = Arc::new(Mutex::new(false));
+    let requests = requests(canceller.clone(), busy.clone());
+    let done = || *busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
     let mut conn: Option<Box<dyn Connection>> = None;
-    while let Ok(req) = read_frame::<_, Request>(&mut stdin) {
+    while let Ok(req) = requests.recv() {
         let err = |m: &str| Response::Err(m.to_string());
         let resp = match req {
             Request::Hello => Response::Hello {
@@ -100,6 +153,7 @@ pub fn serve(driver: &dyn Driver) {
             },
             Request::Connect(cfg) => match driver.connect(&cfg) {
                 Ok(c) => {
+                    *canceller.lock().unwrap_or_else(|e| e.into_inner()) = c.canceller();
                     conn = Some(c);
                     Response::Ok
                 }
@@ -140,7 +194,7 @@ pub fn serve(driver: &dyn Driver) {
                         broken = true;
                         return std::ops::ControlFlow::Break(());
                     }
-                    match read_frame::<_, Request>(&mut stdin) {
+                    match requests.recv() {
                         Ok(Request::Continue(true)) => std::ops::ControlFlow::Continue(()),
                         Ok(_) => std::ops::ControlFlow::Break(()),
                         Err(_) => {
@@ -153,14 +207,17 @@ pub fn serve(driver: &dyn Driver) {
                     break;
                 }
                 let last = r.map_or_else(|e| Response::Err(e.to_string()), Response::End);
+                done();
                 if write_frame(&mut stdout, &last).is_err() {
                     break;
                 }
                 continue;
             }
             Request::Continue(_) => err("unexpected Continue"),
+            Request::Cancel => continue, // never gets here: `requests` handles it
             Request::Close => break,
         };
+        done();
         if write_frame(&mut stdout, &resp).is_err() {
             break;
         }
@@ -223,6 +280,7 @@ mod tests {
             ("req.stream", Request::Stream { sql: "s".into(), limit: 5 }),
             ("req.continue", Request::Continue(true)),
             ("req.objects", Request::Objects),
+            ("req.cancel", Request::Cancel),
         ];
         let resps: Vec<(&str, Response)> = vec![
             ("resp.hello", Response::Hello { protocol: PROTOCOL, id: "i".into(), name: "N".into(), fields }),
@@ -263,7 +321,8 @@ mod tests {
         ("req.stream", "07017305"),
         ("req.continue", "0801"),
         ("req.objects", "09"),
-        ("resp.hello", "00040169014e05016b016c000164016b016c010164016b016c020164016b016c030164016b016c040164"),
+        ("req.cancel", "0a"),
+        ("resp.hello", "00050169014e05016b016c000164016b016c010164016b016c020164016b016c030164016b016c040164"),
         ("resp.ok", "01"),
         ("resp.result", "02010161010500010302000000000000f83f0301740402010201030401"),
         ("resp.tables", "0301017401"),

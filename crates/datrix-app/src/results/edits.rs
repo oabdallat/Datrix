@@ -2,14 +2,13 @@
 
 use crate::app::{App, Msg};
 use crate::results::grid;
-use crate::sessions::{blocking, take_in_tx};
+use crate::sessions::{blocking, take_in_tx, Stop};
 use datrix_application::commands::edit_cell::EditCell;
 use datrix_application::commands::transaction::{self, Failed};
 use datrix_application::commands::{edit_cell, insert_row};
 use datrix_application::queries::data_tools;
 use datrix_core::Connection;
 use iced::Task;
-use std::sync::atomic::AtomicBool;
 
 /// A staged cell edit: row, column, new value (`None` = NULL).
 pub(crate) type Staged = (usize, usize, Option<String>);
@@ -322,7 +321,7 @@ impl App {
         Task::perform(
             async move {
                 let run = blocking(move || {
-                    let mut g = take_in_tx(&conn, begin, in_tx, &AtomicBool::new(false))?;
+                    let mut g = take_in_tx(&conn, begin, in_tx, &Stop::default())?;
                     Ok(f(g.as_mut(), in_tx))
                 });
                 match run.await {

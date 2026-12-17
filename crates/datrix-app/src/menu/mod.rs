@@ -168,10 +168,13 @@ impl App {
     }
 
     fn ask(&mut self, mut text: String, ok: &'static str, then: Msg) -> Task<Msg> {
-        if let Msg::Connections(ConnectionsMsg::DeleteConn(n)) = &then
-            && !self.pending_sessions(n).is_empty()
-        {
-            text.push_str(" It has uncommitted changes, which will be rolled back.");
+        if let Msg::Connections(ConnectionsMsg::DeleteConn(n)) = &then {
+            if let Some(running) = self.queries_on(n) {
+                text.push_str(&format!(" Still running on it, and stopped when you delete it: {running}."));
+            }
+            if !self.pending_sessions(n).is_empty() {
+                text.push_str(" It has uncommitted changes, which will be rolled back.");
+            }
         }
         self.menu = None;
         self.confirm = Some(Confirm { text, ok, then });

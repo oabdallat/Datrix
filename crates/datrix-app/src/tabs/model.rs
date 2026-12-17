@@ -2,12 +2,12 @@
 
 use crate::results::edits::Staged;
 use crate::results::{TableView, grid};
+use crate::sessions::{Conn, Held, Stop};
 use datrix_application::commands::import_csv;
-use datrix_core::{Connection, ResultSet, TableRef, Value};
+use datrix_core::{ResultSet, TableRef, Value};
 use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, Weak};
-use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 /// Where the rows of a run go.
@@ -105,11 +105,11 @@ pub(crate) struct Tab {
     /// The connection and start of the statement in flight, if the user ran it: it goes to the history.
     pub(crate) user_run: Option<(String, Instant)>,
     /// Set by Cancel; the worker checks it between batches.
-    pub(crate) stop: Option<Arc<AtomicBool>>,
+    pub(crate) stop: Option<Arc<Stop>>,
+    /// The run is the read of a table's column list, which comes before its first rows.
+    pub(crate) reading_columns: bool,
     /// The connection the last run went to: the one open under the same name may be a newer one.
-    pub(crate) ran_on: Weak<Mutex<Box<dyn Connection>>>,
-    /// Stop closed the connection while the user's transaction was open on it.
-    pub(crate) lost_tx: bool,
+    pub(crate) ran_on: Weak<Mutex<Held>>,
     /// How far the SQL editor is scrolled, in px.
     pub(crate) top: f32,
     /// Why the new row could not be inserted, shown in its dialog.
@@ -213,7 +213,19 @@ impl Tab {
 
     /// A table tab that still waits for the column list before its first rows are read.
     pub(crate) fn awaits_columns(&self) -> bool {
-        self.table.is_some() && self.running && self.stop.is_none()
+        self.running && self.reading_columns
+    }
+
+    /// Starts a run on `conn` in place of the one that may still be going on. Stop reaches both: the old one is not
+    /// cancelled on the server here, as that could cost the user's open transaction.
+    pub(crate) fn new_run(&mut self, conn: &Conn) -> Arc<Stop> {
+        let old = self.stop.take().filter(|_| self.running).inspect(|s| s.press());
+        let stop = Arc::new(Stop::after(old.filter(|_| std::ptr::addr_eq(self.ran_on.as_ptr(), Arc::as_ptr(conn)))));
+        self.run += 1;
+        self.running = true;
+        self.stop = Some(stop.clone());
+        self.ran_on = Arc::downgrade(conn);
+        stop
     }
 
     /// The rows on screen are about to be replaced by fresh ones, so an edit started now would be on old values.

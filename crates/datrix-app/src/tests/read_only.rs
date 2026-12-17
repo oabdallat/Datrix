@@ -21,8 +21,8 @@ fn saved(options: &[(&str, &str)]) -> App {
     if app.saved[0].read_only() {
         let s = app.sessions.remove(0);
         let Ok(db) = Arc::try_unwrap(s.conn) else { panic!("the connection is in use") };
-        let conn = read_only::wrap(db.into_inner().unwrap(), "SQL", Capabilities::for_driver("sqlite"), Dialect::Ansi);
-        app.sessions.push(Session { conn: Arc::new(Mutex::new(conn)), ..s });
+        let conn = read_only::wrap(db.into_inner().unwrap().db, "SQL", Capabilities::for_driver("sqlite"), Dialect::Ansi);
+        app.sessions.push(Session { conn: Arc::new(Mutex::new(crate::sessions::Held::new(conn))), ..s });
     }
     app
 }

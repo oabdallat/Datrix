@@ -1,7 +1,7 @@
 //! Runs a plugin executable as a child process and exposes it through the `Driver` traits.
 
 use datrix_core::*;
-use datrix_plugin_api::{read_frame, write_frame, Request, Response, WireField, MIN_PROTOCOL, OBJECTS_PROTOCOL, PROTOCOL, STREAM_PROTOCOL};
+use datrix_plugin_api::{read_frame, write_frame, Request, Response, WireField, CANCEL_PROTOCOL, MIN_PROTOCOL, OBJECTS_PROTOCOL, PROTOCOL, STREAM_PROTOCOL};
 use std::io::{BufReader, BufWriter};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,24 +90,37 @@ fn spawn(exe: &std::path::Path) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 struct Proc {
     log: PathBuf,
     /// Shared so `probe` can kill a plugin that never answers while its helper thread is stuck reading.
     child: Arc<Mutex<Child>>,
-    tx: BufWriter<ChildStdin>,
+    /// Shared so Cancel can be sent while a worker thread waits for the reply to a statement.
+    tx: Arc<Mutex<BufWriter<ChildStdin>>>,
     rx: BufReader<ChildStdout>,
 }
 
 impl Proc {
     fn start(exe: &std::path::Path) -> std::io::Result<Self> {
         let mut child = spawn(exe)?;
-        let tx = BufWriter::new(child.stdin.take().unwrap());
+        let tx = Arc::new(Mutex::new(BufWriter::new(child.stdin.take().unwrap())));
         let rx = BufReader::new(child.stdout.take().unwrap());
         Ok(Self { log: log_path(exe), child: Arc::new(Mutex::new(child)), tx, rx })
     }
 
+    fn send(&self, req: &Request) -> std::result::Result<(), String> {
+        write_frame(&mut *lock(&self.tx), req).map_err(|e| format!("plugin crashed or unreachable: {e}{}", self.log_hint()))
+    }
+
     fn call(&mut self, req: &Request) -> std::result::Result<Response, String> {
-        write_frame(&mut self.tx, req).map_err(|e| format!("plugin crashed or unreachable: {e}{}", self.log_hint()))?;
+        self.send(req)?;
+        self.recv()
+    }
+
+    fn recv(&mut self) -> std::result::Result<Response, String> {
         read_frame(&mut self.rx).map_err(|e| format!("plugin crashed or sent bad data: {e}{}", self.log_hint()))
     }
 
@@ -118,7 +131,7 @@ impl Proc {
 
 impl Drop for Proc {
     fn drop(&mut self) {
-        let _ = write_frame(&mut self.tx, &Request::Close);
+        let _ = self.send(&Request::Close);
         let mut c = self.child.lock().unwrap_or_else(|e| e.into_inner());
         let _ = c.kill();
         let _ = c.wait();
@@ -199,7 +212,8 @@ impl Driver for ProcessDriver {
     fn connect(&self, cfg: &ConnectionConfig) -> Result<Box<dyn Connection>> {
         let at = Address { id: self.id, exe: self.exe.clone(), cfg: cfg.clone() };
         let (proc, protocol) = at.open()?;
-        Ok(Box::new(PluginConn { proc, at, killed: Default::default(), streams: protocol >= STREAM_PROTOCOL, browses: protocol >= OBJECTS_PROTOCOL }))
+        let live = Arc::new(Mutex::new(Live::new(&proc, protocol)));
+        Ok(Box::new(PluginConn { proc, at, live, streams: protocol >= STREAM_PROTOCOL, browses: protocol >= OBJECTS_PROTOCOL }))
     }
 }
 
@@ -233,21 +247,84 @@ impl Address {
     }
 }
 
+/// How often Cancel is repeated (it can come just before the server starts the statement, which then misses it).
+const CANCEL_AGAIN: Duration = Duration::from_secs(1);
+/// How many times it is sent before the plugin process is ended instead.
+const CANCEL_TRIES: u32 = 5;
+
+/// What a canceller, called from any thread, needs to know about the connection.
+struct Live {
+    child: Arc<Mutex<Child>>,
+    tx: Arc<Mutex<BufWriter<ChildStdin>>>,
+    /// The plugin understands `Cancel`.
+    cancels: bool,
+    /// Number of the request being worked on, and whether one is: a late Cancel must not hit the next statement.
+    run: u64,
+    running: bool,
+    /// Cancel was sent for this request.
+    asked: bool,
+    /// Cancel ended the process.
+    killed: bool,
+}
+
+impl Live {
+    fn new(p: &Proc, protocol: u32) -> Self {
+        Self { child: p.child.clone(), tx: p.tx.clone(), cancels: protocol >= CANCEL_PROTOCOL, run: 0, running: false, asked: false, killed: false }
+    }
+
+    /// Sends Cancel if request `run` is still going; false when it is not.
+    fn ask(&mut self, run: u64) -> bool {
+        if !self.running || self.run != run {
+            return false;
+        }
+        self.asked = true;
+        // Not waiting for the pipe: this can be the UI thread, and it is tried again.
+        if let Ok(mut tx) = self.tx.try_lock() {
+            let _ = write_frame(&mut *tx, &Request::Cancel);
+        }
+        true
+    }
+
+    fn kill(&mut self, run: u64) {
+        if self.running && self.run == run {
+            self.killed = true;
+            let _ = lock(&self.child).kill();
+        }
+    }
+}
+
 struct PluginConn {
     proc: Proc,
     at: Address,
-    /// Cancel ended the process.
-    killed: Arc<AtomicBool>,
+    live: Arc<Mutex<Live>>,
     streams: bool,
     browses: bool,
 }
 
 impl PluginConn {
+    /// Does one request; only while it runs can it be cancelled.
+    fn running<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        {
+            let mut l = lock(&self.live);
+            (l.run, l.running, l.asked) = (l.run + 1, true, false);
+        }
+        let r = f(self);
+        lock(&self.live).running = false;
+        r
+    }
+
+    /// The plugin is gone. After a Cancel that is how a driver without one of its own stops.
+    fn gone(&self, e: String) -> Error {
+        let mut l = lock(&self.live);
+        l.killed |= l.asked;
+        Error::Query(e)
+    }
+
     fn call(&mut self, r: Request) -> Result<Response> {
-        match self.proc.call(&r).map_err(Error::Query)? {
+        self.running(|c| match c.proc.call(&r).map_err(|e| c.gone(e))? {
             Response::Err(e) => Err(Error::Query(bare(e, "query failed: "))),
             ok => Ok(ok),
-        }
+        })
     }
 }
 
@@ -265,28 +342,49 @@ fn unexpected<T>() -> Result<T> {
 }
 
 impl Connection for PluginConn {
-    /// The protocol has no side channel, so Cancel ends the plugin process: the running statement stops at
-    /// once, and the next piece of work opens the connection again (see `reopen`). (A statement-level cancel needs a protocol addition.)
+    /// Asks the server, through the plugin, to stop the running statement; the connection and its transaction stay. Only
+    /// when that does not help (or the plugin is too old to be asked) does it end the plugin process, which a server may
+    /// not notice before the statement is done. See `reopen`. Returns at once; does nothing when nothing runs.
     fn canceller(&self) -> Option<Canceller> {
-        let (child, killed) = (self.proc.child.clone(), self.killed.clone());
+        let live = self.live.clone();
         Some(Arc::new(move || {
-            let mut c = child.lock().unwrap_or_else(|e| e.into_inner());
-            killed.store(true, Ordering::SeqCst); // under the lock, so `reopen` cannot miss it
-            let _ = c.kill();
+            let run = {
+                let mut l = lock(&live);
+                let run = l.run;
+                if !l.cancels {
+                    return l.kill(run);
+                }
+                // Asked before: the thread below is at it.
+                if l.asked || !l.ask(run) {
+                    return;
+                }
+                run
+            };
+            let live = live.clone();
+            std::thread::spawn(move || {
+                for _ in 1..CANCEL_TRIES {
+                    std::thread::sleep(CANCEL_AGAIN);
+                    if !lock(&live).ask(run) {
+                        return;
+                    }
+                }
+                std::thread::sleep(CANCEL_AGAIN);
+                lock(&live).kill(run);
+            });
         }))
     }
+    fn closed(&self) -> bool {
+        lock(&self.live).killed
+    }
     fn reopen(&mut self) -> Result<bool> {
-        if !self.killed.load(Ordering::SeqCst) {
+        if !self.closed() {
             return Ok(false);
         }
-        let (mut new, _) = self.at.open()?;
-        // The canceller handed out earlier holds this `Arc`, so the new process takes the old one's place in it.
+        let (new, protocol) = self.at.open()?;
         {
-            let (mut old, mut fresh) = (self.proc.child.lock().unwrap_or_else(|e| e.into_inner()), new.child.lock().unwrap_or_else(|e| e.into_inner()));
-            std::mem::swap(&mut *old, &mut *fresh);
-            self.killed.store(false, Ordering::SeqCst);
+            let mut l = lock(&self.live);
+            *l = Live { run: l.run, ..Live::new(&new, protocol) };
         }
-        std::mem::swap(&mut self.proc.child, &mut new.child);
         self.proc = new;
         Ok(true)
     }
@@ -300,21 +398,20 @@ impl Connection for PluginConn {
         if !self.streams {
             return Ok(datrix_core::emit(self.execute(sql, limit)?, sink));
         }
-        let io = |e: String| Error::Query(e);
-        write_frame(&mut self.proc.tx, &Request::Stream { sql: sql.into(), limit: limit as u64 })
-            .map_err(|e| io(format!("plugin crashed or unreachable: {e}")))?;
-        loop {
-            let resp: Response = read_frame(&mut self.proc.rx).map_err(|e| io(format!("plugin crashed or sent bad data: {e}")))?;
-            match resp {
-                Response::Batch(b) => {
-                    let go = sink(b).is_continue();
-                    write_frame(&mut self.proc.tx, &Request::Continue(go)).map_err(|e| io(format!("plugin unreachable: {e}")))?;
+        self.running(|c| {
+            c.proc.send(&Request::Stream { sql: sql.into(), limit: limit as u64 }).map_err(|e| c.gone(e))?;
+            loop {
+                match c.proc.recv().map_err(|e| c.gone(e))? {
+                    Response::Batch(b) => {
+                        let go = sink(b).is_continue();
+                        c.proc.send(&Request::Continue(go)).map_err(|e| c.gone(e))?;
+                    }
+                    Response::End(e) => return Ok(e),
+                    Response::Err(e) => return Err(Error::Query(bare(e, "query failed: "))),
+                    _ => return unexpected(),
                 }
-                Response::End(e) => return Ok(e),
-                Response::Err(e) => return Err(Error::Query(bare(e, "query failed: "))),
-                _ => return unexpected(),
             }
-        }
+        })
     }
     fn tables(&mut self) -> Result<Vec<TableInfo>> {
         match self.call(Request::Tables)? {

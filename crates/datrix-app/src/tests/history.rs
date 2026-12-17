@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 /// An app whose store is a folder of its own, removed at the end.
-struct Kept {
-    app: App,
+pub(super) struct Kept {
+    pub(super) app: App,
     dir: PathBuf,
 }
 
@@ -30,7 +30,7 @@ impl Drop for Kept {
 
 impl Kept {
     /// A query tab with `sql` on a database with one table `t` holding 1 and 2.
-    fn new(name: &str, sql: &str) -> Self {
+    pub(super) fn new(name: &str, sql: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("datrix-app-history-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = browsing(&["CREATE TABLE t(a INT)", "INSERT INTO t VALUES (1), (2)"], "t");
@@ -39,7 +39,7 @@ impl Kept {
         Self { app, dir }
     }
 
-    fn history(&self) -> Vec<HistoryEntry> {
+    pub(super) fn history(&self) -> Vec<HistoryEntry> {
         self.app.store.as_ref().unwrap().history().unwrap()
     }
 
@@ -253,7 +253,7 @@ fn a_change_that_beat_the_stop_button_is_no_failure() {
     send(&mut k.app, Msg::Editor(EditorMsg::CancelRun));
     let (id, run) = (k.app.active, k.app.active_tab().run);
     let end = datrix_core::StreamEnd { affected: Some(500), elapsed_ms: 1, truncated: false };
-    send(&mut k.app, Msg::Editor(EditorMsg::Stream(id, run, StreamEvent::End(Ok(end)))));
+    send(&mut k.app, Msg::Editor(EditorMsg::Stream(id, run, StreamEvent::End(Ok(end), Default::default()))));
     let all = k.history();
     assert_eq!((all[0].rows, all[0].error.as_deref()), (Some(500), None));
 }
