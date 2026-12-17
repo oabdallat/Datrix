@@ -12,6 +12,7 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum Error {
+    /// The connection cannot be opened or, from a statement, was lost: nothing more can be done on it.
     #[error("connection failed: {0}")]
     Connect(String),
     #[error("{0}")]
@@ -468,11 +469,16 @@ pub trait Connection: Send {
     fn in_transaction(&self) -> Option<bool> {
         None
     }
-    /// Cancelling had to close the connection, so its transaction is gone; [`reopen`](Self::reopen) opens it again.
+    /// Cancelling had to close the connection or it was [lost](Self::lost), so its transaction is gone;
+    /// [`reopen`](Self::reopen) opens it again.
     fn closed(&self) -> bool {
         false
     }
-    /// Opens the connection again if cancelling closed it; true when that was needed. Whatever was open with it (a
+    /// The server or the network ended the connection: not the user, with a cancel.
+    fn lost(&self) -> bool {
+        false
+    }
+    /// Opens the connection again if it is [`closed`](Self::closed); true when that was needed. Whatever was open with it (a
     /// transaction, temporary tables) is gone, so this is only for the start of a piece of work, never inside one.
     fn reopen(&mut self) -> Result<bool> {
         Ok(false)

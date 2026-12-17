@@ -41,7 +41,7 @@ fn remove(name: &str, msg: DriversMsg) -> Msg {
 
 /// "0.1.0 → 0.2.0"
 fn update_of(have: &str, new: &str) -> String {
-    format!("{have} \u{2192} {new}")
+    format!("{new}\nnow {have}")
 }
 
 /// Something installed that the current catalog does not list.
@@ -62,10 +62,10 @@ fn unlisted(id: String, name: &str, kind: &'static str, version: &str, msg: Driv
 fn cols([a, b, c, d, e, f]: [El<'static>; 6]) -> El<'static> {
     row![
         container(a).width(Length::FillPortion(5)),
-        container(b).width(80),
-        container(c).width(150),
-        container(d).width(80),
-        container(e).width(140),
+        container(b).width(60),
+        container(c).width(130),
+        container(d).width(60),
+        container(e).width(120),
         container(f).width(96).align_x(iced::alignment::Horizontal::Right),
     ]
     .spacing(12)
@@ -111,7 +111,7 @@ impl App {
             .push(row![filters, input("Filter drivers", &self.drivers.search).on_input(|s| Msg::Drivers(DriversMsg::Search(s))).width(260)].spacing(10).align_y(Center));
         match &p.catalog {
             None => {
-                page = page.push(container(row![spinner(14.0, self.spin), text("Loading the driver catalog...").size(12.5).style(th::t_dim)].spacing(8).align_y(Center)).padding([6, 0]))
+                page = page.push(container(row![spinner(14.0), text("Loading the driver catalog...").size(12.5).style(th::t_dim)].spacing(8).align_y(Center)).padding([6, 0]))
             }
             Some(Err(e)) => page = page.push(notice(e.clone(), false)),
             Some(Ok(_)) => {}

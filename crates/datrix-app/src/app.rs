@@ -15,7 +15,7 @@ use crate::platform::{DRAGGING, set_dragging, store_cursor};
 use crate::results::edits::EditsMsg;
 use crate::results::transfer::TransferMsg;
 use crate::results::{ResultsMsg, grid};
-use crate::sessions::{Session, SessionsMsg};
+use crate::sessions::{Asked, Session, SessionsMsg};
 use crate::settings::{SettingsMsg, ThemeMode, ui_scale};
 use crate::sidebar::SidebarMsg;
 use crate::tabs::TabsMsg;
@@ -29,7 +29,7 @@ use datrix_core::{ConnectionConfig, Registry};
 use datrix_plugins as plugins;
 use datrix_store::{Layout, Store};
 use iced::keyboard::key::Named;
-use iced::widget::{column, row, scrollable};
+use iced::widget::{canvas, column, row, scrollable};
 use iced::{Fill, Point, Size, Subscription, Task, keyboard};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -68,9 +68,11 @@ pub(crate) struct App {
     pub(crate) wanted: Option<String>,
     /// Every tab was closed: show the empty state (a hidden placeholder tab keeps the rest simple).
     pub(crate) home: bool,
+    /// What the user asked of a tab whose connection was closed, done once that is open: (tab, action) by connection.
+    pub(crate) resume: BTreeMap<String, Asked>,
+    /// Connections lost in manual commit mode: they are in it again once open.
+    pub(crate) lost_manual: BTreeSet<String>,
     pub(crate) status: String,
-    /// Spinner angle, advanced by `Tick`.
-    pub(crate) spin: f32,
 }
 
 /// Everything that can happen, by the feature that handles it.
@@ -149,8 +151,9 @@ impl App {
             next_id: 1,
             wanted: None,
             home: false,
+            resume: BTreeMap::new(),
+            lost_manual: BTreeSet::new(),
             status,
-            spin: 0.0,
         };
         // Start on the empty state: a query needs a connection, which the user picks first.
         app.add_tab("Query 1".into(), "", None);
@@ -162,7 +165,11 @@ impl App {
         let (before, shown, status) = (self.active, self.grid_shown(), self.status.clone());
         let strip_before = self.strip_key();
         let streamed = if let Msg::Editor(EditorMsg::Stream(id, ..)) = &msg { Some(*id) } else { None };
+        let work = Self::background_work(&msg);
         let mut t = self.update_inner(msg);
+        if let Some(quiet) = work {
+            t = Task::batch([t, self.drop_lost(quiet)]);
+        }
         if let Some(id) = streamed {
             // The end may have been reached while rows were loading; iced sends no second scroll event for that.
             let due = self.active == id && self.tab(id).is_some_and(|t| t.near_end() && !t.hold);
@@ -202,6 +209,9 @@ impl App {
         // Keyboard shortcuts do not reach the tabs behind a dialog.
         if matches!(msg, Msg::Tabs(TabsMsg::CloseActive | TabsMsg::NewTab)) && self.dialog_open() {
             return Task::none();
+        }
+        if let Some(name) = self.closed_connection_of(&msg) {
+            return self.ask_connect(name, msg);
         }
         self.leave_pages(&msg);
         match msg {
@@ -256,7 +266,7 @@ impl App {
         };
         let main = column![self.tab_strip(), page].width(Fill).height(Fill);
         let base: El = column![self.toolbar(), row![self.sidebar(), main].height(Fill), self.statusbar()].into();
-        let mut layers = vec![base];
+        let mut layers = vec![base, canvas(theme::Probe).width(1).height(1).into()];
         if self.er.is_none() && !self.drivers.open && let Some(h) = self.hints_layer() {
             layers.push(h);
         }
@@ -287,7 +297,8 @@ impl App {
 
     pub(crate) fn subscription(&self) -> Subscription<Msg> {
         use iced::{event, mouse, window, Event};
-        let tick = if self.drivers.progress.is_some() || self.drivers.catalog_loading || !self.connecting.is_empty() { iced::time::every(Duration::from_millis(150)).map(|_| Msg::Window(WindowMsg::Tick)) } else { Subscription::none() };
+        // A download's progress bar is read from a shared counter: any message draws it again.
+        let tick = if self.drivers.progress.is_some() { iced::time::every(Duration::from_millis(150)).map(|_| Msg::Noop) } else { Subscription::none() };
         let events = event::listen_with(|e, status, _| match e {
             // Every move is recorded, but only a drag turns it into a message: each message rebuilds the whole
             // view (grid, tree, toolbar), which must not happen whenever the mouse merely passes over the window.

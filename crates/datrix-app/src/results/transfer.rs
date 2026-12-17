@@ -1,5 +1,6 @@
 //! Exporting rows to a file.
 
+use crate::widgets::count_of;
 use crate::app::{App, Msg};
 use crate::editor::stream::MAX_ROWS;
 use crate::sessions::{Conn, blocking, take};
@@ -130,7 +131,7 @@ impl App {
                     };
                     std::fs::write(&path, data).map_err(|e| format!("{}: {e}", path.display()))?;
                     let note = if capped { format!(" (stopped at the {MAX_ROWS} row limit)") } else { String::new() };
-                    Ok(Some(format!("Exported {} row(s) to {}{note}", rs.rows.len(), path.display())))
+                    Ok(Some(format!("Exported {} to {}{note}", count_of(rs.rows.len() as u64, "row"), path.display())))
                 })
                 .await
             },

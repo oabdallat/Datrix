@@ -4,6 +4,7 @@ use crate::app::{App, Msg};
 use crate::editor::stream::ROW_LIMIT;
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::menu::MenuMsg;
+use crate::results::ResTab;
 use crate::sessions::Conn;
 use crate::tabs::model::Load;
 use datrix_application::queries::fetch_more;
@@ -60,6 +61,7 @@ impl App {
             };
             sql = format!("{prefix}{}", sql.trim());
         }
+        self.show_outcome();
         if self.refuse_write(id, &sql, lang) {
             return Task::none();
         }
@@ -68,6 +70,13 @@ impl App {
             return self.update(Msg::Menu(MenuMsg::Ask(format!("{what} Run it?"), "Run", Box::new(Msg::Editor(EditorMsg::RunConfirmed(id, sql))))));
         }
         self.update(Msg::Editor(EditorMsg::RunConfirmed(id, sql)))
+    }
+
+    /// The history covers what a run returns, so Run leaves it.
+    fn show_outcome(&mut self) {
+        if self.results.tab == ResTab::History {
+            self.results.tab = ResTab::Results;
+        }
     }
 
     /// True, with the reason in the tab, for text that may write on a read-only connection. (The connection refuses it
@@ -94,13 +103,13 @@ impl App {
         }
     }
 
-    pub(super) fn run_script(&mut self) -> Task<Msg> {
+    pub(super) fn run_script(&mut self, confirmed: bool) -> Task<Msg> {
         self.editor.hints = None;
         let id = self.active;
         let lang = self.lang(self.active_tab().session.as_deref());
-        let confirmed = std::mem::take(&mut self.editor.script_confirmed);
         let Some(t) = self.tab(id) else { return Task::none() };
         let text = t.editor.selection().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.editor.text());
+        self.show_outcome();
         // The whole script, before its first statement runs.
         if self.refuse_write(id, &text, lang) {
             return Task::none();

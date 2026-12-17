@@ -1,7 +1,7 @@
 mod objects;
 
 use datrix_core::*;
-use postgres::{error::SqlState, types::Type, Client, NoTls, SimpleQueryMessage};
+use postgres::{error::{Severity, SqlState}, types::Type, Client, NoTls, SimpleQueryMessage};
 use postgres_native_tls::MakeTlsConnector;
 use std::time::Instant;
 
@@ -58,8 +58,12 @@ impl Driver for PostgresDriver {
 
 struct PgConn(Client, Canceller);
 
-fn q(e: impl std::error::Error) -> Error {
-    Error::Query(chain(&e))
+fn q(e: postgres::Error) -> Error {
+    // A FATAL error (shutdown, idle timeout, terminated by an administrator) ends the session.
+    let fatal = e.as_db_error().is_some_and(|d| matches!(d.parsed_severity(), Some(Severity::Fatal | Severity::Panic)));
+    // (InvalidInput: the statement could not be put into a message, so nothing was sent.)
+    let io = std::error::Error::source(&e).and_then(|s| s.downcast_ref::<std::io::Error>()).is_some_and(|s| s.kind() != std::io::ErrorKind::InvalidInput);
+    if fatal || io || e.is_closed() { Error::Connect(chain(&e)) } else { Error::Query(chain(&e)) }
 }
 
 /// `postgres::Error` prints just "db error"; the server's message is in its source chain.
@@ -222,7 +226,7 @@ impl Connection for PgConn {
         }
         let rs = self.run_simple(sql, limit).map_err(|e| match why {
             // The failed attempt above ended the open transaction, and its error is the one that says why.
-            Some(first) if e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => first,
+            Some(first) if matches!(first, Error::Connect(_)) || e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => first,
             _ => q(e),
         })?;
         Ok(emit(rs, sink))

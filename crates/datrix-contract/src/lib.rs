@@ -2,7 +2,7 @@
 //!
 //! Panics with a message naming the broken clause, so it can be called from any test.
 
-use datrix_core::{Connection, ConnectionConfig, Driver, Value, BATCH_ROWS};
+use datrix_core::{Connection, ConnectionConfig, Driver, Error, Value, BATCH_ROWS};
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
@@ -158,4 +158,22 @@ fn cancelling(id: &str, mut c: Box<dyn Connection>) {
     let mut c = worker.join().unwrap();
     assert!(t.elapsed() < Duration::from_secs(20), "{id}: cancel did not interrupt the query");
     assert_eq!(c.execute("SELECT 1", 1).unwrap().rows.len(), 1, "{id}: connection usable after cancel");
+}
+
+/// A connection that the server ended is told apart from a statement that failed. `kill`: ends the session it runs in.
+pub fn losing(driver: &dyn Driver, cfg: &ConnectionConfig, kill: &str) {
+    let mut c = driver.connect(cfg).unwrap();
+    assert!(matches!(c.execute("SELEC nope", 1), Err(Error::Query(_))));
+    c.execute("SELECT 1", 1).expect("an error does not cost the connection");
+    let _ = c.execute(kill, 1);
+    let r = c.execute("SELECT 1", 1);
+    assert!(matches!(r, Err(Error::Connect(_))), "{r:?}");
+}
+
+/// `sql` cannot be sent, or fails with words about some other connection: this one is not lost by that.
+pub fn refused(driver: &dyn Driver, cfg: &ConnectionConfig, sql: &str) {
+    let mut c = driver.connect(cfg).unwrap();
+    let r = c.execute(sql, 1);
+    assert!(matches!(r, Err(Error::Query(_))), "{r:?}");
+    c.execute("SELECT 1", 1).expect("the connection stays");
 }

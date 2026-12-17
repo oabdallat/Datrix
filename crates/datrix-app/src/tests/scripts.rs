@@ -21,7 +21,7 @@ fn a_script_runs_every_statement() {
     let mut app = editor("INSERT INTO t VALUES (3); SELECT a FROM t ORDER BY a DESC");
     run_script(&mut app);
     assert_eq!(rows(&app), ["3", "2", "1"]);
-    assert!(app.status.starts_with("Script finished \u{b7} 2 statements \u{b7} 3 row(s)"), "{}", app.status);
+    assert!(app.status.starts_with("Script finished \u{b7} 2 statements \u{b7} 3 rows"), "{}", app.status);
     assert!(app.active_tab().script.is_none() && !app.active_tab().running);
 }
 

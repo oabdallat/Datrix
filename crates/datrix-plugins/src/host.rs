@@ -263,13 +263,15 @@ struct Live {
     running: bool,
     /// Cancel was sent for this request.
     asked: bool,
-    /// Cancel ended the process.
+    /// Cancel ended the process or the connection.
     killed: bool,
+    /// They ended without one.
+    lost: bool,
 }
 
 impl Live {
     fn new(p: &Proc, protocol: u32) -> Self {
-        Self { child: p.child.clone(), tx: p.tx.clone(), cancels: protocol >= CANCEL_PROTOCOL, run: 0, running: false, asked: false, killed: false }
+        Self { child: p.child.clone(), tx: p.tx.clone(), cancels: protocol >= CANCEL_PROTOCOL, run: 0, running: false, asked: false, killed: false, lost: false }
     }
 
     /// Sends Cancel if request `run` is still going; false when it is not.
@@ -313,23 +315,32 @@ impl PluginConn {
         r
     }
 
-    /// The plugin is gone. After a Cancel that is how a driver without one of its own stops.
+    /// The plugin or its connection is gone. After a Cancel that is how a driver without one of its own stops.
     fn gone(&self, e: String) -> Error {
         let mut l = lock(&self.live);
         l.killed |= l.asked;
+        l.lost |= !l.killed;
         Error::Query(e)
+    }
+
+    /// The plugin answered with an error. Once connected, `Error::Connect` says that the connection was lost.
+    fn failed(&self, e: String) -> Error {
+        match e.strip_prefix("connection failed: ") {
+            Some(why) => self.gone(format!("connection lost: {why}")),
+            None => Error::Query(bare(e, "query failed: ")),
+        }
     }
 
     fn call(&mut self, r: Request) -> Result<Response> {
         self.running(|c| match c.proc.call(&r).map_err(|e| c.gone(e))? {
-            Response::Err(e) => Err(Error::Query(bare(e, "query failed: "))),
+            Response::Err(e) => Err(c.failed(e)),
             ok => Ok(ok),
         })
     }
 }
 
 /// The plugin sends its error already formatted ("query failed: ..."); wrapping it in the same kind again
-/// would say it twice. Only that kind's prefix goes: a lost connection mid-query keeps "connection failed".
+/// would say it twice. Only that kind's prefix goes.
 fn bare(e: String, prefix: &str) -> String {
     match e.strip_prefix(prefix) {
         Some(rest) => rest.to_string(),
@@ -374,7 +385,11 @@ impl Connection for PluginConn {
         }))
     }
     fn closed(&self) -> bool {
-        lock(&self.live).killed
+        let l = lock(&self.live);
+        l.killed || l.lost
+    }
+    fn lost(&self) -> bool {
+        lock(&self.live).lost
     }
     fn reopen(&mut self) -> Result<bool> {
         if !self.closed() {
@@ -407,7 +422,7 @@ impl Connection for PluginConn {
                         c.proc.send(&Request::Continue(go)).map_err(|e| c.gone(e))?;
                     }
                     Response::End(e) => return Ok(e),
-                    Response::Err(e) => return Err(Error::Query(bare(e, "query failed: "))),
+                    Response::Err(e) => return Err(c.failed(e)),
                     _ => return unexpected(),
                 }
             }

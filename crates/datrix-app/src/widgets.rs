@@ -26,7 +26,16 @@ pub(crate) fn small<'a>(i: Ico, tip: &'static str, m: Msg, danger: bool) -> El<'
 
 /// 24px toolbar button with a leading icon.
 pub(crate) fn sbtn<'a>(i: Ico, tone: Tone, label: impl text::IntoFragment<'a>, m: Option<Msg>, style: fn(&Theme, button::Status) -> button::Style) -> button::Button<'a, Msg> {
-    button(row![icon(i, 14.0, tone), text(label).size(12.5)].spacing(6).align_y(Center)).on_press_maybe(m).padding([4, 10]).style(style)
+    let label = label.into_fragment();
+    let tone = if m.is_some() { tone } else { Tone::Faint };
+    let label = (!label.is_empty()).then(|| text(label).size(12.5)); // an icon alone stays in the middle
+    button(row![icon(i, 14.0, tone)].push(label).spacing(6).align_y(Center)).on_press_maybe(m).padding([4, 10]).style(style)
+}
+
+/// "1 row", "2 rows".
+pub(crate) fn count_of(n: impl Into<u64>, what: &str) -> String {
+    let n = n.into();
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 /// A connection name in a toolbar: one line, cut at `max` instead of wrapping when a half-screen
@@ -112,7 +121,12 @@ pub(crate) fn dialog<'a>(head: impl Into<El<'a>>, sub: Option<El<'a>>, body: imp
         card = card.push(container(s).padding([0, 16]).width(Fill).height(34)).push(th::hline());
     }
     let card = container(card.push(scroll).push(th::hline()).push(foot)).id(DIALOG_ID).width(Fill).max_width(width).style(th::dialog);
-    mouse_area(container(card).center(Fill).padding(24).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
+    scrim(container(card).center(Fill).padding(24)).on_press(Msg::Noop).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
+}
+
+/// Dims the window behind a dialog. Having a pointer of its own keeps the mouse, and so every hint, from what is below.
+pub(crate) fn scrim<'a>(dialog: iced::widget::Container<'a, Msg>) -> iced::widget::MouseArea<'a, Msg> {
+    mouse_area(dialog.style(th::scrim)).interaction(iced::mouse::Interaction::Idle)
 }
 
 /// Dialog title: "New connection" 13/600 plus a muted step note.

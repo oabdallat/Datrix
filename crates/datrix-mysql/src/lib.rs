@@ -1,4 +1,5 @@
 use datrix_core::*;
+use mysql::mysql_common::proto::codec::error::PacketCodecError;
 use mysql::prelude::Queryable;
 use mysql::{Conn, OptsBuilder, SslOpts};
 use std::time::{Duration, Instant};
@@ -45,8 +46,12 @@ impl Driver for MysqlDriver {
 
 struct MyConn(Conn, Canceller);
 
-fn q(e: impl std::fmt::Display) -> Error {
-    Error::Query(e.to_string())
+fn q(e: mysql::Error) -> Error {
+    // The server's own words for it: shutting down, connection killed (MariaDB), closed for being idle.
+    let ended = matches!(&e, mysql::Error::MySqlError(m) if matches!(m.code, 1053 | 1927 | 4031));
+    // Too large to send: nothing was sent.
+    let unsent = matches!(&e, mysql::Error::CodecError(PacketCodecError::PacketTooLarge) | mysql::Error::DriverError(mysql::DriverError::PacketTooLarge));
+    if ended || (e.is_connectivity_error() && !unsent) { Error::Connect(e.to_string()) } else { Error::Query(e.to_string()) }
 }
 
 #[derive(Clone, Copy, PartialEq)]

@@ -167,6 +167,11 @@ fn send_line(stdin: &Mutex<ChildStdin>, fields: &[&str]) -> std::io::Result<()> 
     w.flush()
 }
 
+/// The sidecar ended, and its connection with it.
+fn gone(e: std::io::Error) -> Error {
+    Error::Connect(e.to_string())
+}
+
 impl Jdbc {
     fn send(&mut self, fields: &[&str]) -> std::io::Result<()> {
         send_line(&self.stdin, fields)
@@ -187,12 +192,13 @@ impl Jdbc {
     }
 
     fn rpc(&mut self, fields: &[&str]) -> Result<Vec<Vec<String>>> {
-        self.send(fields).map_err(|e| Error::Query(e.to_string()))?;
+        self.send(fields).map_err(gone)?;
         let mut out = Vec::new();
         loop {
-            let m = self.recv().map_err(|e| Error::Query(e.to_string()))?;
+            let m = self.recv().map_err(gone)?;
             match m[0].as_str() {
                 "ERR" => return Err(Error::Query(m.get(1).cloned().unwrap_or_default())),
+                "LOST" => return Err(Error::Connect(m.get(1).cloned().unwrap_or_default())),
                 "END" => {
                     out.push(m);
                     return Ok(out);
@@ -225,12 +231,12 @@ impl Connection for Jdbc {
     /// Stopping early (sink says break) sends `CANCEL` and drains the rest of the reply.
     fn stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
         let start = Instant::now();
-        self.send(&["EXEC", &limit.to_string(), sql]).map_err(|e| Error::Query(e.to_string()))?;
+        self.send(&["EXEC", &limit.to_string(), sql]).map_err(gone)?;
         let end = |truncated, affected| StreamEnd { affected, elapsed_ms: start.elapsed().as_millis(), truncated };
         let mut batch = Batch::default();
         let (mut sent_any, mut stopped) = (false, false);
         loop {
-            let m = self.recv().map_err(|e| Error::Query(e.to_string()))?;
+            let m = self.recv().map_err(gone)?;
             match m[0].as_str() {
                 "RS" => batch.columns = m[1..].to_vec(),
                 "R" if !stopped => {
@@ -256,6 +262,7 @@ impl Connection for Jdbc {
                 }
                 "ERR" if stopped => return Ok(end(true, None)), // the abort we asked for
                 "ERR" => return Err(Error::Query(m.get(1).cloned().unwrap_or_default())),
+                "LOST" => return Err(Error::Connect(m.get(1).cloned().unwrap_or_default())),
                 _ => {}
             }
         }
@@ -420,7 +427,8 @@ mod tests {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v.to_string()))
                 .collect();
-            let mut c = match JdbcDriver.connect(&ConnectionConfig { name: "t".into(), driver: "jdbc".into(), options }) {
+            let cfg = ConnectionConfig { name: "t".into(), driver: "jdbc".into(), options };
+            let mut c = match JdbcDriver.connect(&cfg) {
                 Ok(c) => c,
                 Err(e) => {
                     failures.push(format!("{}: connect failed: {e}", f[0]));
@@ -455,6 +463,31 @@ mod tests {
             let sizes: Vec<&DbObject> = objs.iter().filter(|o| o.kind == "tablesize").collect();
             if !sizes.is_empty() && !sizes.iter().any(|o| tables.contains(&o.name)) {
                 failures.push(format!("{} tablesize names {:?} match no listed table (e.g. {:?})", f[0], sizes.iter().take(3).map(|o| &o.name).collect::<Vec<_>>(), tables.iter().take(3).collect::<Vec<_>>()));
+            }
+            // The server ends the session: not the same as a statement that failed.
+            let (me, kill) = match f[0] {
+                "postgresql" => ("SELECT pg_backend_pid()", "SELECT pg_terminate_backend(#)"),
+                "mariadb" => ("SELECT CONNECTION_ID()", "KILL #"),
+                "sqlserver" => ("SELECT @@SPID", "KILL #"),
+                _ => continue,
+            };
+            if !matches!(c.execute("SELEC nope", 1), Err(Error::Query(_))) {
+                failures.push(format!("{}: an error in the SQL is not a lost connection", f[0]));
+            }
+            // A server behind this one that cannot be reached: its SQLSTATE is the one of a lost connection.
+            if f[0] == "postgresql" {
+                c.execute("CREATE EXTENSION IF NOT EXISTS dblink", 1).unwrap();
+                let r = c.execute("SELECT * FROM dblink('host=127.0.0.1 port=1', 'SELECT 1') AS t(a int)", 1);
+                if !matches!(r, Err(Error::Query(_))) {
+                    failures.push(format!("{}: only the other server is gone: {r:?}", f[0]));
+                }
+            }
+            let id = c.execute(me, 1).unwrap().rows[0][0].to_string();
+            JdbcDriver.connect(&cfg).unwrap().execute(&kill.replace('#', &id), 1).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            match c.execute("SELECT 1", 1) {
+                Err(Error::Connect(_)) => {}
+                r => failures.push(format!("{}: the lost connection was not noticed: {r:?}", f[0])),
             }
         }
         assert!(failures.is_empty(), "{}", failures.join("

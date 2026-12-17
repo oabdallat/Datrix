@@ -114,6 +114,16 @@ fn the_open_panel_shows_a_new_run_first() {
 }
 
 #[test]
+fn run_shows_its_result_instead_of_the_history() {
+    let mut k = Kept::new("outcome", "SELECT a FROM t");
+    for run in [EditorMsg::Run, EditorMsg::RunScript] {
+        send(&mut k.app, Msg::Results(ResultsMsg::ResTab(ResTab::History)));
+        send(&mut k.app, Msg::Editor(run));
+        assert!(k.app.results.tab == ResTab::Results);
+    }
+}
+
+#[test]
 fn filters_by_text_and_connection() {
     let mut k = Kept::two("filter");
     let shown = |app: &App| app.history.matching().map(|(_, e)| e.sql.clone()).collect::<Vec<_>>();

@@ -25,6 +25,8 @@ fn sqlite() {
 fn postgres() {
     if let Some(cfg) = live("postgres", "DATRIX_TEST_PG", "postgres") {
         datrix_contract::run(&datrix_postgres::PostgresDriver, &cfg);
+        datrix_contract::losing(&datrix_postgres::PostgresDriver, &cfg, "SELECT pg_terminate_backend(pg_backend_pid())");
+        datrix_contract::refused(&datrix_postgres::PostgresDriver, &cfg, "SELECT 'a\0b'");
     }
 }
 
@@ -32,5 +34,7 @@ fn postgres() {
 fn mysql() {
     if let Some(cfg) = live("mysql", "DATRIX_TEST_MYSQL", "root") {
         datrix_contract::run(&datrix_mysql::MysqlDriver, &cfg);
+        datrix_contract::losing(&datrix_mysql::MysqlDriver, &cfg, "KILL CONNECTION_ID()");
+        datrix_contract::refused(&datrix_mysql::MysqlDriver, &cfg, &format!("SELECT LENGTH('{}')", "x".repeat(70 << 20)));
     }
 }

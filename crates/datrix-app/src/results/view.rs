@@ -11,7 +11,7 @@ use crate::results::{ResTab, ResultsMsg, grid};
 use crate::tabs::model::Tab;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, READ_ONLY, empty, sbtn, section, small, small_btn, tip};
+use crate::widgets::{El, READ_ONLY, count_of, empty, sbtn, section, small, small_btn, tip};
 use datrix_application::queries::data_tools;
 use datrix_core::{ColumnInfo, ResultSet};
 use iced::widget::text::{self};
@@ -80,6 +80,10 @@ impl App {
                 } else {
                     grid::view(rs, &tab.widths, tab.scroll_y, tab.view_h, |v| Msg::Results(ResultsMsg::Scrolled(v)), Some(cb), tab.selected, edit, &types, &pks, &tab.pending, &|v| Msg::Results(ResultsMsg::ColStart(v)), &|v| Msg::Results(ResultsMsg::ColMenu(v)), hooks)
                 };
+                let main: El = match tab.no_rows() {
+                    Some(why) => iced::widget::stack![main, empty("No rows", why)].into(),
+                    None => main,
+                };
                 if tab.panel {
                     row![container(main).width(Fill).height(Fill), th::vline(), self.value_panel(tab, rs, &types)].into()
                 } else {
@@ -87,6 +91,11 @@ impl App {
                 }
             }
         }
+    }
+
+    /// The tab shows its rows, not its structure, the messages or the history: the tools for rows apply.
+    fn rows_page(&self, tab: &Tab) -> bool {
+        self.results.tab == ResTab::Results && !tab.shows_structure()
     }
 
     /// The Messages page: what the last run said.
@@ -109,14 +118,18 @@ impl App {
             container(inner).padding(Padding { top: 0.0, right: 0.0, bottom: 2.0, left: 0.0 }).style(th::accent_band(on)).into()
         };
         let mut strip = row![rtab(ResTab::Results, "Results"), rtab(ResTab::Messages, "Messages"), rtab(ResTab::History, "History"), Space::new().width(Fill)].spacing(0).align_y(Center);
-        if !tab.shows_structure() && let Some(Ok(rs)) = &tab.result && !rs.columns.is_empty() {
+        if self.rows_page(tab) && let Some(Ok(rs)) = &tab.result && !rs.columns.is_empty() {
             let rows_txt = match tab.total {
                 Some(n) if n as usize > rs.rows.len() => format!("{} of {n} rows in {} ms", rs.rows.len(), rs.elapsed_ms),
                 _ if tab.table.is_some() && tab.can_more => format!("{}+ rows in {} ms", rs.rows.len(), rs.elapsed_ms),
-                _ => format!("{} {} in {} ms", rs.rows.len(), if rs.rows.len() == 1 { "row" } else { "rows" }, rs.elapsed_ms),
+                _ => format!("{} in {} ms", count_of(rs.rows.len() as u64, "row"), rs.elapsed_ms),
             };
-            strip = strip.push(container(Space::new()).width(7).height(7).style(th::dot(true))).push(Space::new().width(6)).push(text(rows_txt).size(11.5).style(th::t_dim)).push(Space::new().width(10));
-            if tab.table.is_some() && tab.total.is_none() && tab.can_more {
+            // The smallest windows need the room for the other buttons; the status bar has the number of rows too.
+            let roomy = self.window.size.width - self.sidebar.width > 480.0;
+            if roomy {
+                strip = strip.push(container(Space::new()).width(7).height(7).style(th::dot(true))).push(Space::new().width(6)).push(text(rows_txt).size(11.5).style(th::t_dim).wrapping(text::Wrapping::None)).push(Space::new().width(10));
+            }
+            if roomy && tab.table.is_some() && tab.total.is_none() && tab.can_more {
                 strip = strip.push(tip(sbtn(Ico::Hash, Tone::Ink, "Count", Some(Msg::Results(ResultsMsg::CountRows)), th::subtle), "Count every row the table (with its filter) holds")).push(Space::new().width(6));
             }
             // A table tab loads on scroll; it only needs the button after that failed or was stopped.
@@ -153,7 +166,7 @@ impl App {
         let staged = tab.pending.len() + usize::from(typed);
         let bar = if editing_col.is_some() || staged > 0 {
             edits_bar(editing_col, staged)
-        } else if tab.table.is_some() && !tab.shows_structure() {
+        } else if tab.table.is_some() && self.rows_page(tab) {
             rows_bar(tab, self.read_only(tab.session.as_deref()))
         } else {
             return Space::new().height(0).into();
@@ -214,16 +227,15 @@ fn edits_bar<'a>(editing_col: Option<&str>, staged: usize) -> Row<'a, Msg> {
 /// Inserting, importing and deleting rows, and the SQL behind the table while the editor is hidden.
 fn rows_bar(tab: &Tab, locked: bool) -> Row<'_, Msg> {
     let on = |m: Msg| (!locked).then_some(m);
-    let ink = if locked { Tone::Faint } else { Tone::Ink };
     let why = |b: button::Button<'static, Msg>| -> El<'static> { if locked { tip(b, READ_ONLY) } else { b.into() } };
     let mut bar = row![].spacing(8).align_y(Center);
     bar = bar
-        .push(why(sbtn(Ico::AddRow, ink, "Row", on(Msg::Edits(EditsMsg::StartInsert)), th::subtle)))
-        .push(why(sbtn(Ico::Upload, ink, "Import CSV", on(Msg::Transfer(TransferMsg::StartImport)), th::subtle)));
+        .push(why(sbtn(Ico::AddRow, Tone::Ink, "Row", on(Msg::Edits(EditsMsg::StartInsert)), th::subtle)))
+        .push(why(sbtn(Ico::Upload, Tone::Ink, "Import CSV", on(Msg::Transfer(TransferMsg::StartImport)), th::subtle)));
     if tab.selected.is_some() {
         let n = tab.span().map_or(1, |(r0, _, r1, _)| r1 - r0 + 1);
         let what = if n > 1 { format!("{n} rows") } else { "row".to_string() };
-        bar = bar.push(why(sbtn(Ico::Trash, if locked { Tone::Faint } else { Tone::OnAccent }, if tab.confirm_delete { format!("Click again to delete {what}") } else { format!("Delete {what}") }, on(Msg::Edits(EditsMsg::DeleteRow)), th::danger)));
+        bar = bar.push(why(sbtn(Ico::Trash, Tone::OnAccent, if tab.confirm_delete { format!("Click again to delete {what}") } else { format!("Delete {what}") }, on(Msg::Edits(EditsMsg::DeleteRow)), th::danger)));
     }
     if !tab.show_sql {
         let one_line: String = tab.sql.split_whitespace().collect::<Vec<_>>().join(" ");

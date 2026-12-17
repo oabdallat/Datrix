@@ -3,8 +3,9 @@
 use crate::app::{App, Msg};
 use crate::connections::{After, ConnectionsMsg};
 use crate::drivers::jdbc_preset;
-use crate::menu::MenuMsg;
-use crate::sessions::{Conn, ConnBox, Connected, Held, Hold, Session, SessionsMsg, blocking, objects_or_note, wait_free};
+use crate::icons::{Ico, Tone};
+use crate::menu::{Confirm, MenuMsg};
+use crate::sessions::{Asked, Conn, ConnBox, Connected, Held, Hold, Session, SessionsMsg, blocking, objects_or_note, wait_free};
 use crate::sidebar::tree;
 use crate::tabs::model::Tab;
 use datrix_application::queries::probe_dialect;
@@ -70,9 +71,48 @@ impl App {
         )
     }
 
+    /// `msg` needs the closed connection `name`: offers to open it and go on.
+    pub(crate) fn ask_connect(&mut self, name: String, msg: Msg) -> Task<Msg> {
+        let tab = self.active;
+        if self.connecting.contains(&name) {
+            self.status = format!("Connecting to {name}; this goes on when it is open");
+            self.resume.insert(name, Asked { tab, input: self.active_tab().input(), then: Box::new(msg) });
+            return Task::none();
+        }
+        self.open_confirm(Confirm {
+            title: "Not connected".into(),
+            icon: (Ico::Unplug, Tone::Accent),
+            text: format!("This tab uses '{name}', which is not connected. Connect now and continue?"),
+            ok: "Connect",
+            danger: false,
+            then: Msg::Sessions(SessionsMsg::ConnectThen(name, tab, Box::new(msg))),
+            refocus: false,
+        })
+    }
+
+    pub(super) fn connect_then(&mut self, name: String, tab: u64, then: Msg) -> Task<Msg> {
+        let t = self.connect(name.clone());
+        // (Not when a driver has to be installed first, or the password cannot be read.)
+        if self.connecting.contains(&name) {
+            let input = self.tab(tab).map(|t| t.input()).unwrap_or_default();
+            self.resume.insert(name, Asked { tab, input, then: Box::new(then) });
+        }
+        t
+    }
+
+    pub(super) fn reconnect(&mut self, name: String) -> Task<Msg> {
+        if self.session(&name).is_some() || self.connecting.contains(&name) {
+            return Task::none();
+        }
+        let t = self.connect(name.clone());
+        self.connect_tab.remove(&name);
+        t
+    }
+
     pub(super) fn connected(&mut self, name: String, r: Result<Connected, String>) -> Task<Msg> {
         self.connecting.remove(&name);
         let asker = self.connect_tab.remove(&name);
+        let resume = self.resume.remove(&name);
         match r {
             Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
                 let (n, what) = tree::summary(&tables, &objects, self.sidebar.show_system);
@@ -104,16 +144,38 @@ impl App {
                     cols_asked: Default::default(),
                     fks: None,
                     fks_failed: None,
-                    manual: false,
+                    manual: self.lost_manual.remove(&name),
                     pending: false,
                 });
                 if let Some(id) = asker {
                     self.bind_session(id, &name);
                 }
+                // Its table tabs from before need their keys again to save edits.
+                let cols = self.read_open_columns(&name);
+                match resume {
+                    Some(asked) => cols.chain(Task::done(Msg::Sessions(SessionsMsg::Resume(asked)))),
+                    None => cols,
+                }
             }
-            Err(e) => self.status = format!("Connection to {name} failed: {e}"),
+            Err(e) => {
+                self.status = format!("Connection to {name} failed");
+                // Not over a dialog the user has opened meanwhile.
+                if self.dialog_open() {
+                    self.status.push_str(&format!(": {e}"));
+                    return Task::none();
+                }
+                let edit = self.saved_of(&name).map_or_else(|| name.clone(), |c| c.name.clone());
+                self.open_confirm(Confirm {
+                    title: "Could not connect".into(),
+                    icon: (Ico::Alert, Tone::Danger),
+                    text: format!("{name}: {e}"),
+                    ok: "Edit connection",
+                    danger: false,
+                    then: Msg::Connections(ConnectionsMsg::EditConn(edit)),
+                    refocus: false,
+                })
+            }
         }
-        Task::none()
     }
 
     pub(super) fn disconnect(&mut self, name: String) -> Task<Msg> {
@@ -149,8 +211,49 @@ impl App {
     /// Disconnect without asking (the caller already did, or there is nothing pending).
     pub(super) fn disconnect_now(&mut self, name: String) -> Task<Msg> {
         let nested = format!("{name} / ");
-        let gone: Vec<String> = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&nested)).map(|s| s.name.clone()).collect();
-        let running: Vec<u64> = self.running_on(&name).iter().map(|t| t.id).collect();
+        let gone = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&nested)).map(|s| s.name.clone()).collect();
+        let running = self.running_on(&name).iter().map(|t| t.id).collect();
+        self.status = format!("Disconnected from {name}");
+        self.close_sessions(gone, running);
+        self.sidebar.shut_conns.remove(&name);
+        Task::none()
+    }
+
+    /// After `msg`, the result of some work: closes the connection if that found it lost, and offers to open it again.
+    /// What ran is not run again: the server may have done it.
+    pub(crate) fn drop_lost(&mut self, quiet: bool) -> Task<Msg> {
+        let lost = |s: &&Session| s.conn.try_lock().is_ok_and(|c| c.lost());
+        // With a statement still waiting for the connection: that opens it again, or ends here too.
+        let Some(name) = self.sessions.iter().filter(lost).find(|s| !self.tabs.iter().any(|t| t.running && std::ptr::addr_eq(t.ran_on.as_ptr(), Arc::as_ptr(&s.conn)))).map(|s| s.name.clone()) else {
+            return Task::none();
+        };
+        let (manual, pending) = self.session(&name).map_or((false, false), |s| (s.manual, s.pending));
+        if manual {
+            self.lost_manual.insert(name.clone());
+        }
+        let ask = (!quiet || pending) && !self.dialog_open();
+        if !ask {
+            let gone = if pending { " \u{b7} uncommitted changes were rolled back" } else { "" };
+            self.status = format!("The connection to {name} was lost{gone}");
+        }
+        // Not its other databases: each has a connection of its own.
+        self.close_sessions(vec![name.clone()], vec![]);
+        if !ask {
+            return Task::none();
+        }
+        self.open_confirm(Confirm {
+            title: "Connection lost".into(),
+            icon: (Ico::Unplug, Tone::Danger),
+            text: format!("The connection to '{name}' was closed by the server or the network. Uncommitted changes were rolled back.\n\nThe last statement may or may not have taken effect: check that before you run it again."),
+            ok: "Reconnect",
+            danger: false,
+            then: Msg::Sessions(SessionsMsg::Reconnect(name)),
+            refocus: false,
+        })
+    }
+
+    /// Closes the sessions `gone`, whose statements run in the tabs `running`.
+    fn close_sessions(&mut self, gone: Vec<String>, running: Vec<u64>) {
         let stopped: Vec<Conn> = running.into_iter().filter_map(|id| self.stop_tab(id)).collect();
         let (closed, open) = std::mem::take(&mut self.sessions).into_iter().partition::<Vec<_>, _>(|s| gone.contains(&s.name));
         self.sessions = open;
@@ -161,16 +264,13 @@ impl App {
                 drop(closed);
             });
         }
-        self.status = format!("Disconnected from {name}");
         // The tabs stay with their connection and work again once it is open.
         for t in self.tabs.iter_mut().filter(|t| t.session.as_ref().is_some_and(|x| gone.contains(x))) {
             t.running &= !t.awaits_columns(); // the column list will not come any more
             if t.script.is_some() {
                 t.end_script(); // its other statements must not run on a connection opened later
-                self.status = format!("Disconnected from {name} \u{b7} the script in '{}' was stopped", t.title);
+                self.status.push_str(&format!(" \u{b7} the script in '{}' was stopped", t.title));
             }
         }
-        self.sidebar.shut_conns.remove(&name);
-        Task::none()
     }
 }

@@ -6,7 +6,7 @@
 use iced::border::Radius;
 use iced::widget::overlay::menu;
 use iced::widget::{button, container, pick_list, scrollable, text, text_editor, text_input};
-use iced::{Background, Border, Color, Font, Length, Shadow, Theme};
+use iced::{Background, Border, Color, Font, Length, Rectangle, Renderer, Shadow, Theme, mouse};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const R: f32 = 4.0; // controls
@@ -199,9 +199,29 @@ pub fn tok(t: &Theme) -> Tok {
     let p = t.palette();
     let dark = p.background == CHROME_DARK;
     let a = Accent::ALL.into_iter().find(|a| a.color(dark) == p.primary);
-    match a {
+    let mut k = match a {
         Some(a) => toks(a, dark),
         None => (if dark { graphite } else { paper })(p.primary, false),
+    };
+    if SOFTWARE.load(Ordering::Relaxed) {
+        k.shadow = Color::TRANSPARENT;
+    }
+    k
+}
+
+/// iced draws without a GPU. That renderer paints a whole shadow again for every bit of the window that changes, so
+/// the area around a dialog, and the dialog, would turn black.
+static SOFTWARE: AtomicBool = AtomicBool::new(false);
+
+/// Draws nothing: learns which renderer is in use. It has to come before anything with a shadow.
+pub struct Probe;
+
+impl<M> iced::widget::canvas::Program<M> for Probe {
+    type State = ();
+
+    fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, _: Rectangle, _: mouse::Cursor) -> Vec<iced::widget::canvas::Geometry> {
+        SOFTWARE.store(matches!(renderer, Renderer::Secondary(_)), Ordering::Relaxed);
+        vec![]
     }
 }
 

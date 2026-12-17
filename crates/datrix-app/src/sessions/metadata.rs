@@ -5,6 +5,7 @@ use crate::sessions::{Listing, RETRY, SessionsMsg, blocking, objects_or_note, wi
 use crate::tabs::model::Tab;
 use datrix_core::{ColumnInfo, TableRef};
 use iced::Task;
+use std::collections::BTreeSet;
 
 impl App {
     pub(super) fn refreshed(&mut self, name: String, r: Result<Listing, String>) -> Task<Msg> {
@@ -21,18 +22,23 @@ impl App {
             // Unfolded tables show their columns: read those again, and forget tables that are gone.
             let tables = &s.tables;
             s.open.retain(|t| tables.iter().any(|x| &x.name == t));
-            let open = s.open.clone();
-            let conn = s.conn.clone();
             // Open table tabs use the foreign keys (go to referenced row); a JOIN asks for them itself.
             let in_use = had_fks && self.tabs.iter().any(|t| t.table.is_some() && t.session.as_deref() == Some(&name));
             let fks = if in_use { self.ask_fks(&name) } else { Task::none() };
-            let cols = open.into_iter().map(|table| {
-                let (conn, t, sess) = (conn.clone(), table.clone(), name.clone());
-                Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t))), move |r| Msg::Sessions(SessionsMsg::ColumnsLoaded(sess.clone(), table.clone(), r)))
-            });
-            return Task::batch(cols.chain([fks]));
+            return Task::batch([self.read_open_columns(&name), fks]);
         }
         Task::none()
+    }
+
+    /// Reads the columns of the tables unfolded in the tree or open in a tab.
+    pub(super) fn read_open_columns(&self, name: &str) -> Task<Msg> {
+        let Some(s) = self.session(name) else { return Task::none() };
+        let tabs = self.tabs.iter().filter(|t| t.session.as_deref() == Some(name)).filter_map(|t| t.table.clone());
+        let tables: BTreeSet<TableRef> = s.open.iter().cloned().chain(tabs).collect();
+        Task::batch(tables.into_iter().map(|table| {
+            let (conn, t, sess) = (s.conn.clone(), table.clone(), name.to_string());
+            Task::perform(blocking(move || with_conn(&conn, |c| c.columns(&t))), move |r| Msg::Sessions(SessionsMsg::ColumnsLoaded(sess.clone(), table.clone(), r)))
+        }))
     }
 
     pub(super) fn columns_loaded(&mut self, sess: String, table: TableRef, r: Result<Vec<ColumnInfo>, String>) -> Task<Msg> {

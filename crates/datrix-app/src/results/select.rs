@@ -1,5 +1,6 @@
 //! Selecting, copying and finding cells.
 
+use crate::widgets::count_of;
 use crate::app::{App, Msg};
 use crate::results::grid;
 use datrix_application::queries::data_tools::CopyFmt;
@@ -133,7 +134,7 @@ impl App {
         let (rows, cols): (Vec<usize>, Vec<usize>) = ((r0..=r1).collect(), (c0..=c1).collect());
         let d = t.session.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
         let txt = data_tools::copy_text(rs, &rows, &cols, fmt, headers, t.table.as_ref().map(|tb| (tb, d)));
-        self.status = format!("Copied {} cell(s) as {}", rows.len() * cols.len(), fmt.label());
+        self.status = format!("Copied {} as {}", count_of((rows.len() * cols.len()) as u64, "cell"), fmt.label());
         iced::clipboard::write(txt)
     }
 

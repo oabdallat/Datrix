@@ -32,6 +32,7 @@ pub(crate) enum EditorMsg {
     RightClick(Point),
     Run,
     RunScript,
+    /// The same, after the question about what it destroys.
     RunScriptConfirmed,
     Explain,
     ToggleSql,
@@ -55,8 +56,6 @@ pub(crate) struct State {
     pub(crate) split: Option<(f32, f32)>,
     /// The editor had the focus when a divider was grabbed: it gets it back when the divider is let go.
     pub(crate) refocus: bool,
-    /// The next Run script skips the destructive-command question (the user just answered it).
-    pub(crate) script_confirmed: bool,
     /// The open suggestion list, and where the caret was last drawn (None without focus).
     pub(crate) hints: Option<hints::Hints>,
     pub(crate) caret: Option<Point>,
@@ -64,7 +63,7 @@ pub(crate) struct State {
 
 impl Default for State {
     fn default() -> Self {
-        Self { height: 236.0, split: None, refocus: false, script_confirmed: false, hints: None, caret: None }
+        Self { height: 236.0, split: None, refocus: false, hints: None, caret: None }
     }
 }
 
@@ -78,10 +77,6 @@ impl App {
                 Task::none()
             }
             EditorMsg::RunConfirmed(id, sql) => self.run_confirmed(id, sql),
-            EditorMsg::RunScriptConfirmed => {
-                self.editor.script_confirmed = true;
-                self.update(Msg::Editor(EditorMsg::RunScript))
-            }
             EditorMsg::Edit(a) => self.edit_sql(a),
             EditorMsg::Undo | EditorMsg::Redo => {
                 self.editor.hints = None;
@@ -109,7 +104,8 @@ impl App {
             }
             EditorMsg::Run => self.run(false),
             EditorMsg::Explain => self.run(true),
-            EditorMsg::RunScript => self.run_script(),
+            EditorMsg::RunScript => self.run_script(false),
+            EditorMsg::RunScriptConfirmed => self.run_script(true),
             EditorMsg::ToggleSql => {
                 let id = self.active;
                 if let Some(t) = self.tab(id) {

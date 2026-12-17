@@ -26,11 +26,25 @@ pub(crate) enum SessionsMsg {
     Rollback(String),
     TxDone(String, &'static str, Result<(), String>),
     Connect(String),
+    /// Connect, then do what the user asked of this tab.
+    ConnectThen(String, u64, Box<Msg>),
+    /// The connection is open: do it, if the user still looks at that tab, [as it was](Tab::input).
+    Resume(Asked),
+    /// Connect again after a loss, whatever tab is in front.
+    Reconnect(String),
     Connected(String, Result<Connected, String>),
     Disconnect(String),
     Refreshed(String, Result<Listing, String>),
     ColumnsLoaded(String, TableRef, Result<Vec<ColumnInfo>, String>),
     FksLoaded(String, Result<Vec<ForeignKey>, String>),
+}
+
+/// What the user asked of a tab whose connection was not open.
+#[derive(Debug, Clone)]
+pub(crate) struct Asked {
+    tab: u64,
+    input: String,
+    then: Box<Msg>,
 }
 
 pub(crate) type Conn = Arc<Mutex<Held>>;
@@ -281,6 +295,15 @@ impl App {
             SessionsMsg::TxMode(sess, manual) => self.tx_mode(sess, manual),
             SessionsMsg::TxDone(sess, what, r) => self.tx_done(sess, what, r),
             SessionsMsg::Connect(name) => self.connect(name),
+            SessionsMsg::ConnectThen(name, tab, then) => self.connect_then(name, tab, *then),
+            SessionsMsg::Resume(a) => {
+                if self.active == a.tab && self.active_tab().input() == a.input {
+                    return self.update(*a.then);
+                }
+                self.status.push_str(" \u{b7} Not run: you went on working while it connected");
+                Task::none()
+            }
+            SessionsMsg::Reconnect(name) => self.reconnect(name),
             SessionsMsg::Connected(name, r) => self.connected(name, r),
             SessionsMsg::Disconnect(name) => self.disconnect(name),
             SessionsMsg::DisconnectNow(name) => self.disconnect_now(name),
@@ -326,6 +349,40 @@ impl App {
             Msg::Transfer(ImportTable(s, _)) | Msg::Objects(KeyRun(s, _) | CountKeys(s, _)) => self.read_only(Some(s)),
             Msg::Menu(crate::menu::MenuMsg::Ask(_, _, then)) => self.locked(then),
             _ => false,
+        }
+    }
+
+    /// The connection of the active tab, when `msg` needs it and it is not open (but could be).
+    pub(crate) fn closed_connection_of(&self, msg: &Msg) -> Option<String> {
+        use crate::editor::EditorMsg::{Explain, FetchMore, Run, RunScript, RunScriptConfirmed};
+        use crate::results::{ResultsMsg::*, edits::EditsMsg::*, transfer::TransferMsg::{DoImport, ExportAll, StartImport}};
+        let needs = matches!(
+            msg,
+            Msg::Editor(Run | RunScript | RunScriptConfirmed | Explain | FetchMore)
+                | Msg::Results(ApplyFilter | Refresh | OrderBy(..) | SortCycle(_) | FilterBy(..) | CountRows)
+                | Msg::Edits(SaveEdits | PreviewEdits | StartInsert | DoInsert | DeleteRow | DuplicateRow)
+                | Msg::Transfer(StartImport | DoImport | ExportAll(_))
+        );
+        let s = self.active_tab().session.as_deref().filter(|_| needs && !self.home)?;
+        (self.session(s).is_none() && self.saved_of(s).is_some()).then(|| s.to_string())
+    }
+
+    /// `msg` brings the result of work on a connection, so this is when one can turn out to be [lost](Connection::lost).
+    /// True for work the user did not ask for: no dialog while they type.
+    pub(crate) fn background_work(msg: &Msg) -> Option<bool> {
+        use crate::editor::{EditorMsg::{HintCols, Stream}, stream::StreamEvent};
+        use crate::objects::ObjectsMsg::*;
+        use crate::results::{ResultsMsg::Counted, edits::EditsMsg::Applied, transfer::TransferMsg::{Exported, ImportDone, ImportParsed}};
+        match msg {
+            Msg::Editor(HintCols(..)) | Msg::Sessions(SessionsMsg::ColumnsLoaded(..) | SessionsMsg::FksLoaded(..)) => Some(true),
+            Msg::Editor(Stream(_, _, StreamEvent::End(..)))
+            | Msg::Sessions(SessionsMsg::Refreshed(..) | SessionsMsg::TxDone(..))
+            | Msg::Results(Counted(..))
+            | Msg::Edits(Applied(..))
+            | Msg::Transfer(ImportParsed(..) | ImportDone(..) | Exported(_))
+            | Msg::Objects(DdlReady(..) | SqlReady(..) | KeyDone(..) | KeysCounted(..))
+            | Msg::Er(crate::er::ErMsg::Loaded(..)) => Some(false),
+            _ => None,
         }
     }
 
