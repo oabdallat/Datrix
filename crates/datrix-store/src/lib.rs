@@ -319,10 +319,14 @@ impl<S: SecretStore> Store<S> {
         for f in fields.iter().filter(|f| f.kind == FieldKind::Password) {
             self.secrets.delete(&secret_key(name, f.key))?;
         }
-        for key in EMBEDDED_KEYS {
-            self.secrets.delete(&secret_key(name, &embedded_key(key)))?;
-        }
         let mut all = self.list()?;
+        for key in EMBEDDED_KEYS {
+            let gone = self.secrets.delete(&secret_key(name, &embedded_key(key)));
+            // A connection without this field (SQLite) has no such secret: a missing keyring must not block it.
+            if all.iter().any(|c| c.name == name && c.options.contains_key(key)) {
+                gone?;
+            }
+        }
         all.retain(|c| c.name != name);
         self.write(&all)
     }
@@ -393,6 +397,32 @@ mod tests {
         assert!(!store.resolve(&store.list().unwrap()[0], &fields).unwrap().options.contains_key("password"));
         store.delete("prod", &fields).unwrap();
         assert!(store.list().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A computer without a keyring (no Secret Service on Linux).
+    struct NoKeyring;
+    impl SecretStore for NoKeyring {
+        fn set(&self, _: &str, _: &str) -> Result<()> {
+            Err(StoreError::Keyring("none".into()))
+        }
+        fn get(&self, _: &str) -> Result<Option<String>> {
+            Err(StoreError::Keyring("none".into()))
+        }
+        fn delete(&self, _: &str) -> Result<()> {
+            Err(StoreError::Keyring("none".into()))
+        }
+    }
+
+    #[test]
+    fn without_a_keyring_only_connections_that_may_have_a_password_refuse_deletion() {
+        let dir = std::env::temp_dir().join(format!("datrix-nokeyring-test-{}", std::process::id()));
+        let store = Store::new(dir.join("c.json"), NoKeyring);
+        let cfg = |name: &str, key: &str, v: &str| ConnectionConfig { name: name.into(), driver: "x".into(), options: [(key.to_string(), v.to_string())].into() };
+        store.write(&[cfg("file", "path", ":memory:"), cfg("odbc", "connection_string", "DSN=x;PWD=${DATRIX_SECRET}")]).unwrap();
+        store.delete("file", &[]).unwrap();
+        assert!(store.delete("odbc", &[]).is_err(), "its password would stay behind unnoticed");
+        assert_eq!(store.list().unwrap().into_iter().map(|c| c.name).collect::<Vec<_>>(), ["odbc"]);
         let _ = std::fs::remove_dir_all(dir);
     }
 
