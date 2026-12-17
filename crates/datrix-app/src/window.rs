@@ -155,14 +155,20 @@ impl App {
 
     fn ask_quit(&mut self) -> Task<Msg> {
         let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
-        if pending.is_empty() {
+        let mut text = vec![];
+        if !pending.is_empty() {
+            text.push(format!("{} has uncommitted changes. Quitting rolls them back. Cancel, then use Commit in the toolbar to keep them.", pending.join(", ")));
+        }
+        let unsaved: Vec<String> = self.tabs.iter().filter_map(|t| Some(format!("'{}' ({})", t.title, t.unsaved()?))).collect();
+        if !unsaved.is_empty() {
+            let more = if unsaved.len() > 5 { format!(" and {} more", unsaved.len() - 5) } else { String::new() };
+            text.push(format!("Not saved anywhere, and lost when you quit: {}{more}.", unsaved[..unsaved.len().min(5)].join(", ")));
+        }
+        if text.is_empty() {
             return self.update(Msg::Window(WindowMsg::CloseNow));
         }
-        self.update(Msg::Menu(MenuMsg::Ask(
-            format!("{} has uncommitted changes. Quitting rolls them back. Cancel, then use Commit in the toolbar to keep them.", pending.join(", ")),
-            "Roll back and quit",
-            Box::new(Msg::Window(WindowMsg::CloseNow)),
-        )))
+        let ok = if pending.is_empty() { "Quit" } else { "Roll back and quit" };
+        self.update(Msg::Menu(MenuMsg::Ask(text.join("\n\n"), ok, Box::new(Msg::Window(WindowMsg::CloseNow)))))
     }
 
     /// ...and whether it is maximized.

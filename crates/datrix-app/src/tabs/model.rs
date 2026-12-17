@@ -3,10 +3,10 @@
 use crate::results::edits::Staged;
 use crate::results::{TableView, grid};
 use datrix_application::commands::import_csv;
-use datrix_core::{ResultSet, TableRef, Value};
-use iced::widget::text_editor;
+use datrix_core::{Connection, ResultSet, TableRef, Value};
+use iced::widget::text_editor::{self, Action, Cursor, Edit, Position};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
@@ -31,11 +31,55 @@ pub(crate) struct Browse {
     pub(crate) keyed: bool,
 }
 
+/// A text of the SQL editor and where its caret was.
+type Step = (String, Position);
+
+/// What Ctrl+Z and Ctrl+Y go through; iced's editor keeps no history of its own.
+#[derive(Default)]
+pub(crate) struct Undo {
+    back: Vec<Step>,
+    forward: Vec<Step>,
+    /// The kind of edit a further one like it joins, so that a typed word is one step.
+    run: Option<char>,
+}
+
+impl Undo {
+    pub(crate) fn can(&self, redo: bool) -> bool {
+        !if redo { &self.forward } else { &self.back }.is_empty()
+    }
+
+    /// Drops the last step: its edit was taken back by other means.
+    pub(crate) fn forget(&mut self) {
+        self.back.pop();
+        self.run = None;
+    }
+
+    fn push(&mut self, step: Step) {
+        self.forward.clear();
+        self.back.push(step);
+        // shortcut: every step holds the whole text, so long scripts get fewer steps; store the changes if that is too few.
+        while self.back.len() > 200 || (self.back.len() > 1 && self.back.iter().map(|s| s.0.len()).sum::<usize>() > 32 << 20) {
+            self.back.remove(0);
+        }
+    }
+}
+
+/// The character an action types. An input method hands over ordinary letters one by one as pasted text.
+pub(crate) fn typed_char(a: &Action) -> Option<char> {
+    match a {
+        Action::Edit(Edit::Insert(c)) => Some(*c),
+        Action::Edit(Edit::Paste(s)) if s.chars().count() == 1 => s.chars().next(),
+        _ => None,
+    }
+}
+
 pub(crate) struct Tab {
     pub(crate) id: u64,
     pub(crate) title: String,
+    /// The connection it was made on, for good. It need not be open; None: it was deleted, or there never was one.
     pub(crate) session: Option<String>,
     pub(crate) editor: text_editor::Content,
+    pub(crate) undo: Undo,
     pub(crate) result: Option<Result<Arc<ResultSet>, String>>,
     pub(crate) widths: Vec<f32>,
     pub(crate) scroll_y: f32,
@@ -62,6 +106,8 @@ pub(crate) struct Tab {
     pub(crate) user_run: Option<(String, Instant)>,
     /// Set by Cancel; the worker checks it between batches.
     pub(crate) stop: Option<Arc<AtomicBool>>,
+    /// The connection the last run went to: the one open under the same name may be a newer one.
+    pub(crate) ran_on: Weak<Mutex<Box<dyn Connection>>>,
     /// Stop closed the connection while the user's transaction was open on it.
     pub(crate) lost_tx: bool,
     /// How far the SQL editor is scrolled, in px.
@@ -108,6 +154,58 @@ pub(crate) struct Tab {
 }
 
 impl Tab {
+    /// What is lost when the tab closes, if anything.
+    pub(crate) fn unsaved(&self) -> Option<&'static str> {
+        let sql = self.typed && !self.editor.text().trim().is_empty();
+        let cells = !self.pending.is_empty() || self.editing.is_some_and(|(r, c)| self.edit != self.current(r, c));
+        match (sql, cells) {
+            (true, true) => Some("typed SQL and cell edits"),
+            (true, false) => Some("typed SQL"),
+            (false, true) => Some("cell edits"),
+            (false, false) => None,
+        }
+    }
+
+    /// Every action of the user on the SQL text goes through here, so that it can be undone.
+    pub(crate) fn perform(&mut self, a: Action) {
+        if !a.is_edit() {
+            if !matches!(a, Action::Scroll { .. }) {
+                self.undo.run = None;
+            }
+            return self.editor.perform(a);
+        }
+        self.typed = true;
+        let typed = typed_char(&a);
+        let run = match &a {
+            _ if typed.is_some() => Some('i'),
+            Action::Edit(Edit::Backspace) => Some('b'),
+            Action::Edit(Edit::Delete) => Some('d'),
+            _ => None,
+        };
+        let joins = run.is_some() && run == self.undo.run && !typed.is_some_and(char::is_whitespace);
+        let before = (!joins).then(|| {
+            // Undo puts the caret at the end of what was selected.
+            let cur = self.editor.cursor();
+            let end = cur.selection.filter(|s| (s.line, s.column) > (cur.position.line, cur.position.column)).unwrap_or(cur.position);
+            (self.editor.text(), end)
+        });
+        self.editor.perform(a);
+        self.undo.run = run;
+        if let Some(b) = before.filter(|b| b.0 != self.editor.text()) {
+            self.undo.push(b);
+        }
+    }
+
+    pub(crate) fn undo_step(&mut self, redo: bool) {
+        let u = &mut self.undo;
+        let (from, to) = if redo { (&mut u.forward, &mut u.back) } else { (&mut u.back, &mut u.forward) };
+        let Some((text, position)) = from.pop() else { return };
+        to.push((self.editor.text(), self.editor.cursor().position));
+        u.run = None;
+        self.editor = text_editor::Content::with_text(&text);
+        self.editor.move_to(Cursor { position, selection: None });
+    }
+
     /// A table tab on its Structure page: columns instead of rows, so the row actions do not apply.
     pub(crate) fn shows_structure(&self) -> bool {
         self.table.is_some() && self.view == TableView::Structure

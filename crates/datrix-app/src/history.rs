@@ -183,6 +183,7 @@ impl App {
             Some(Click { index, entry, before: Some((id, editor, typed)), .. }) if index == i => {
                 if let Some(t) = self.tab(id) {
                     (t.editor, t.typed) = (editor, typed);
+                    t.undo.forget(); // the first click's insert
                 }
                 return self.history_tab(entry);
             }
@@ -204,27 +205,29 @@ impl App {
         let id = self.active;
         let sql = self.lang(self.active_tab().session.as_deref()) == "SQL";
         if let Some(t) = self.tab(id) {
-            // Behind selected text, not in its place: the editor has no undo.
+            // Behind selected text, not in its place.
             if t.editor.cursor().selection.is_some() {
-                t.editor.perform(Action::Move(Motion::Right)); // only lets go of the selection, at its end
+                t.perform(Action::Move(Motion::Right)); // only lets go of the selection, at its end
             }
             let end = t.editor.cursor().position;
             let text = t.editor.text();
             let (before, after) = text.split_at(sqlsplit::offset(&text, end.line, end.column));
-            t.editor.perform(Action::Edit(Edit::Paste(Arc::new(between(before, after, &e.sql, sql)))));
-            t.typed = true;
+            t.perform(Action::Edit(Edit::Paste(Arc::new(between(before, after, &e.sql, sql)))));
         }
         iced::widget::operation::focus(EDITOR_ID)
     }
 
-    /// Opens a statement in a new tab, on the connection it ran on. If that is not open the user picks one: it must not
+    /// Opens a statement in a new tab, on the connection it ran on. If that was deleted the user picks one: it must not
     /// run on another database unnoticed.
     fn history_tab(&mut self, e: HistoryEntry) -> Task<Msg> {
         let open = self.session(&e.conn).is_some();
-        if !open {
-            self.status = format!("This ran on {}, which is not open. Click a connection in the sidebar to run it there", e.conn);
+        let known = open || self.saved_of(&e.conn).is_some();
+        if !known {
+            self.status = format!("This ran on {}, which is gone. Click a connection in the sidebar to run it there", e.conn);
+        } else if !open {
+            self.status = format!("This ran on {}, which is not open. Connect to run it", e.conn);
         }
-        self.add_tab(format!("Query {}", self.tabs.len() + 1), &e.sql, open.then_some(e.conn));
+        self.add_tab(format!("Query {}", self.tabs.len() + 1), &e.sql, known.then_some(e.conn));
         iced::widget::operation::focus(EDITOR_ID)
     }
 

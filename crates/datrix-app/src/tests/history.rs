@@ -194,7 +194,7 @@ fn a_statement_belongs_to_the_connection_it_started_on() {
     let running = k.app.update(Msg::Editor(EditorMsg::Run));
     let id = k.app.active;
     send(&mut k.app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into())));
-    assert_eq!(k.app.tab(id).unwrap().session, None);
+    assert_eq!(k.app.tab(id).unwrap().session.as_deref(), Some("m"));
     k.app.tab(id).unwrap().session = Some("staging".into());
     super::finish(&mut k.app, running);
     let all = k.history();
@@ -229,6 +229,11 @@ fn a_statement_never_moves_to_another_database_unasked() {
     click(&mut k.app, 1);
     assert_eq!((k.text(), k.app.active_tab().session.as_deref()), ("SELECT 1".to_string(), None));
     assert!(k.app.status.contains("prod"), "{}", k.app.status);
+    // A connection that only is not open gets its tab.
+    k.app.saved.push(datrix_core::ConnectionConfig { name: "prod".into(), driver: "sqlite".into(), options: Default::default() });
+    click(&mut k.app, 1);
+    click(&mut k.app, 1);
+    assert_eq!((k.text(), k.app.active_tab().session.as_deref()), ("SELECT 1".to_string(), Some("prod")));
 }
 
 #[test]

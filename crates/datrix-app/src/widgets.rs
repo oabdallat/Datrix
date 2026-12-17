@@ -112,7 +112,7 @@ pub(crate) fn dialog<'a>(head: impl Into<El<'a>>, sub: Option<El<'a>>, body: imp
         card = card.push(container(s).padding([0, 16]).width(Fill).height(34)).push(th::hline());
     }
     let card = container(card.push(scroll).push(th::hline()).push(foot)).id(DIALOG_ID).width(Fill).max_width(width).style(th::dialog);
-    mouse_area(container(card).center(Fill).padding(24).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).into()
+    mouse_area(container(card).center(Fill).padding(24).style(th::scrim)).on_press(Msg::Noop).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
 }
 
 /// Dialog title: "New connection" 13/600 plus a muted step note.

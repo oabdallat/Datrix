@@ -34,19 +34,68 @@ fn type_text(app: &mut App, s: &str) {
 fn a_script_stays_on_its_connection() {
     let mut app = editor("DROP TABLE t");
     also_connected(&mut app, "other");
-    let script = app.active;
     send(&mut app, Msg::Sessions(SessionsMsg::Connect("other".into())));
     assert_eq!(app.active_tab().session.as_deref(), Some("m"));
     assert!(app.status.contains("other"), "{}", app.status);
-    // A new tab takes the connection that was clicked, and follows the next click while it is empty.
+    // A new tab takes the connection that was clicked, and is as loyal to it, even while it is empty.
     send(&mut app, Msg::Tabs(TabsMsg::NewTab));
     assert_eq!(app.active_tab().session.as_deref(), Some("other"));
     send(&mut app, Msg::Sessions(SessionsMsg::Connect("m".into())));
-    assert_eq!(app.active_tab().session.as_deref(), Some("m"));
-    // Moving a script is something the user does in the tab itself.
-    send(&mut app, Msg::Tabs(TabsMsg::SelectTab(script)));
-    send(&mut app, Msg::Tabs(TabsMsg::UseSession("other".into())));
     assert_eq!(app.active_tab().session.as_deref(), Some("other"));
+    // With every tab closed there is nothing to be loyal to.
+    let ids = app.tabs.iter().map(|t| t.id).collect();
+    send(&mut app, Msg::Tabs(TabsMsg::CloseTabsNow(ids)));
+    send(&mut app, Msg::Sessions(SessionsMsg::Connect("m".into())));
+    send(&mut app, Msg::Tabs(TabsMsg::NewTab));
+    assert_eq!(app.active_tab().session.as_deref(), Some("m"));
+}
+
+#[test]
+fn a_tab_waits_for_its_connection_to_come_back() {
+    let mut app = editor("SELECT a FROM t");
+    let tab = app.active;
+    also_connected(&mut app, "other");
+    send(&mut app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into())));
+    assert!(!app.can_new_query());
+    send(&mut app, Msg::Sessions(SessionsMsg::Connect("other".into())));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert!(matches!(&app.active_tab().result, Some(Err(e)) if e.starts_with("Not connected to m")));
+    super::Window::open().frames(&mut app, 0.0, vec![]); // with its Connect button
+    also_connected(&mut app, "m");
+    app.sessions[1].conn.lock().unwrap().execute("CREATE TABLE t(a INT)", 1).unwrap();
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert!(matches!(&app.active_tab().result, Some(Ok(_))), "{}", app.status);
+    assert_eq!((app.active, app.active_tab().session.as_deref()), (tab, Some("m")));
+}
+
+#[test]
+fn a_run_on_a_closed_connection_leaves_the_new_one_alone() {
+    let mut app = editor("SELECT 1; SELECT 2");
+    let running = app.update(Msg::Editor(EditorMsg::RunScript));
+    let old = app.active;
+    send(&mut app, Msg::Sessions(SessionsMsg::DisconnectNow("m".into())));
+    assert!(app.status.contains("script"), "{}", app.status);
+    also_connected(&mut app, "m");
+    let hit = Arc::new(AtomicBool::new(false));
+    let h = hit.clone();
+    app.sessions[0].cancel = Some(Arc::new(move || h.store(true, Ordering::SeqCst)));
+    assert!(!app.refuse_busy("m"), "the old run does not block it");
+    send(&mut app, Msg::Editor(EditorMsg::CancelRun));
+    assert!(!hit.load(Ordering::SeqCst), "Stop is about the old one");
+    super::finish(&mut app, running);
+    assert!(!app.tab(old).unwrap().running && app.tab(old).unwrap().script.is_none());
+}
+
+#[test]
+fn tabs_follow_a_renamed_connection_and_lose_a_deleted_one() {
+    let mut app = editor("SELECT 1");
+    app.add_tab("db".into(), "SELECT 1", Some("m / db".into()));
+    app.add_tab("other".into(), "SELECT 1", Some("my".into()));
+    let names = |app: &App| app.tabs.iter().skip(1).map(|t| t.session.clone().unwrap_or_default()).collect::<Vec<_>>();
+    app.move_tabs("m", Some("n"));
+    assert_eq!(names(&app), ["n", "n / db", "my"]);
+    app.move_tabs("n", None);
+    assert_eq!(names(&app), ["", "", "my"]);
 }
 
 /// A connection that dies when it is cancelled and can be opened again, as every plugin's does. It sleeps on "sleep".
@@ -181,4 +230,21 @@ fn a_statement_stopped_while_it_waits_never_runs() {
     finish(&mut app, waiting);
     run(&mut app, "SELECT a FROM t ORDER BY a");
     assert_eq!(rows(&app), ["1", "2"]);
+}
+
+#[test]
+fn quitting_asks_about_everything_it_would_lose() {
+    let quit = |app: &mut App| {
+        let _ = app.update(Msg::Window(crate::window::WindowMsg::Close)); // without a question it goes on to ask the window, which a test has not
+        app.confirm.take().map(|c| (c.text, c.ok))
+    };
+    let mut app = editor("SELECT 1");
+    assert!(quit(&mut app).is_none(), "nothing typed");
+    type_text(&mut app, "SELECT 2; ");
+    app.tabs[0].pending.insert((0, 0), Some("7".into()));
+    let (text, ok) = quit(&mut app).unwrap();
+    assert!(text.contains("'q' (typed SQL)") && text.contains("'t' (cell edits)") && ok == "Quit", "{text}");
+    app.sessions[0].pending = true;
+    let (text, ok) = quit(&mut app).unwrap();
+    assert!(text.contains("uncommitted") && text.contains("'q' (typed SQL)") && ok == "Roll back and quit", "{text}");
 }

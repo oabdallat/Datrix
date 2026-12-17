@@ -131,19 +131,16 @@ impl App {
         let nested = format!("{name} / ");
         let gone: Vec<String> = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&nested)).map(|s| s.name.clone()).collect();
         self.sessions.retain(|s| !gone.contains(&s.name));
-        for t in &mut self.tabs {
-            if t.session.as_ref().is_some_and(|x| gone.contains(x)) {
-                t.running &= !t.awaits_columns(); // the column list will not come any more
-                t.session = None;
+        self.status = format!("Disconnected from {name}");
+        // The tabs stay with their connection and work again once it is open.
+        for t in self.tabs.iter_mut().filter(|t| t.session.as_ref().is_some_and(|x| gone.contains(x))) {
+            t.running &= !t.awaits_columns(); // the column list will not come any more
+            if t.script.is_some() {
+                t.end_script(); // its other statements must not run on a connection opened later
+                self.status = format!("Disconnected from {name} \u{b7} the script in '{}' ends after its current statement", t.title);
             }
         }
         self.sidebar.shut_conns.remove(&name);
-        for t in &mut self.tabs {
-            if t.session.as_deref() == Some(&name) {
-                t.session = None;
-            }
-        }
-        self.status = format!("Disconnected from {name}");
         Task::none()
     }
 }

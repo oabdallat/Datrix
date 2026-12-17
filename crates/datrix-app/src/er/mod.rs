@@ -7,17 +7,19 @@ use crate::sessions::{blocking, take};
 use crate::sidebar::tree;
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, btn, heading, notice};
+use crate::widgets::{El, btn, heading, notice, tip};
 use datrix_application::queries::schema_snapshot;
 use datrix_core::TableRef;
-use iced::widget::{Column, Space, container, row, scrollable};
-use iced::{Center, Fill, Task};
+use iced::widget::{Column, Space, container, responsive, row, stack};
+use iced::{Center, Fill, Size, Task, Vector};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
 pub(crate) enum ErMsg {
     Show(String),
     Loaded(String, Result<ErBox, String>),
+    /// Move or zoom the diagram; None fits it to the page.
+    Look(Option<diagram::Camera>),
     Close,
 }
 
@@ -33,6 +35,8 @@ impl std::fmt::Debug for ErBox {
 pub(crate) struct ErState {
     pub(crate) session: String,
     pub(crate) data: Option<Result<ErBox, String>>,
+    /// None: all of it, whatever the size of the page.
+    pub(crate) camera: Option<diagram::Camera>,
     pub(crate) cache: iced::widget::canvas::Cache,
 }
 
@@ -44,6 +48,13 @@ impl App {
                 if let Some(e) = self.er.as_mut().filter(|e| e.session == name) {
                     e.cache.clear();
                     e.data = Some(r);
+                }
+                Task::none()
+            }
+            ErMsg::Look(to) => {
+                if let Some(e) = &mut self.er {
+                    e.camera = to;
+                    e.cache.clear();
                 }
                 Task::none()
             }
@@ -60,7 +71,7 @@ impl App {
         let tables: Vec<TableRef> = tree::user_tables(&s.tables, &s.objects).filter(|t| !t.is_view).map(|t| t.name.clone()).collect();
         self.drivers.open = false;
         self.form = None;
-        self.er = Some(ErState { session: name.clone(), data: None, cache: Default::default() });
+        self.er = Some(ErState { session: name.clone(), data: None, camera: None, cache: Default::default() });
         Task::perform(
             blocking(move || {
                 let mut g = take(&conn)?;
@@ -87,29 +98,31 @@ impl App {
                 } else if d.fks.is_empty() {
                     "No foreign keys found (ODBC drivers cannot report them).".to_string()
                 } else {
-                    format!("{} tables, {} relationships. Round end = foreign key column, square end = referenced column.", d.nodes.len(), d.fks.len())
+                    format!("{} tables, {} relationships. Drag to move, wheel to zoom. Round end = foreign key column, square end = referenced column.", d.nodes.len(), d.fks.len())
                 };
                 let mut c = Column::new().spacing(10).push(text(note).size(12).style(th::t_dim));
                 if d.skipped > 0 {
                     c = c.push(text(format!("{} more tables not shown (limit {}).", d.skipped, diagram::MAX_TABLES)).size(12).style(th::t_danger));
                 }
-                let canvas = iced::widget::canvas(diagram::View { er: d, cache: &e.cache })
-                    .width(iced::Length::Fixed(d.size.width))
-                    .height(iced::Length::Fixed(d.size.height));
-                c.push(
-                    container(
-                        scrollable(canvas)
-                            .style(th::scroll)
-                            .direction(scrollable::Direction::Both { vertical: Default::default(), horizontal: Default::default() })
-                            .width(Fill)
-                            .height(Fill),
-                    )
-                    .style(th::panel)
-                    .height(Fill),
-                )
-                .into()
+                let zooming = self.window.mods.command();
+                c.push(container(responsive(move |pane| er_pane(e, d, pane, zooming))).style(th::panel).padding(1).height(Fill)).into()
             }
         };
         container(col.push(body)).style(th::canvas).width(Fill).height(Fill).into()
     }
+}
+
+/// The diagram with its zoom buttons, on a page of this size.
+fn er_pane<'a>(e: &'a ErState, er: &'a diagram::Er, pane: Size, zooming: bool) -> El<'a> {
+    let cam = e.camera.unwrap_or_else(|| er.fit(pane));
+    let look = |to| Some(Msg::Er(ErMsg::Look(to)));
+    let buttons = row![
+        tip(btn("\u{2212}", look(Some(er.zoom(cam, 1.0 / diagram::STEP, Vector::ZERO))), th::ghost), "Zoom out \u{b7} Ctrl+-"),
+        tip(btn(format!("{:.0}%", cam.zoom * 100.0), look(Some(er.zoom(cam, 1.0 / cam.zoom, Vector::ZERO))), th::ghost), "Actual size \u{b7} Ctrl+0"),
+        tip(btn("+", look(Some(er.zoom(cam, diagram::STEP, Vector::ZERO))), th::ghost), "Zoom in \u{b7} Ctrl++"),
+        tip(btn("Fit", look(None), th::ghost), "Show the whole diagram"),
+    ]
+    .align_y(Center);
+    let canvas = iced::widget::canvas(diagram::View { er, cache: &e.cache, cam, zooming }).width(Fill).height(Fill);
+    stack![canvas, container(container(buttons).padding(2).style(th::menu_box)).padding(12).align_right(Fill).align_top(Fill)].into()
 }

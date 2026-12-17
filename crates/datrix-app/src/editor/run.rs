@@ -9,6 +9,7 @@ use datrix_application::queries::fetch_more;
 use datrix_application::read_only;
 use datrix_core::Environment;
 use iced::Task;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
@@ -149,7 +150,8 @@ impl App {
     /// One connection runs one statement at a time. Another would wait unseen and run later, perhaps after the user gave
     /// up on it, so it is refused: true, with the reason in the status bar. (Pages of a table are short: those wait.)
     pub(crate) fn refuse_busy(&mut self, sess: &str) -> bool {
-        let Some(t) = self.tabs.iter().find(|t| t.running && t.table.is_none() && t.session.as_deref() == Some(sess)) else { return false };
+        let Some(conn) = self.session(sess).map(|s| Arc::as_ptr(&s.conn)) else { return false };
+        let Some(t) = self.tabs.iter().find(|t| t.running && t.table.is_none() && std::ptr::addr_eq(t.ran_on.as_ptr(), conn)) else { return false };
         self.status = format!("Not run: '{}' is still running on {sess}. Wait for it or press Stop", t.title);
         true
     }
@@ -166,10 +168,10 @@ impl App {
         if let Some(f) = &t.stop {
             f.store(true, Ordering::Relaxed);
         }
-        let sess = t.session.clone();
+        let ran_on = t.ran_on.clone();
         // Stops a statement that is still thinking (no rows yet). Not on a thread of its own: it only ends the plugin's
         // process, and one that came late would hit the next statement.
-        if let Some(s) = self.sessions.iter_mut().find(|s| Some(&s.name) == sess.as_ref())
+        if let Some(s) = self.sessions.iter_mut().find(|s| std::ptr::addr_eq(Arc::as_ptr(&s.conn), ran_on.as_ptr()))
             && let Some(c) = s.cancel.clone()
         {
             c();

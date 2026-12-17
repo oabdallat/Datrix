@@ -7,6 +7,7 @@ use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::El;
 use iced::keyboard::key::Named;
+use iced::widget::text_editor::{Binding, Motion};
 use iced::widget::{Column, Space, column, container, mouse_area, row, text_editor};
 use iced::{Fill, Padding, keyboard};
 
@@ -68,6 +69,7 @@ impl App {
             Space::new().into()
         };
         let listing = self.hints_open();
+        let selected = tab.editor.selection().is_some();
         let editor = text_editor(&tab.editor)
             .id(EDITOR_ID)
             .on_action(|v| Msg::Editor(EditorMsg::Edit(v)))
@@ -78,11 +80,20 @@ impl App {
             .style(th::editor)
             .highlight("sql", if self.settings.dark { iced::highlighter::Theme::Base16Ocean } else { iced::highlighter::Theme::InspiredGitHub })
             .key_binding(move |kp| match kp.key.as_ref() {
-                keyboard::Key::Named(Named::Enter) if kp.modifiers.command() => Some(text_editor::Binding::Custom(Msg::Editor(EditorMsg::Run))),
-                keyboard::Key::Character(c) if kp.modifiers.alt() && c == "x" => Some(text_editor::Binding::Custom(Msg::Editor(EditorMsg::RunScript))),
-                keyboard::Key::Named(Named::Space) | keyboard::Key::Character(" ") if focused(&kp) && kp.modifiers.control() => Some(text_editor::Binding::Custom(Msg::Editor(EditorMsg::Suggest))),
-                keyboard::Key::Named(k) if focused(&kp) && kp.modifiers.is_empty() && hint_key(k, listing).is_some() => hint_key(k, listing).map(text_editor::Binding::Custom),
-                _ => text_editor::Binding::from_key_press(kp),
+                keyboard::Key::Named(Named::Enter) if kp.modifiers.command() => Some(Binding::Custom(Msg::Editor(EditorMsg::Run))),
+                keyboard::Key::Character(c) if kp.modifiers.alt() && c == "x" => Some(Binding::Custom(Msg::Editor(EditorMsg::RunScript))),
+                keyboard::Key::Named(Named::Space) | keyboard::Key::Character(" ") if focused(&kp) && kp.modifiers.control() => Some(Binding::Custom(Msg::Editor(EditorMsg::Suggest))),
+                keyboard::Key::Named(k) if focused(&kp) && kp.modifiers.is_empty() && hint_key(k, listing).is_some() => hint_key(k, listing).map(Binding::Custom),
+                // Ctrl (Option on a Mac) deletes the word beside the caret.
+                keyboard::Key::Named(k @ (Named::Backspace | Named::Delete)) if focused(&kp) && kp.modifiers.jump() && !selected => {
+                    let (to, delete) = if k == Named::Backspace { (Motion::WordLeft, Binding::Backspace) } else { (Motion::WordRight, Binding::Delete) };
+                    Some(Binding::Sequence(vec![Binding::Select(to), delete]))
+                }
+                _ => match kp.key.to_latin(kp.physical_key) {
+                    Some('z') if focused(&kp) && kp.modifiers.command() && !kp.modifiers.alt() => Some(Binding::Custom(Msg::Editor(if kp.modifiers.shift() { EditorMsg::Redo } else { EditorMsg::Undo }))),
+                    Some('y') if focused(&kp) && kp.modifiers.command() && !kp.modifiers.alt() => Some(Binding::Custom(Msg::Editor(EditorMsg::Redo))),
+                    _ => Binding::from_key_press(kp),
+                },
             })
             .height(Fill);
         let stack = iced::widget::stack![row![nums, self.watch_caret(tab, editor)], hl];

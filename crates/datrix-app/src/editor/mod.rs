@@ -8,10 +8,12 @@ pub(crate) mod view;
 
 use crate::app::{App, Msg};
 use crate::editor::stream::StreamEvent;
+use crate::menu::{MenuMsg, Target};
 use crate::platform::cursor_now;
 use datrix_core::{ColumnInfo, TableRef};
-use iced::widget::text_editor;
+use iced::widget::text_editor::{self, Action, Edit};
 use iced::{Point, Task};
+use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -20,6 +22,14 @@ pub(crate) enum EditorMsg {
     /// Runs a statement the user confirmed (FLUSHALL...): (tab, statement).
     RunConfirmed(u64, String),
     Edit(text_editor::Action),
+    Undo,
+    Redo,
+    Cut,
+    /// Read the clipboard, then [`EditorMsg::PasteText`].
+    Paste,
+    PasteText(Option<String>),
+    /// Right click at this place of the text: opens the menu.
+    RightClick(Point),
     Run,
     RunScript,
     RunScriptConfirmed,
@@ -73,6 +83,30 @@ impl App {
                 self.update(Msg::Editor(EditorMsg::RunScript))
             }
             EditorMsg::Edit(a) => self.edit_sql(a),
+            EditorMsg::Undo | EditorMsg::Redo => {
+                self.editor.hints = None;
+                let id = self.active;
+                if let Some(t) = self.tab(id) {
+                    t.undo_step(matches!(msg, EditorMsg::Redo));
+                }
+                Task::none()
+            }
+            EditorMsg::Cut => match self.active_tab().editor.selection() {
+                Some(s) => Task::batch([iced::clipboard::write(s), self.edit_sql(Action::Edit(Edit::Delete))]),
+                None => Task::none(),
+            },
+            EditorMsg::Paste => iced::clipboard::read().map(|v| Msg::Editor(EditorMsg::PasteText(v))),
+            EditorMsg::PasteText(Some(s)) => self.edit_sql(Action::Edit(Edit::Paste(Arc::new(s)))),
+            EditorMsg::PasteText(None) => Task::none(),
+            EditorMsg::RightClick(p) => {
+                // The menu is about the selection if there is one, otherwise about the place clicked.
+                if self.active_tab().editor.selection().is_none() {
+                    let _ = self.edit_sql(Action::Click(p));
+                }
+                self.editor.hints = None;
+                let open = self.update(Msg::Menu(MenuMsg::Open(Target::Editor)));
+                Task::batch([open, iced::widget::operation::focus(view::EDITOR_ID)])
+            }
             EditorMsg::Run => self.run(false),
             EditorMsg::Explain => self.run(true),
             EditorMsg::RunScript => self.run_script(),

@@ -4,13 +4,14 @@ use crate::app::{App, Msg};
 use crate::editor::sqlsplit;
 use crate::editor::stream::MAX_ROWS;
 use crate::results::{ResultsMsg, grid};
-use crate::sessions::{SessionsMsg, blocking, take, with_conn};
+use crate::sessions::{SessionsMsg, blocking, not_connected, take, with_conn};
 use crate::tabs::model::{Browse, Load};
 use datrix_application::queries::data_tools::Op;
 use datrix_application::queries::{browse_table, data_tools};
 use datrix_core::{ResultSet, TableRef, Value};
 use iced::Task;
 use iced::widget::{scrollable, text_editor};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 impl App {
@@ -155,7 +156,7 @@ impl App {
         let Some(t) = self.tabs.iter().find(|t| t.id == id) else { return Task::none() };
         let Some(table) = t.table.clone() else { return Task::none() };
         let Some((sess, s)) = t.session.clone().and_then(|n| self.session(&n).map(|s| (n, s))) else {
-            self.status = "Not connected. Click a connection in the sidebar first.".into();
+            self.status = not_connected(t.session.as_deref());
             return Task::none();
         };
         if s.cols.contains_key(&table) {
@@ -168,6 +169,7 @@ impl App {
             }
             t.run += 1;
             t.running = true;
+            t.ran_on = Arc::downgrade(&conn);
             if !keep {
                 t.result = None;
             }
@@ -206,6 +208,7 @@ impl App {
                 t.editing = None;
             } else {
                 t.editor = text_editor::Content::with_text(&shown);
+                t.undo = Default::default();
             }
             if have.is_none() {
                 t.anchor = None;

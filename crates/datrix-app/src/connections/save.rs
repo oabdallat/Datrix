@@ -106,7 +106,8 @@ impl App {
                 }
                 if let Some(o) = original.filter(|o| *o != cfg.name) {
                     self.sidebar.layout.rename_conn(&o, &cfg.name);
-                    let _ = self.update(Msg::Sessions(SessionsMsg::DisconnectNow(o)));
+                    let _ = self.update(Msg::Sessions(SessionsMsg::DisconnectNow(o.clone())));
+                    self.move_tabs(&o, Some(&cfg.name));
                 }
                 if let Some(f) = self.form.take() {
                     self.sidebar.layout.place(&cfg.name, &f.folder);

@@ -3,7 +3,7 @@
 use crate::app::{App, Msg};
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::results::grid;
-use crate::sessions::take_in_tx;
+use crate::sessions::{not_connected, take_in_tx};
 use crate::tabs::model::Load;
 use datrix_application::queries::fetch_more;
 use datrix_core::{Batch, ResultSet, StreamEnd};
@@ -196,14 +196,20 @@ impl App {
     /// (kept for paging); `load` says where the rows go.
     pub(crate) fn start_stream(&mut self, tab_id: u64, shown_sql: String, run_sql: String, load: Load, asked: usize) -> Task<Msg> {
         let sql = run_sql;
-        let Some(sess) = self.tab(tab_id).and_then(|t| t.session.clone()) else {
+        let sess = self.tab(tab_id).and_then(|t| t.session.clone());
+        let Some((sess, conn)) = sess.as_deref().and_then(|n| self.session(n)).map(|s| (s.name.clone(), s.conn.clone())) else {
+            self.status = not_connected(sess.as_deref());
+            let why = self.status.clone();
             if let Some(t) = self.tab(tab_id) {
                 t.running = false;
-                t.result = Some(Err("Not connected. Click a connection in the sidebar first.".into()));
+                t.end_script();
+                // More rows for the ones on screen: those stay.
+                if matches!(load, Load::Fresh) {
+                    t.result = Some(Err(why));
+                }
             }
             return Task::none();
         };
-        let Some(conn) = self.session(&sess).map(|s| s.conn.clone()) else { return Task::none() };
         // Manual commit: open the transaction before the first statement after a Commit / Rollback.
         // Not for rows read because the user scrolled: that must not leave a transaction open behind their back.
         let scrolled = self.tab(tab_id).is_some_and(|t| t.table.is_some()) && matches!(load, Load::Append(_) | Load::Replace { keep_selection: true, .. });
@@ -226,6 +232,7 @@ impl App {
             t.hold = false;
             t.sql = shown_sql;
             t.stop = Some(stop.clone());
+            t.ran_on = Arc::downgrade(&conn);
         }
         // Rows travel worker -> UI in batches over a small bounded channel: a slow UI slows the
         // driver down instead of buffering the whole result.

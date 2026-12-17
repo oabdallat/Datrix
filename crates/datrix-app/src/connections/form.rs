@@ -68,7 +68,9 @@ impl App {
         self.saved.retain(|c| c.name != name);
         self.sidebar.layout.forget_conn(&name);
         self.save_layout();
-        self.update(Msg::Sessions(SessionsMsg::DisconnectNow(name)))
+        let t = self.update(Msg::Sessions(SessionsMsg::DisconnectNow(name.clone())));
+        self.move_tabs(&name, None);
+        t
     }
 
     pub(super) fn form_field(&mut self, k: String, v: String) -> Task<Msg> {

@@ -180,3 +180,31 @@ fn the_sidebar_width_is_remembered() {
     t.send(Msg::Window(WindowMsg::GlobalUp));
     assert_eq!(App::with_store(Ok(Saving::store(&t.dir))).sidebar.width, 333.0);
 }
+
+#[test]
+fn the_diagram_is_dragged_and_zoomed() {
+    use iced::mouse::{Button, Event as M, ScrollDelta};
+    use iced::{Event, Point, Vector};
+    let mut app = browsing(&["CREATE TABLE t(a INTEGER PRIMARY KEY)"], "t");
+    let table = datrix_core::TableInfo { name: "t".into(), is_view: false };
+    app.sessions[0].tables = vec![table];
+    send(&mut app, Msg::Er(ErMsg::Show("m".into())));
+    let camera = |app: &App| app.er.as_ref().unwrap().camera;
+    let mut w = Window::open();
+    w.mouse = Point::new(700.0, 400.0);
+    w.run(&mut app, vec![Event::Mouse(M::CursorMoved { position: w.mouse })], vec![]);
+    assert_eq!(camera(&app), None, "only passing over it");
+    w.run(&mut app, vec![Event::Mouse(M::WheelScrolled { delta: ScrollDelta::Lines { x: 0.0, y: 1.0 } })], vec![]);
+    let near = camera(&app).unwrap();
+    assert!((near.zoom - 1.2).abs() < 0.001, "one step: {}", near.zoom);
+    w.run(&mut app, vec![Event::Mouse(M::ButtonPressed(Button::Left))], vec![]);
+    w.mouse -= Vector::new(30.0, 0.0);
+    // Two moves in one frame.
+    w.run(&mut app, vec![Event::Mouse(M::CursorMoved { position: w.mouse + Vector::new(20.0, 0.0) }), Event::Mouse(M::CursorMoved { position: w.mouse })], vec![]);
+    let moved = camera(&app).unwrap();
+    assert!((moved.center.x - near.center.x - 30.0 / near.zoom).abs() < 0.01);
+    w.run(&mut app, vec![Event::Mouse(M::ButtonReleased(Button::Left))], vec![]);
+    w.mouse -= Vector::new(30.0, 0.0);
+    w.run(&mut app, vec![Event::Mouse(M::CursorMoved { position: w.mouse })], vec![]);
+    assert_eq!(camera(&app), Some(moved), "let go");
+}
