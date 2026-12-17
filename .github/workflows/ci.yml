@@ -1,12 +1,10 @@
 name: ci
 
-# Private repo: minutes are billed (Windows x2, macOS x10). Pull requests and pushes to main run on Linux only;
-# Windows + macOS run by hand (Actions > ci > Run workflow); release.yml builds for them but runs no tests.
+# Private repo: minutes are billed (Windows x2, macOS x10). Runs once, on the merge to main, on Linux only.
+# Other branches, Windows and macOS run by hand (Actions > ci > Run workflow); release.yml builds for them but runs no tests.
 on:
   push:
     branches: [main]
-    paths-ignore: ["**.md", "docs/**"]
-  pull_request:
     paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
 
