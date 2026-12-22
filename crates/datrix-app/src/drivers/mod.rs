@@ -1,7 +1,7 @@
 //! Drivers & plugins: what is installed, what the catalog offers, and which fields a driver needs.
 
 pub(crate) mod install;
-mod trust;
+pub(crate) mod trust;
 mod view;
 
 use crate::app::{App, Msg};

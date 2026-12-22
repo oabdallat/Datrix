@@ -43,7 +43,7 @@ Support crate: `datrix-contract` holds the driver contract suite and the layer-r
 ## Inside datrix-app
 
 One module per feature: `connections`, `drivers`, `sessions`, `sidebar`, `tabs`, `editor`, `results`, `menu`, `er`,
-`history`, `settings`, `objects`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
+`history`, `settings`, `updates`, `objects`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
 also have a `State`. `app.rs` ties them together: `App` holds the states, `Msg` wraps the feature messages
 (`Msg::Editor(EditorMsg::Run)`), `update` passes each to its feature. `shell.rs` and `workspace.rs` lay out the window,
 `widgets.rs`, `theme.rs` and `icons.rs` are shared, `platform.rs` holds what only one operating system needs.
@@ -171,5 +171,13 @@ Only SQLite ships in the binary. Every other driver is a signed plugin from the 
 shows an install prompt (name, version, "signed catalog + pinned hash, separate process") instead of
 the fields. After `plugins::install` the registry reloads and the form fills in (defaults, and the
 saved password for an existing connection). Connecting to a saved connection whose driver is missing
-opens the same prompt and connects as soon as the install finishes. Nothing is downloaded without
+opens the same prompt and connects as soon as the install finishes. No driver is downloaded without
 the user pressing **Install driver**.
+
+## App updates
+
+`datrix-plugins/src/update.rs` finds a newer version in the same signed catalog (`Catalog.app`), read at startup unless
+that is turned off, and installs it when the user presses **Update**. `Install::detect` tells how this copy was installed
+and so what is replaced; a copy of a package manager only gets a link to the release page. The restart goes through the
+question that quitting asks, and the new version is started last (`App::start_new_version`). The table per package is in
+docs/RELEASING.md.

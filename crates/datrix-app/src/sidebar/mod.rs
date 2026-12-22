@@ -83,8 +83,9 @@ impl State {
             hover: None,
             drag: None,
             picked: None,
+            // Folders start folded on launch.
+            collapsed: layout.folders.clone(),
             layout,
-            collapsed: BTreeSet::new(),
             folder_edit: None,
             shut_conns: BTreeSet::new(),
             show_system: false,
@@ -199,8 +200,17 @@ impl App {
         }
         self.sidebar.layout.place(name, dest);
         self.status = format!("Moved {name} to {}", place_label(dest));
-        self.sidebar.collapsed.remove(dest);
+        self.reveal_folder(dest);
         self.save_layout();
+    }
+
+    /// Unfolds `folder` and every folder around it, so that what was just put there shows.
+    pub(crate) fn reveal_folder(&mut self, folder: &str) {
+        let mut path = folder;
+        while !path.is_empty() {
+            self.sidebar.collapsed.remove(path);
+            path = path.rsplit_once('/').map_or("", |(p, _)| p);
+        }
     }
 
     /// Finishes a sidebar drag: `key` is the dragged row, `over` the row under the cursor.

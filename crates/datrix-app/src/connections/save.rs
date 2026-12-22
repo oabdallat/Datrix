@@ -114,6 +114,7 @@ impl App {
                 }
                 if let Some(f) = self.form.take() {
                     self.sidebar.layout.place(&cfg.name, &f.folder);
+                    self.reveal_folder(&f.folder);
                 }
                 self.save_layout();
                 self.status = format!("Saved {}{closed}", cfg.name);

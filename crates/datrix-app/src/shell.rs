@@ -83,6 +83,7 @@ impl App {
         }
         t = t
             .push(Space::new().width(Fill))
+            .push(self.update_button(narrow))
             .push(small(Ico::Plugins, "Drivers & plugins", Msg::Drivers(DriversMsg::Show), false))
             .push(small(Ico::Sliders, "Settings", Msg::Settings(SettingsMsg::Show), false));
         column![container(t).height(36).padding([0, 10]).width(Fill).align_y(Center).style(th::chrome), th::hline()].into()

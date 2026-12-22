@@ -20,17 +20,23 @@ mod tabs;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod updates;
 mod widgets;
 mod window;
 mod workspace;
 
-use crate::app::{App, Msg};
+use crate::app::App;
 use crate::connections::providers;
-use crate::settings::{SettingsMsg, ui_scale};
+use crate::settings::ui_scale;
 use datrix_store::Store;
 use iced::{Point, Size};
 
 pub(crate) fn main() -> iced::Result {
+    // An update is started with this once before it replaces the installed version (datrix_plugins::update).
+    if std::env::args_os().nth(1).is_some_and(|a| a == "--version") {
+        println!("Datrix {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     // iced asks wgpu for the high-performance GPU, which wakes a laptop's discrete GPU (battery) and makes
     // the NVIDIA overlay treat Datrix as a game. A database client draws fine on the integrated one;
     // `WGPU_POWER_PREF=high` still picks the discrete GPU.
@@ -38,11 +44,17 @@ pub(crate) fn main() -> iced::Result {
         // SAFETY: first thing in main, before any other thread exists.
         unsafe { std::env::set_var("WGPU_POWER_PREF", "low") };
     }
+    // Inherited by the new version when this one updates itself.
+    if datrix_plugins::update::runs_unpacked() {
+        // SAFETY: as above.
+        unsafe { std::env::set_var("APPIMAGE_EXTRACT_AND_RUN", "1") };
+    }
     // Logs go to stderr; `DATRIX_LOG=debug` (or `datrix_application=debug`) turns them up.
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("DATRIX_LOG").unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
+    datrix_plugins::update::mark_running();
     // The installed ODBC drivers decide which variants the connection form shows: read them off the UI thread.
     std::thread::spawn(providers::odbc_drivers);
     // Reopen where the window was last closed, like any desktop app (Windows leaves this to the app).
@@ -62,7 +74,7 @@ pub(crate) fn main() -> iced::Result {
         // The OS default spot can push the status bar under the taskbar.
         None => (Size::new(1180.0, 720.0), iced::window::Position::Centered, false),
     };
-    let mut app = iced::application(|| (App::new(), iced::system::theme().map(|v| Msg::Settings(SettingsMsg::SystemTheme(v)))), App::update, App::view)
+    let mut app = iced::application(App::start, App::update, App::view)
         .title(App::title)
         .theme(|a: &App| theme::theme(a.settings.accent, a.settings.dark))
         .subscription(App::subscription)

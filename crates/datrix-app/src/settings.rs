@@ -19,6 +19,7 @@ pub(crate) enum SettingsMsg {
     SetMode(ThemeMode),
     SystemTheme(iced::theme::Mode),
     KeepHistory(bool),
+    CheckUpdates(bool),
     Show,
     Close,
 }
@@ -66,6 +67,8 @@ pub(crate) struct State {
     pub(crate) scale: f32,
     /// Keep the statements that are run.
     pub(crate) history: bool,
+    /// Look for a new version at startup.
+    pub(crate) updates: bool,
 }
 
 impl App {
@@ -93,7 +96,14 @@ impl App {
                 Task::none()
             }
             SettingsMsg::KeepHistory(on) => {
+                self.sync_history(); // this saves the other switch too
                 self.settings.history = on;
+                self.write_ui();
+                Task::none()
+            }
+            SettingsMsg::CheckUpdates(on) => {
+                self.sync_history();
+                self.settings.updates = on;
                 self.write_ui();
                 Task::none()
             }
@@ -174,6 +184,7 @@ impl App {
             Space::new().height(10),
             section("About"),
             frow("Version", text(env!("CARGO_PKG_VERSION")).size(12).font(th::mono()).style(th::t_dim).into()),
+            frow("Updates", self.update_settings_view()),
         ]
         .spacing(16)
         .padding(24)
@@ -195,11 +206,13 @@ impl App {
         scrim(container(card).center(Fill).padding(16)).on_press(Msg::Noop).on_middle_press(Msg::Noop).on_right_press(Msg::Noop).into()
     }
 
-    /// Another window may have switched the history off: that holds here too, and is not to be overwritten. Never the
-    /// other way round: a file that is damaged or could not be saved says "on".
+    /// Another window may have switched the history or the update check off: that holds here too, and is not to be
+    /// overwritten. Never the other way round: a file that is damaged or could not be saved says "on".
     pub(crate) fn sync_history(&mut self) {
         if let Some(s) = &self.store {
-            self.settings.history &= s.ui_settings().history;
+            let saved = s.ui_settings();
+            self.settings.history &= saved.history;
+            self.settings.updates &= saved.updates;
         }
     }
 
@@ -209,7 +222,7 @@ impl App {
     }
 
     fn write_ui(&mut self) {
-        let s = datrix_store::UiSettings { dark: self.settings.dark, mode: self.settings.mode.key().into(), look: self.settings.accent.key().into(), scale: self.settings.scale, window: self.window.placement, sidebar: Some(self.sidebar.width), history: self.settings.history };
+        let s = datrix_store::UiSettings { dark: self.settings.dark, mode: self.settings.mode.key().into(), look: self.settings.accent.key().into(), scale: self.settings.scale, window: self.window.placement, sidebar: Some(self.sidebar.width), history: self.settings.history, updates: self.settings.updates };
         if let Some(Err(e)) = self.store.as_ref().map(|st| st.save_ui_settings(&s)) {
             self.status = format!("Could not save the settings: {e}");
         }

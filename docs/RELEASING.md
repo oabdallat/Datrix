@@ -10,8 +10,8 @@ user fetches is published to a separate **public** repo, `datrix-releases`, that
 release published by hand in the private repo ──▶ release.yml
    ├─ public-release   creates a DRAFT release `v<Cargo.toml version>` in datrix-releases
    ├─ plugins (Windows, Linux, macOS arm64)   build + `datrix-pack entries`   no key
-   ├─ publish (Linux)                          `datrix-pack sign` + upload      signing key
-   ├─ app (3 OSes)                             build, archive, installer, upload
+   ├─ app (3 OSes)                             build, archive, installer
+   ├─ publish (Linux), after both              `datrix-pack app` + `sign` + upload    signing key
    └─ finalize         every job green ──▶ the draft is published (and becomes "latest")
                                       │
    datrix-releases v0.0.1:  catalog.json, catalog.json.sig, postgres-<platform>-0.0.1[.exe],
@@ -28,6 +28,49 @@ Trust chain (unchanged): catalog signed with ed25519, public key compiled into t
 pins the SHA-256 of its executable, https only, the installer runs the binary once to confirm it is
 the plugin it claims to be. A compromised release host can withhold drivers but cannot ship a binary
 the app will accept without the private key.
+
+## App updates
+
+The same signed catalog lists the app's own packages (`app`: version, platform, kind, SHA-256, size, release page;
+written by `datrix-pack app`). The app reads it at startup (Settings > About turns that off) and offers a newer version
+in the toolbar. One click downloads the package, checks its hash and installs it; another restarts Datrix.
+
+| Installed from | The update |
+|---|---|
+| Windows setup | runs the new setup with `/SILENT` while Datrix closes, then opens Datrix again, also when the setup was declined or cancelled; an "all users" install asks for an administrator |
+| Windows zip, Linux/macOS tar.gz | replaces the executable (Windows keeps the old one as `.old-<n>` until a later start) |
+| macOS `.app` | replaces the whole `Datrix.app` from the `.dmg` |
+| AppImage | replaces the file, under the name the user gave it |
+| `.deb`, `.rpm`, or a folder the user cannot write | only opens the release page: the package manager owns those files |
+
+* Except for the Windows setup, the new version is first run with `--version`; if it does not start, the old one stays.
+* Packages are listed by the address of their own release, so an offer still downloads after a newer release is out.
+* The Windows setup closes every Datrix window, so Restart first asks the user to close the other ones.
+* Versions up to 0.1.1 have no updater: their users install the next version by hand, once.
+* A release is only offered when its version in `Cargo.toml` is higher (semver), so a catalog of an older release
+  served again offers nothing.
+
+## Linux app stores
+
+The `.deb` and `.rpm` carry an AppStream catalog (`packaging/linux/make-catalog.sh`, made from the metainfo file), so KDE
+Discover and Ubuntu's App Center can show an installed Datrix with its page. In App Center, switch the search filter to
+"Debian packages".
+
+* App Center loads the icon from `icons/datrix-512.png` on `main` of `datrix-releases`: never move or rename it.
+* This does not let people find Datrix in a store before they install it. COPR and Fedora's own repositories only take
+  licenses on Fedora's allowed list, and PolyForm Noncommercial is not there. Flathub builds source-available apps from
+  source, which is private here.
+
+### Snap Store
+
+`packaging/linux/make-snap.sh <version> <datrix-app binary> <out dir>` builds the snap (strict confinement, recipe in
+`packaging/linux/snap/`). It is not part of `release.yml` yet. To publish one, with a developer account:
+`snapcraft login`, once `snapcraft register datrix` (the name is permanent), then
+`snapcraft upload --release=stable datrix-<version>-linux-amd64.snap`.
+
+* The keyring and `~/.ssh` stay closed until the user runs `sudo snap connect datrix:password-manager-service` and
+  `sudo snap connect datrix:ssh-keys`.
+* A Snap or Flatpak copy does not look for updates: its store brings them.
 
 ## JDBC drivers
 
@@ -114,11 +157,13 @@ Do these once, in order.
 - [ ] Linux: `chmod +x` the AppImage and run it (needs FUSE, or `--appimage-extract-and-run`).
 - [ ] Debian/Ubuntu: `sudo apt install ./datrix-0.0.1-linux-amd64.deb`, launch from the app menu, `sudo apt remove datrix`.
 - [ ] Fedora: `sudo dnf install ./datrix-0.0.1-linux-x86_64.rpm`, launch Datrix from the app menu (the taskbar shows its icon, not a generic one), `sudo dnf remove datrix`.
+- [ ] Search for Datrix in App Center ("Debian packages") and in Discover: the result, its icon and its page are there.
+- [ ] On a computer with the previous version (setup, `.dmg`, AppImage): the toolbar offers the new one, Update and Restart open it, Settings > About shows its number.
 - [ ] In the installed app: New connection > PostgreSQL > install the driver. This proves the compiled-in key and catalog URL work end to end.
 
 **7. Afterwards**
 - [ ] Note what broke and what you changed in the vault (`plans/roadmap.md`, M5) and tick the items there.
-- [ ] Still open: code signing and notarisation, a checksums file, update check (DTX-078).
+- [ ] Still open: code signing and notarisation, a checksums file.
 
 ## Releasing
 
@@ -134,7 +179,7 @@ inherits it). Nothing is released by pushing a tag. You do it by hand:
    (file names use the Cargo.toml version, not the tag), then builds everything and uploads it to a **draft**
    release `v<version>` in the public `datrix-releases` repo, using the `RELEASES_TOKEN` secret. When every job
    has passed, `finalize` publishes it. The private repo's own release is never used by users.
-   * the driver plugins for Windows, Linux and macOS, plus the signed `catalog.json` / `catalog.json.sig`;
+   * the driver plugins for Windows, Linux and macOS, plus the signed `catalog.json` / `catalog.json.sig`, which also pins the app packages below;
    * the app per OS: a portable archive (`datrix-<version>-<platform>.zip|tar.gz`) **and an installer**,
      built by the scripts in `packaging/`: Windows `datrix-<v>-windows-x64-setup.exe` (Inno Setup, per-user
      by default, Start-menu entry, uninstaller), macOS `datrix-<v>-macos-arm64.dmg` (drag to Applications),
@@ -147,7 +192,8 @@ inherits it). Nothing is released by pushing a tag. You do it by hand:
 4. Installers are **not code-signed yet**: Windows SmartScreen and macOS Gatekeeper will warn (macOS:
    right-click > Open). Signing/notarisation and a checksums file are the remaining M5 items.
 
-Re-running the workflow on the same release is safe (`--clobber`). To build the app locally:
+Re-running the workflow on the same release is safe (`--clobber`): the app packages and the signed catalog are replaced in
+one step, at the end. To build the app locally:
 
 ```
 DATRIX_PUBLISHER_KEY=<public key> DATRIX_CATALOG_URL=https://github.com/<owner>/datrix-releases/releases/latest/download/catalog.json cargo build --release -p datrix-app

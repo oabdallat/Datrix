@@ -7,6 +7,7 @@
 use crate::host::{probe, ProcessDriver};
 use crate::java::JavaDef;
 use crate::jdbc::{self, JdbcDef};
+use crate::update::{self, AppPackage};
 use datrix_core::Registry;
 use datrix_plugin_api::WireField;
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
@@ -43,6 +44,9 @@ pub struct Catalog {
     /// Java runtimes (one per platform) the app may download for the JDBC plugin.
     #[serde(default)]
     pub java: Vec<JavaDef>,
+    /// Packages of the app itself, for its updates.
+    #[serde(default)]
+    pub app: Vec<AppPackage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -181,7 +185,7 @@ pub fn verify_signature(data: &[u8], sig: &[u8], pubkey: &[u8; 32]) -> Result<()
 
 /// Publisher side: merges per-platform entry lists into one catalog (one entry per id+platform,
 /// later lists win) and signs the exact bytes that are written out. Returns `(catalog.json, sig)`.
-pub fn sign_catalog(lists: Vec<Vec<CatalogEntry>>, jdbc: Vec<JdbcDef>, java: Vec<JavaDef>, key: &SigningKey) -> (Vec<u8>, Vec<u8>) {
+pub fn sign_catalog(lists: Vec<Vec<CatalogEntry>>, jdbc: Vec<JdbcDef>, java: Vec<JavaDef>, app: Vec<AppPackage>, key: &SigningKey) -> (Vec<u8>, Vec<u8>) {
     let mut all: Vec<CatalogEntry> = vec![];
     for e in lists.into_iter().flatten() {
         all.retain(|o| !(o.id == e.id && o.platform == e.platform));
@@ -190,7 +194,7 @@ pub fn sign_catalog(lists: Vec<Vec<CatalogEntry>>, jdbc: Vec<JdbcDef>, java: Vec
     all.sort_by(|a, b| (&a.id, &a.platform).cmp(&(&b.id, &b.platform)));
     let mut jdbc = jdbc;
     jdbc.sort_by(|a, b| a.id.cmp(&b.id));
-    let json = serde_json::to_vec_pretty(&Catalog { plugins: all, jdbc, java }).expect("catalog serializes");
+    let json = serde_json::to_vec_pretty(&Catalog { plugins: all, jdbc, java, app }).expect("catalog serializes");
     let sig = key.sign(&json).to_bytes().to_vec();
     (json, sig)
 }
@@ -212,6 +216,10 @@ pub fn load_catalog(src: &str, pubkey: &[u8; 32]) -> Result<Catalog, String> {
         j.url = resolve(src, &j.url);
     }
     cat.java.retain(|j| j.platform == me && crate::java::validate(j).is_ok());
+    cat.app.retain(|a| a.platform == me && update::validate(a).is_ok());
+    for a in &mut cat.app {
+        a.url = resolve(src, &a.url);
+    }
     Ok(cat)
 }
 
@@ -390,6 +398,10 @@ mod sign_tests {
         CatalogEntry { id: id.into(), name: id.into(), version: version.into(), description: String::new(), platform: platform.into(), url: format!("{id}-{platform}"), sha256: "00".into() }
     }
 
+    fn app(platform: &str, url: &str) -> AppPackage {
+        AppPackage { version: "1.0.0".into(), platform: platform.into(), kind: "tgz".into(), url: url.into(), sha256: "0".repeat(64), size: 1, page: "https://example.invalid/r".into() }
+    }
+
     /// One signed catalog serves every platform; each client keeps only its own entries.
     #[test]
     fn merged_catalog_verifies_and_filters_by_platform() {
@@ -399,6 +411,7 @@ mod sign_tests {
             vec![vec![entry("pg", "plan9-x86", "1"), entry("pg", &me, "1")], vec![entry("pg", &me, "2"), entry("my", &me, "1")]],
             vec![],
             vec![],
+            vec![app("plan9-x86", "a"), app(&me, "a")],
             &key,
         );
         let dir = std::env::temp_dir().join(format!("datrix-catalog-test-{}", std::process::id()));
@@ -409,6 +422,7 @@ mod sign_tests {
         let cat = load_catalog(&src, &key.verifying_key().to_bytes()).unwrap();
         let got: Vec<_> = cat.plugins.iter().map(|e| (e.id.as_str(), e.version.as_str())).collect();
         assert_eq!(got, [("my", "1"), ("pg", "2")]); // other platform dropped, later list won
+        assert_eq!(cat.app, [app(&me, &dir.join("a").to_string_lossy())]);
         assert!(load_catalog(&src, &SigningKey::from_bytes(&[8u8; 32]).verifying_key().to_bytes()).is_err());
         let _ = std::fs::remove_dir_all(dir);
     }

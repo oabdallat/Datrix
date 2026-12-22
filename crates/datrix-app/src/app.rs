@@ -21,9 +21,10 @@ use crate::sidebar::SidebarMsg;
 use crate::tabs::TabsMsg;
 use crate::tabs::model::Tab;
 use crate::tabs::strip::RevealTab;
+use crate::updates::UpdatesMsg;
 use crate::widgets::{El, READ_ONLY};
 use crate::window::WindowMsg;
-use crate::{drivers, editor, history, results, settings, sidebar, theme, window};
+use crate::{drivers, editor, history, results, settings, sidebar, theme, updates, window};
 use datrix_application::queries::data_tools::CopyFmt;
 use datrix_core::{ConnectionConfig, Registry};
 use datrix_plugins as plugins;
@@ -44,6 +45,7 @@ pub(crate) struct App {
     pub(crate) editor: editor::State,
     pub(crate) results: results::State,
     pub(crate) history: history::State,
+    pub(crate) updates: updates::State,
     pub(crate) menu: Option<Menu>,
     pub(crate) confirm: Option<Confirm>,
     /// The connection dialog, while it is open.
@@ -95,11 +97,19 @@ pub(crate) enum Msg {
     Transfer(TransferMsg),
     Er(ErMsg),
     History(HistoryMsg),
+    Updates(UpdatesMsg),
 }
 
 impl App {
     pub(crate) fn new() -> Self {
         Self::with_store(Store::open_default())
+    }
+
+    /// The app as the window opens, with what it looks up then: the system's theme and a newer version.
+    pub(crate) fn start() -> (Self, Task<Msg>) {
+        let mut app = Self::new();
+        let check = app.check_at_start();
+        (app, Task::batch([iced::system::theme().map(|v| Msg::Settings(SettingsMsg::SystemTheme(v))), check]))
     }
 
     pub(crate) fn with_store(store: Result<Store, datrix_store::StoreError>) -> Self {
@@ -124,7 +134,7 @@ impl App {
         let status = warnings.first().cloned().unwrap_or(status);
         let mut app = Self {
             window: window::State { size: Size::new(1180.0, 720.0), cursor: Point::ORIGIN, mods: keyboard::Modifiers::default(), fitted: false, placement: ui.window },
-            settings: settings::State { open: false, dark: ui.dark, mode: ThemeMode::from_key(&ui.mode), accent: theme::Accent::from_key(&ui.look), scale: ui_scale(ui.scale), history: ui.history },
+            settings: settings::State { open: false, dark: ui.dark, mode: ThemeMode::from_key(&ui.mode), accent: theme::Accent::from_key(&ui.look), scale: ui_scale(ui.scale), history: ui.history, updates: ui.updates },
             drivers: drivers::State {
                 jdbc: plugins::jdbc::jdbc_dir().map(|d| plugins::jdbc::installed_jdbc(&d)).unwrap_or_default(),
                 system_java: plugins::java::system_java().is_some(),
@@ -135,6 +145,7 @@ impl App {
             editor: editor::State::default(),
             results: results::State::default(),
             history: history::State::default(),
+            updates: updates::State::default(),
             menu: None,
             confirm: None,
             form: None,
@@ -232,6 +243,7 @@ impl App {
             Msg::Transfer(m) => self.update_transfer(m),
             Msg::Er(m) => self.update_er(m),
             Msg::History(m) => self.update_history(m),
+            Msg::Updates(m) => self.update_updates(m),
         }
     }
 
@@ -298,7 +310,7 @@ impl App {
     pub(crate) fn subscription(&self) -> Subscription<Msg> {
         use iced::{event, mouse, window, Event};
         // A download's progress bar is read from a shared counter: any message draws it again.
-        let tick = if self.drivers.progress.is_some() { iced::time::every(Duration::from_millis(150)).map(|_| Msg::Noop) } else { Subscription::none() };
+        let tick = if self.drivers.progress.is_some() || self.updates.progress.is_some() { iced::time::every(Duration::from_millis(150)).map(|_| Msg::Noop) } else { Subscription::none() };
         let events = event::listen_with(|e, status, _| match e {
             // Every move is recorded, but only a drag turns it into a message: each message rebuilds the whole
             // view (grid, tree, toolbar), which must not happen whenever the mouse merely passes over the window.

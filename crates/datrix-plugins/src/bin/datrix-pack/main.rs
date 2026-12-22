@@ -2,6 +2,8 @@
 //!   datrix-pack keygen <key-file>
 //!   datrix-pack entries <out-dir> <version> <id>|<Display Name>|<description>|<path-to-exe> ...
 //!       per build platform, no key needed: copies the executables and writes entries-<platform>.json
+//!   datrix-pack app <out-dir> <version> <release-page-url> <download-url> <platform>|<kind>|<path-to-package> ...
+//!       lists the app's own packages (kinds: setup, dmg, appimage, zip, tgz) in app.json, for its updates
 //!   datrix-pack sign <dir> <key-file>
 //!       merges every entries-*.json in <dir> into catalog.json + catalog.json.sig
 //!   datrix-pack catalog <out-dir> <key-file> <version> <spec>...   (entries + sign, for local use)
@@ -10,7 +12,7 @@
 //!       jar list (URL, SHA-256, size) that `sign` embeds in the catalog; commit the lock file
 //!   datrix-pack jdbc-lock --verify <drivers.json> <lock.json>
 //!       fails if the lock file no longer matches <drivers.json> and what Maven Central serves
-//!       (`sign` also merges <dir>/jdbc-lock.json when it exists)
+//!       (`sign` also merges <dir>/jdbc-lock.json and <dir>/app.json when they exist)
 //!       A driver with `"resolve": true` also gets its compile/runtime Maven dependencies locked.
 //!   datrix-pack jre-lock [--verify] <feature> <jre-lock.json>
 //!       pins the Eclipse Temurin <feature> JRE (e.g. 21) for each platform from the Adoptium API;
@@ -18,7 +20,7 @@
 
 mod pom;
 
-use datrix_plugins::{platform, sign_catalog, CatalogEntry, JarRef, JavaDef, JdbcDef};
+use datrix_plugins::{platform, sign_catalog, AppPackage, CatalogEntry, JarRef, JavaDef, JdbcDef};
 use serde::Deserialize;
 use ed25519_dalek::SigningKey;
 use sha2::{Digest, Sha256};
@@ -58,6 +60,33 @@ fn write_entries(out: &Path, version: &str, specs: &[String]) -> Result<(), Stri
     Ok(())
 }
 
+/// `base`: the release's own download folder. Not relative like the plugins: the catalog is read from the latest
+/// release, and an offer must still download after a newer one is out.
+fn write_app(out: &Path, version: &str, page: &str, base: &str, specs: &[String]) -> Result<(), String> {
+    let mut list = vec![];
+    for spec in specs {
+        let p: Vec<&str> = spec.splitn(3, '|').collect();
+        let [platform, kind, path] = p[..] else { return Err(format!("bad spec '{spec}' (platform|kind|path)")) };
+        let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        let file = Path::new(path).file_name().ok_or_else(|| format!("{path}: no file name"))?;
+        let pkg = AppPackage {
+            version: version.into(),
+            platform: platform.into(),
+            kind: kind.into(),
+            url: format!("{}/{}", base.trim_end_matches('/'), file.to_string_lossy()),
+            sha256: hex::encode(Sha256::digest(&bytes)),
+            size: bytes.len() as u64,
+            page: page.into(),
+        };
+        datrix_plugins::update::validate(&pkg)?;
+        list.push(pkg);
+    }
+    fs::create_dir_all(out).map_err(|e| e.to_string())?;
+    fs::write(out.join("app.json"), serde_json::to_vec_pretty(&list).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    println!("listed {} app package(s)", list.len());
+    Ok(())
+}
+
 fn sign(dir: &Path, key_file: &str) -> Result<(), String> {
     let key = load_key(key_file)?;
     let mut names: Vec<_> = fs::read_dir(dir)
@@ -78,7 +107,9 @@ fn sign(dir: &Path, key_file: &str) -> Result<(), String> {
     let jdbc: Vec<JdbcDef> = if lock.exists() { read_json(&lock)? } else { vec![] };
     let jre = dir.join("jre-lock.json");
     let java: Vec<JavaDef> = if jre.exists() { read_json(&jre)? } else { vec![] };
-    let (json, sig) = sign_catalog(lists, jdbc, java, &key);
+    let own = dir.join("app.json");
+    let app: Vec<AppPackage> = if own.exists() { read_json(&own)? } else { vec![] };
+    let (json, sig) = sign_catalog(lists, jdbc, java, app, &key);
     fs::write(dir.join("catalog.json"), json).map_err(|e| e.to_string())?;
     fs::write(dir.join("catalog.json.sig"), sig).map_err(|e| e.to_string())?;
     println!("signed catalog from {} platform list(s)", names.len());
@@ -268,6 +299,7 @@ fn run() -> Result<(), String> {
             Ok(())
         }
         Some("entries") if a.len() >= 4 => write_entries(Path::new(&a[1]), &a[2], &a[3..]),
+        Some("app") if a.len() >= 6 => write_app(Path::new(&a[1]), &a[2], &a[3], &a[4], &a[5..]),
         Some("jdbc-lock") if a.len() == 3 => jdbc_lock(false, Path::new(&a[1]), Path::new(&a[2])),
         Some("jdbc-lock") if a.len() == 4 && a[1] == "--verify" => jdbc_lock(true, Path::new(&a[2]), Path::new(&a[3])),
         Some("jre-lock") if a.len() == 3 => jre_lock(false, &a[1], Path::new(&a[2])),
@@ -277,7 +309,7 @@ fn run() -> Result<(), String> {
             write_entries(Path::new(&a[1]), &a[3], &a[4..])?;
             sign(Path::new(&a[1]), &a[2])
         }
-        _ => Err("usage: datrix-pack keygen <key-file> | entries <out-dir> <version> <id|name|desc|exe>... | jdbc-lock [--verify] <drivers.json> <lock.json> | jre-lock [--verify] <feature> <lock.json> | sign <dir> <key-file>".into()),
+        _ => Err("usage: datrix-pack keygen <key-file> | entries <out-dir> <version> <id|name|desc|exe>... | app <out-dir> <version> <page-url> <download-url> <platform|kind|file>... | jdbc-lock [--verify] <drivers.json> <lock.json> | jre-lock [--verify] <feature> <lock.json> | sign <dir> <key-file>".into()),
     }
 }
 

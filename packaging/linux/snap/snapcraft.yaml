@@ -1,0 +1,47 @@
+# Built by ../make-snap.sh, which fills in the version and puts the files to pack into `files/`.
+name: datrix
+title: Datrix
+base: core24
+version: "@VERSION@"
+summary: Browse, query and edit your databases
+description: |
+  Datrix is a native desktop database client. One window to browse schemas, run SQL and edit data across relational
+  databases, key-value stores and search engines. SQLite is built in; the other drivers are installed from inside the app.
+
+  Two things need your permission first:
+
+  * saving passwords in the system keyring: `sudo snap connect datrix:password-manager-service`
+  * SSH tunnels with the keys in `~/.ssh`: `sudo snap connect datrix:ssh-keys`
+
+  Datrix is free for noncommercial use.
+license: PolyForm-Noncommercial-1.0.0
+website: https://github.com/oabdallat/datrix-releases
+issues: https://github.com/oabdallat/datrix-releases/issues
+icon: files/usr/share/icons/hicolor/512x512/apps/datrix.png
+grade: stable
+confinement: strict
+compression: lzo # starts faster than xz
+platforms:
+  amd64:
+
+apps:
+  datrix:
+    command: usr/bin/datrix
+    desktop: usr/share/applications/datrix.desktop
+    # The GPU, window and font libraries, and the portals the file dialogs use.
+    extensions: [gnome]
+    plugs:
+      - network
+      - network-bind # SSH tunnels listen on a local port
+      - home
+      - removable-media
+      - password-manager-service
+      - ssh-keys
+
+parts:
+  datrix:
+    plugin: dump
+    source: files
+    stage-packages:
+      - openssh-client # SSH tunnels
+      - libodbc2 # the ODBC driver plugin

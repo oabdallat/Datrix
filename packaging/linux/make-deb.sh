@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: make-deb.sh <version> <path to datrix-app binary> <output dir>
 # Builds datrix-<version>-linux-amd64.deb (Debian, Ubuntu and derivatives) from an already built binary.
-# Needs dpkg-deb, objdump (binutils) and desktop-file-validate.
+# Needs dpkg-deb, objdump (binutils), desktop-file-validate and appstreamcli.
 set -euo pipefail
 v=$1; bin=$2; out=$3
 here=$(cd "$(dirname "$0")" && pwd); root=$here/../..
@@ -13,6 +13,10 @@ d=$work/datrix; share=$d/usr/share
 install -Dm755 "$bin" "$d/usr/bin/datrix"
 install -Dm644 "$here/datrix.desktop" "$share/applications/datrix.desktop"
 install -Dm644 "$here/io.github.oabdallat.Datrix.metainfo.xml" "$share/metainfo/io.github.oabdallat.Datrix.metainfo.xml"
+# Not /usr/share/swcatalog: App Center only sees folders a stock Ubuntu has.
+mkdir -p "$d/var/lib/swcatalog/yaml"
+bash "$here/make-catalog.sh" "$d/var/lib/swcatalog/yaml/datrix.yml"
+chmod 644 "$d/var/lib/swcatalog/yaml/datrix.yml"
 for s in 16 24 32 48 64 128 256 512; do
   install -Dm644 "$root/crates/datrix-app/assets/brand/kit/png/icon-$s.png" "$share/icons/hicolor/${s}x$s/apps/datrix.png"
 done
