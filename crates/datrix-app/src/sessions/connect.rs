@@ -50,7 +50,7 @@ impl App {
         self.connect_tab.insert(name.clone(), self.active);
         self.status = format!("Connecting to {name}...");
         let reg = self.registry.clone();
-        let lock = full.read_only().then(|| (self.lang(Some(&name)), self.caps(&name), self.dialect(&name)));
+        let lock = full.read_only().then(|| (self.caps(&name), self.dialect(&name)));
         Task::perform(
             blocking(move || {
                 let mut full = full;
@@ -62,8 +62,8 @@ impl App {
                 let objects = objects_or_note(c.as_mut());
                 let generic = full.driver == "odbc" || (full.driver == "jdbc" && jdbc_preset("jdbc", &full.options).is_none());
                 let dialect = if generic { probe_dialect::execute(c.as_mut()) } else { None };
-                if let Some((lang, caps, d)) = lock {
-                    c = read_only::wrap(c, lang, caps, dialect.unwrap_or(d));
+                if let Some((caps, d)) = lock {
+                    c = read_only::wrap(c, caps, dialect.unwrap_or(d));
                 }
                 Ok((ConnBox(Arc::new(Mutex::new(Held::new(c))), cancel), tables, objects, Hold(t.map(Arc::new)), dialect))
             }),
@@ -115,7 +115,7 @@ impl App {
         let resume = self.resume.remove(&name);
         match r {
             Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
-                let (n, what) = tree::summary(&tables, &objects, self.sidebar.show_system);
+                let (n, what) = tree::summary(&tables, &objects, self.sidebar.show_system, self.caps(&name));
                 let what = if n == 1 { what.strip_suffix("ices").map_or_else(|| what.trim_end_matches('s').to_string(), |w| format!("{w}ex")) } else { what.to_string() };
                 self.status = format!("Connected to {name} · {n} {what}");
                 if let Some(n) = objects_note {

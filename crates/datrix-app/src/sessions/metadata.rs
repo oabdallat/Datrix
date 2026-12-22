@@ -73,7 +73,7 @@ impl App {
 
     pub(crate) fn refresh(&self, name: &str) -> Task<Msg> {
         // Each database of a Redis server shows its number of keys, and one command can change several (SWAPDB, MOVE).
-        if self.flavor(name) == "redis" {
+        if self.caps(name).keys {
             let server = self.saved_of(name).map(|c| &c.name);
             return Task::batch(self.sessions.iter().filter(|s| self.saved_of(&s.name).map(|c| &c.name) == server).map(|s| self.refresh_one(&s.name)));
         }

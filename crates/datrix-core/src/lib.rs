@@ -373,6 +373,30 @@ pub fn redis_quote(b: &[u8]) -> String {
     s
 }
 
+/// What a driver's editor takes. The UI and the use cases go by this, never by the driver's id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryLanguage {
+    Sql,
+    /// One Redis / Valkey command per line.
+    RedisCommands,
+    /// Kibana Dev Tools requests (`GET /_search` and a JSON body); text without a request line is SQL.
+    Rest,
+    /// MongoDB database commands as JSON documents.
+    MongoJson,
+}
+
+impl QueryLanguage {
+    /// The short name the editor shows, and the one the use cases take (`lang`).
+    pub fn label(self) -> &'static str {
+        match self {
+            QueryLanguage::Sql => "SQL",
+            QueryLanguage::RedisCommands => "CMD",
+            QueryLanguage::Rest => "REST",
+            QueryLanguage::MongoJson => "JSON",
+        }
+    }
+}
+
 /// What a driver can do, so the UI can say so up front instead of failing later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Capabilities {
@@ -380,15 +404,25 @@ pub struct Capabilities {
     pub foreign_keys: bool,
     /// The statement that makes the server itself refuse writes for the rest of the session.
     pub read_only_session: Option<&'static str>,
+    pub query_language: QueryLanguage,
+    /// It has tables to browse, create, alter and diagram; without them the editor is a console.
+    pub tables: bool,
+    /// Its sidebar lists keys of numbered databases that one command can change together (Redis / Valkey).
+    pub keys: bool,
 }
 
 impl Capabilities {
     pub fn for_driver(id: &str) -> Self {
-        // ODBC exposes no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
         let read_only_session = if id == "sqlite" { Some("PRAGMA query_only = ON") } else { Dialect::for_driver(id).read_only_session() };
+        let sql = Capabilities { transactions: true, foreign_keys: id != "odbc", read_only_session, query_language: QueryLanguage::Sql, tables: true, keys: false };
+        // ODBC exposes no portable foreign-key metadata. Redis (MULTI is not BEGIN), Elasticsearch and MongoDB (whose
+        // transactions span commands of a session, not a console) have neither, nor tables.
+        let console = |query_language| Capabilities { transactions: false, foreign_keys: false, tables: false, query_language, ..sql };
         match id {
-            "redis" | "elastic" => Capabilities { transactions: false, foreign_keys: false, read_only_session },
-            _ => Capabilities { transactions: true, foreign_keys: id != "odbc", read_only_session },
+            "redis" => Capabilities { keys: true, ..console(QueryLanguage::RedisCommands) },
+            "elastic" => console(QueryLanguage::Rest),
+            "mongodb" => console(QueryLanguage::MongoJson),
+            _ => sql,
         }
     }
 }
@@ -556,6 +590,7 @@ pub const KNOWN_DRIVERS: &[KnownDriver] = &[
     KnownDriver { id: "mysql", name: "MySQL / MariaDB", blurb: "Server over the network" },
     KnownDriver { id: "redis", name: "Redis / Valkey", blurb: "Key-value server, command console" },
     KnownDriver { id: "elastic", name: "Elasticsearch / OpenSearch", blurb: "Search server, REST console and SQL" },
+    KnownDriver { id: "mongodb", name: "MongoDB", blurb: "Document database, JSON command console" },
     KnownDriver { id: "odbc", name: "ODBC (generic)", blurb: "Any database with an ODBC driver" },
     KnownDriver { id: "jdbc", name: "JDBC (custom jar, needs Java)", blurb: "Any database: point Datrix at a JDBC driver jar yourself" },
 ];
@@ -596,6 +631,17 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
             FieldSpec::new("api_key", "API key (optional)", Password, ""),
             FieldSpec::new("tls", "Use HTTPS", Toggle, "on"),
             FieldSpec::new("verify", "Verify server certificate", Toggle, "on"),
+        ],
+        // A connection string (replica sets, `mongodb+srv://`) wins over host and port; user and password win over its own.
+        "mongodb" => vec![
+            FieldSpec::new("host", "Host", Text, "localhost"),
+            FieldSpec::new("port", "Port", Number, "27017"),
+            FieldSpec::new("database", "Database", Text, ""),
+            FieldSpec::new("user", "User (optional)", Text, ""),
+            FieldSpec::new("password", "Password", Password, ""),
+            FieldSpec::new("auth_source", "Authentication database (empty = admin)", Text, ""),
+            FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
+            FieldSpec::new("uri", "Connection string (optional, mongodb:// or mongodb+srv://, without the password)", Text, ""),
         ],
         "odbc" => vec![
             FieldSpec::new("connection_string", "DSN or connection string (e.g. DSN=mydb or Driver={...};Server=...)", Text, ""),
@@ -699,6 +745,9 @@ mod tests {
         assert_eq!(Dialect::Fetch.limited("FROM t", 5), "SELECT * FROM t FETCH FIRST 5 ROWS ONLY");
         assert!(Dialect::Fetch.page("SELECT 1", 10, 5).ends_with("OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY"));
         assert!(!Capabilities::for_driver("odbc").foreign_keys && Capabilities::for_driver("jdbc").foreign_keys);
+        let langs = ["sqlite", "jdbc", "redis", "elastic", "mongodb"].map(|id| Capabilities::for_driver(id).query_language.label());
+        assert_eq!(langs, ["SQL", "SQL", "CMD", "REST", "JSON"]);
+        assert!(Capabilities::for_driver("redis").keys && !Capabilities::for_driver("mongodb").tables && Capabilities::for_driver("odbc").tables);
         assert_eq!(Dialect::Postgres.quote_table(&"qa.Odd.Name".into()), "\"qa\".\"Odd.Name\"");
     }
 

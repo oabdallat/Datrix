@@ -10,7 +10,7 @@ use crate::sessions::{Held, Session, SessionsMsg};
 use crate::settings::SettingsMsg;
 use crate::tabs::TabsMsg;
 use crate::window::WindowMsg;
-use datrix_core::{Canceller, ColumnInfo, Connection, ConnectionConfig, Result, ResultSet, TableInfo};
+use datrix_core::{Canceller, ColumnInfo, Connection, ConnectionConfig, DbObject, Result, ResultSet, TableInfo};
 use iced::widget::text_editor::{Action, Edit};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -519,4 +519,15 @@ fn a_stopped_first_statement_leaves_no_transaction_behind() {
     drop(held);
     finish(&mut app, waiting);
     assert!(!app.sessions[0].pending, "BEGIN never ran, so the next statement has to send it");
+}
+
+/// Rename and Drop write SQL, so a console (no tables) offers neither, even for objects a SQL database could drop.
+#[test]
+fn a_console_offers_no_sql_to_rename_or_drop() {
+    let mut app = browsing(&["CREATE TABLE t(a INTEGER PRIMARY KEY)"], "t");
+    for (driver, console) in [("redis", true), ("elastic", true), ("mongodb", true), ("postgres", false)] {
+        app.saved.push(ConnectionConfig { name: driver.into(), driver: driver.into(), options: Default::default() });
+        let db = DbObject::new("database", "", "other", "", "");
+        assert_eq!(app.change_count(driver, &db) == 0, console, "{driver}");
+    }
 }

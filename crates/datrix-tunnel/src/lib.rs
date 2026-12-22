@@ -134,6 +134,10 @@ pub fn apply(options: &mut BTreeMap<String, String>) -> Result<Option<Tunnel>, S
     if host.is_empty() {
         return Ok(None);
     }
+    // The tunnel rewrites host and port; a connection string (MongoDB) would go around it.
+    if !get(options, "uri").is_empty() {
+        return Err("An SSH tunnel goes to the Host and Port fields: clear the connection string to use one".into());
+    }
     let sport = if sport.is_empty() { 22 } else { port(&sport, "SSH port")? };
     let db_host = if db_host.is_empty() { "127.0.0.1".to_string() } else { db_host };
     let t = open(&host, sport, &user, (!key.is_empty()).then_some(key.as_str()), &db_host, port(&db_port, "Database port")?)?;
@@ -154,6 +158,8 @@ mod tests {
         assert!(safe("db.example.com", &[':']) && safe("::1", &[':']) && safe("deploy_1", &[]));
         assert!(open("-oProxyCommand=x", 22, "", None, "db", 5432).is_err());
         assert!(open("h", 22, "-x", None, "db", 5432).is_err());
+        let mut o: BTreeMap<String, String> = [("ssh_host", "bastion"), ("uri", "mongodb://db:27017")].into_iter().map(|(a, b)| (a.into(), b.into())).collect();
+        assert!(apply(&mut o).err().is_some_and(|e| e.contains("connection string")), "a connection string would bypass the tunnel");
     }
 
     #[test]

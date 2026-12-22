@@ -123,13 +123,15 @@ impl App {
     /// Shown when every tab has been closed.
     pub(crate) fn home_view(&self) -> El<'_> {
         let can_new = self.can_new_query();
+        // A console (Redis, Elasticsearch, MongoDB) has no tables to open.
+        let consoles = self.next_session().is_some_and(|s| !self.caps(s).tables);
         let key = |k: &'static str, what: &'static str| row![container(text(k).size(11).font(th::mono())).padding([2, 7]).style(th::chip(th::dim)), text(what).size(12.5).style(th::t_dim)].spacing(10).align_y(Center);
         container(
             column![
                 icon(Ico::Script, 32.0, Tone::Faint),
                 Space::new().height(4),
                 text("No query open").size(15).font(th::semibold()),
-                text(if can_new { "Start a new query, or open a table from the sidebar." } else { "Connect to a database from the sidebar to start." }).size(12.5).style(th::t_dim),
+                text(if consoles { "Start a new query, or open something from the sidebar." } else if can_new { "Start a new query, or open a table from the sidebar." } else { "Connect to a database from the sidebar to start." }).size(12.5).style(th::t_dim),
                 Space::new().height(8),
                 if can_new { ibtn(Ico::Plus, Tone::OnAccent, "New query", Some(Msg::Tabs(TabsMsg::NewTab)), th::primary).into() } else { El::from(Space::new()) },
                 Space::new().height(14),

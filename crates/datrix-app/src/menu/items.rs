@@ -231,7 +231,7 @@ impl App {
 
     /// Asks before deleting every key of the database a Redis / Valkey session is in.
     pub(crate) fn flush_msg(&self, s: &str) -> Option<Msg> {
-        let db = self.session(s).filter(|_| self.flavor(s) == "redis")?.objects.iter().find(|o| o.kind == "database" && o.detail.contains("current"))?;
+        let db = self.session(s).filter(|_| self.caps(s).keys)?.objects.iter().find(|o| o.kind == "database" && o.detail.contains("current"))?;
         let keys = db.detail.rsplit(" \u{b7} ").next().unwrap_or_default();
         let text = format!("Delete every key in {} of '{}' ({keys} when last listed)? This cannot be undone.", db.name, self.saved_of(s)?.name);
         Some(Msg::Menu(MenuMsg::Ask(text, "Flush database", Box::new(Msg::Objects(ObjectsMsg::KeyRun(s.to_string(), key_commands::FLUSH.into()))))))
@@ -261,9 +261,9 @@ impl App {
         groups(vec![make.map(|a| self.create_item(s, schema, a, format!("Create {}...", a.label().to_lowercase()))).into_iter().collect(), last])
     }
 
-    /// Redis and Elasticsearch: commands instead of SQL, no tables to create or diagram.
+    /// Redis, Elasticsearch, MongoDB: commands instead of SQL, no tables to create, drop or diagram.
     pub(crate) fn console(&self, s: &str) -> bool {
-        matches!(self.flavor(s), "redis" | "elastic")
+        !self.caps(s).tables
     }
 
     fn system_item(&self) -> Mi {
@@ -292,7 +292,17 @@ impl App {
     }
 
     /// Rename and Drop, for the kinds of object this database can do it to. Both open a script to review.
+    /// How many Rename / Truncate / Drop items `o` gets.
+    #[cfg(test)]
+    pub(crate) fn change_count(&self, s: &str, o: &DbObject) -> usize {
+        self.change_items(s, o).len()
+    }
+
     pub(super) fn change_items(&self, s: &str, o: &DbObject) -> Vec<Mi> {
+        // Rename, truncate and drop are SQL.
+        if self.console(s) {
+            return vec![];
+        }
         let (fl, d) = (self.flavor(s), self.dialect(s));
         let script = |what: &str, sql: String| Msg::Objects(ObjectsMsg::Script(s.to_string(), format!("{what} {}", o.name), sql));
         let mut v = vec![];

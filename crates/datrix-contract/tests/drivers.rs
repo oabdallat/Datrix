@@ -38,3 +38,32 @@ fn mysql() {
         datrix_contract::refused(&datrix_mysql::MysqlDriver, &cfg, &format!("SELECT LENGTH('{}')", "x".repeat(70 << 20)));
     }
 }
+
+/// A server without login or TLS at `env` (host:port), plus `extra` options.
+fn plain(driver: &str, env: &str, extra: &[(&str, &str)]) -> Option<ConnectionConfig> {
+    let hp = std::env::var(env).ok()?;
+    let (h, p) = hp.rsplit_once(':')?;
+    let opts = [("host", h), ("port", p), ("tls", "off")].iter().chain(extra).map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    Some(ConnectionConfig { name: "contract".into(), driver: driver.into(), options: opts })
+}
+
+#[test]
+fn redis() {
+    if let Some(cfg) = plain("redis", "DATRIX_TEST_REDIS", &[("database", "15")]) {
+        datrix_contract::console(&datrix_redis::RedisDriver, &cfg);
+    }
+}
+
+#[test]
+fn elastic() {
+    if let Some(cfg) = plain("elastic", "DATRIX_TEST_ELASTIC", &[]) {
+        datrix_contract::console(&datrix_elastic::ElasticDriver, &cfg);
+    }
+}
+
+#[test]
+fn mongodb() {
+    if let Some(cfg) = plain("mongodb", "DATRIX_TEST_MONGO", &[("database", "datrix_contract")]) {
+        datrix_contract::console(&datrix_mongodb::MongoDriver, &cfg);
+    }
+}

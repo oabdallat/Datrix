@@ -1,0 +1,25 @@
+[package]
+name = "datrix-mongodb"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+datrix-core = { path = "../datrix-core" }
+datrix-plugin-api = { path = "../datrix-plugin-api" }
+# Defaults: rustls and the DNS resolver that `mongodb+srv://` (Atlas) needs.
+mongodb = { version = "3.11.0", features = ["sync"] }
+# preserve_order: a command's name must stay its first key.
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+
+[[bin]]
+name = "datrix-plugin-mongodb"
+path = "src/main.rs"
+
+# The driver's TLS (rustls) uses aws-lc, built with cc. On Windows that needs NASM; this uses the object files shipped
+# in the crate instead, so CI and the Windows toolchain from CLAUDE.md need no NASM.
+[target.'cfg(windows)'.dependencies]
+aws-lc-sys = { version = "0.48.0", features = ["prebuilt-nasm"] }
+
+[lints]
+workspace = true

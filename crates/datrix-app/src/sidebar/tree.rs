@@ -3,7 +3,7 @@
 //! in, rows out, so the layout is testable without a window.
 
 use datrix_application::queries::key_commands::without_id;
-use datrix_core::{DbObject, TableInfo, TableRef};
+use datrix_core::{Capabilities, DbObject, QueryLanguage, TableInfo, TableRef};
 use std::collections::BTreeSet;
 
 /// What a group holds; picks its label and icon.
@@ -42,6 +42,8 @@ pub enum Kind {
     Key,
     /// Elasticsearch / OpenSearch indices and data streams.
     DocIndex,
+    /// MongoDB collections and views.
+    Collection,
     /// Connection-level "Administer" heading (sessions, locks, jobs).
     Admin,
     /// Connection-level "System Info" heading, and the groups inside it.
@@ -83,6 +85,7 @@ impl Kind {
             Kind::Job => "Jobs",
             Kind::Key => "Keys",
             Kind::DocIndex => "Indices",
+            Kind::Collection => "Collections",
             Kind::Admin => "Administer",
             Kind::SysInfo => "System Info",
             Kind::Sys => "",
@@ -119,6 +122,7 @@ impl Kind {
             "job" => Kind::Job,
             "key" => Kind::Key,
             "docindex" => Kind::DocIndex,
+            "collection" => Kind::Collection,
             "sys" => Kind::Sys,
             _ => return None,
         })
@@ -197,7 +201,7 @@ fn schema_of(t: &TableRef) -> &str {
 /// Kinds listed inside a schema, in display order.
 const IN_SCHEMA: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Kinds listed at the top of a schema-less database, after tables and views.
-const PLAIN: [Kind; 15] = [Kind::Key, Kind::DocIndex, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const PLAIN: [Kind; 16] = [Kind::Key, Kind::DocIndex, Kind::Collection, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Groups of a database that sit beside its schemas, in display order.
 const DB_LEVEL: [Kind; 9] = [Kind::DbTrigger, Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 
@@ -258,7 +262,8 @@ fn key_store(objects: &[DbObject]) -> bool {
 
 /// What a connection holds, for its sidebar count and the "Connected" line: its tables, or for a key-value store
 /// (keys, no tables) the keys of the current database (the driver's `current · N keys`, else the listed keys).
-pub fn summary(tables: &[TableInfo], objects: &[DbObject], system: bool) -> (usize, &'static str) {
+/// `caps` names what an empty console holds.
+pub fn summary(tables: &[TableInfo], objects: &[DbObject], system: bool, caps: Capabilities) -> (usize, &'static str) {
     if tables.is_empty() && key_store(objects) {
         let n = objects
             .iter()
@@ -269,6 +274,16 @@ pub fn summary(tables: &[TableInfo], objects: &[DbObject], system: bool) -> (usi
     }
     if tables.is_empty() && objects.iter().any(|o| o.kind == "docindex") {
         return (objects.iter().filter(|o| o.kind == "docindex").count(), "indices");
+    }
+    if tables.is_empty() && objects.iter().any(|o| o.kind == "collection") {
+        return (objects.iter().filter(|o| o.kind == "collection").count(), "collections");
+    }
+    if !caps.tables {
+        return (0, match caps.query_language {
+            QueryLanguage::Rest => "indices",
+            QueryLanguage::MongoJson => "collections",
+            _ => "keys",
+        });
     }
     (visible_tables(tables, objects, system), "tables")
 }
@@ -384,8 +399,8 @@ pub fn hits(tables: &[TableInfo], objects: &[DbObject], system: bool, needle: &s
 /// With a `needle` (lower case; empty: no filter) only what matches it is listed, unfolded, without the server-wide sections.
 ///
 /// `with_dbs` includes the Databases list; a database opened from it shows the rest of its tree
-/// under its own row, so that tree is built without the list.
-pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>, with_dbs: bool, system: bool, needle: &str) -> Vec<Row> {
+/// under its own row, so that tree is built without the list. `has_tables`: the driver has tables at all.
+pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>, with_dbs: bool, system: bool, needle: &str, has_tables: bool) -> Vec<Row> {
     let mut out = vec![];
     let f = flagged(objects);
     let vis = |i: usize| (system || !is_system_table(&tables[i].name, &f)) && matches(&tables[i].name.to_string(), needle);
@@ -428,8 +443,9 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
     if plain {
         // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
         let tabs: Vec<usize> = (0..tables.len()).filter(|&i| !tables[i].is_view && vis(i)).collect();
-        // A key-value store or search server (keys or indices, no tables) gets no empty Tables folder.
-        let kv = tabs.is_empty() && (key_store(objects) || objects.iter().any(|o| o.kind == "docindex"));
+        // A key-value store, search server or document database (keys, indices or collections, no tables) gets no
+        // empty Tables folder, even while it holds nothing.
+        let kv = tabs.is_empty() && (!has_tables || key_store(objects) || objects.iter().any(|o| matches!(o.kind.as_str(), "docindex" | "collection")));
         if !kv && group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
             out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
         }
@@ -512,7 +528,7 @@ mod tests {
 
     #[test]
     fn no_objects_keeps_the_flat_table_list() {
-        let r = rows(&[t("a", false), t("b", true)], &[], &BTreeSet::new(), true, false, "");
+        let r = rows(&[t("a", false), t("b", true)], &[], &BTreeSet::new(), true, false, "", true);
         assert_eq!(labels(&r), ["t0", "t1"]);
     }
 
@@ -521,15 +537,15 @@ mod tests {
         let tables = [t("users", false), t("audit.log", false), t("v1", true)];
         let objs = [o("database", "", "app"), o("schema", "", "public"), o("schema", "", "audit"), o("sequence", "public", "users_id_seq"), o("role", "", "bob")];
         let mut open = default_open(&tables, &objs);
-        assert_eq!(labels(&rows(&tables, &objs, &open, true, false, "")), ["Databases", "Schemas", "Roles"], "a fresh connection is folded, Databases included");
-        assert_eq!(labels(&rows(&tables, &objs, &open, false, false, "")), ["Schemas", "Roles"], "no database list inside an opened database");
+        assert_eq!(labels(&rows(&tables, &objs, &open, true, false, "", true)), ["Databases", "Schemas", "Roles"], "a fresh connection is folded, Databases included");
+        assert_eq!(labels(&rows(&tables, &objs, &open, false, false, "", true)), ["Schemas", "Roles"], "no database list inside an opened database");
         let mut cur = objs.clone();
         cur[0].detail = "current".into();
-        assert_eq!(labels(&rows(&tables, &cur, &open, true, false, "")), ["Databases"], "the rest sits under the current database");
+        assert_eq!(labels(&rows(&tables, &cur, &open, true, false, "", true)), ["Databases"], "the rest sits under the current database");
         open.insert("database".into());
-        assert_eq!(labels(&rows(&tables, &cur, &open, true, false, "")), ["Databases", "  o0"]);
+        assert_eq!(labels(&rows(&tables, &cur, &open, true, false, "", true)), ["Databases", "  o0"]);
         open.extend(["schema".to_string(), "s:public".to_string(), "s:audit".to_string()]);
-        let r = rows(&tables, &objs, &open, true, false, "");
+        let r = rows(&tables, &objs, &open, true, false, "", true);
         let l = labels(&r);
         assert_eq!(l[0], "Databases"); // folded by default: just the heading
         assert!(l.contains(&"Schemas".to_string()) && l.contains(&"  public".to_string()) && l.contains(&"  audit".to_string()));
@@ -545,7 +561,7 @@ mod tests {
         let tables = [TableInfo { name: TableRef::new("", "v1.0_data"), is_view: false }, TableInfo { name: TableRef::new("", "sys.log"), is_view: false }];
         let objs = [o("schema", "", "public")];
         let open = ["schema", "s:public", "s:public/table"].map(String::from).into();
-        assert_eq!(labels(&rows(&tables, &objs, &open, false, false, "")), ["Schemas", "  public", "    Tables", "      t0", "      t1"]);
+        assert_eq!(labels(&rows(&tables, &objs, &open, false, false, "", true)), ["Schemas", "  public", "    Tables", "      t0", "      t1"]);
     }
 
     #[test]
@@ -554,7 +570,7 @@ mod tests {
         let objs = [o("index", "", "ix"), o("user", "", "root")];
         let mut open = default_open(&tables, &objs);
         open.insert("k:Index".into());
-        let l = labels(&rows(&tables, &objs, &open, true, false, ""));
+        let l = labels(&rows(&tables, &objs, &open, true, false, "", true));
         assert_eq!(l, ["Tables", "  t0", "Indexes", "  o0", "Users"]);
     }
 
@@ -562,18 +578,18 @@ mod tests {
     fn search_servers_list_indices_without_an_empty_tables_folder() {
         let objs = [o("docindex", "", "logs"), o("docindex", "", "users")];
         let open: BTreeSet<String> = ["k:DocIndex".to_string()].into();
-        assert_eq!(labels(&rows(&[], &objs, &open, true, false, "")), ["Indices", "  o0", "  o1"]);
+        assert_eq!(labels(&rows(&[], &objs, &open, true, false, "", true)), ["Indices", "  o0", "  o1"]);
     }
 
     #[test]
     fn key_value_stores_list_keys_without_an_empty_tables_folder() {
         let objs = [o("key", "", "user:2"), o("key", "", "user:1:name"), o("key", "", "plain"), o("key", "", "user:1:age"), o("key", "", "solo:x"), o("keypage", "", "More keys...")];
         let mut open: BTreeSet<String> = ["k:Key".to_string()].into();
-        assert_eq!(labels(&rows(&[], &objs, &open, true, false, "")), ["Keys", "  user", "  plain", "  solo:x", "  o5"], "a one-key segment is no folder");
+        assert_eq!(labels(&rows(&[], &objs, &open, true, false, "", true)), ["Keys", "  user", "  plain", "  solo:x", "  o5"], "a one-key segment is no folder");
         open.extend(["kp:user:".to_string(), "kp:user:1:".to_string()]);
-        assert_eq!(labels(&rows(&[], &objs, &open, true, false, "")), ["Keys", "  user", "    1", "      age", "      name", "    2", "  plain", "  solo:x", "  o5"]);
+        assert_eq!(labels(&rows(&[], &objs, &open, true, false, "", true)), ["Keys", "  user", "    1", "      age", "      name", "    2", "  plain", "  solo:x", "  o5"]);
         let objs = [o("key", "", "user:"), o("key", "", "user:1")];
-        assert_eq!(labels(&rows(&[], &objs, &["k:Key".to_string(), "kp:user:".to_string()].into(), true, false, "")), ["Keys", "  user", "    user:", "    1"]);
+        assert_eq!(labels(&rows(&[], &objs, &["k:Key".to_string(), "kp:user:".to_string()].into(), true, false, "", true)), ["Keys", "  user", "    user:", "    1"]);
         assert_eq!((key_prefix("kp:user:1:"), key_prefix("k:Key"), key_prefix("k:Index")), (Some("user:1:"), Some(""), None));
         assert_eq!((group_schema("s:a/b/table"), group_schema("s:audit"), group_schema("k:Role")), ("a/b", "", ""));
     }
@@ -584,7 +600,7 @@ mod tests {
         let names = [format!("app:Mail:{id}"), format!("app:Geo:{id}"), "app:Geo".into(), format!("app:user:{id}"), format!("app:user:{}", id.replace('0', "a")), format!("lone:{id}"), "solo:1".into(), id.into()];
         let objs: Vec<DbObject> = names.iter().map(|n| o("key", "", n)).collect();
         let open: BTreeSet<String> = ["k:Key", "kp:app:", "kp:app:user:"].map(String::from).into();
-        let l = labels(&rows(&[], &objs, &open, true, false, ""));
+        let l = labels(&rows(&[], &objs, &open, true, false, "", true));
         let (zero, a) = (format!("      {id}"), format!("      {}", id.replace('0', "a")));
         // The id stays where it tells keys apart.
         let geo = format!("    Geo:{id}");
@@ -599,18 +615,31 @@ mod tests {
         assert!(["database", "d:db3", "k:Key"].iter().all(|k| open.contains(*k)) && !open.contains("d:db0"), "{open:?}");
     }
 
+    fn sql() -> Capabilities {
+        Capabilities::for_driver("postgres")
+    }
+
+    #[test]
+    fn an_empty_document_database_has_no_tables_folder() {
+        let objs = [o("database", "", "admin"), o("tool", "", "Server Status")];
+        assert_eq!(labels(&rows(&[], &objs, &BTreeSet::new(), false, false, "", false)), Vec::<String>::new());
+        assert_eq!(summary(&[], &objs, false, Capabilities::for_driver("mongodb")), (0, "collections"));
+        assert_eq!(summary(&[], &objs, false, Capabilities::for_driver("elastic")), (0, "indices"));
+        assert_eq!(summary(&[], &objs, false, sql()), (0, "tables"));
+    }
+
     #[test]
     fn an_empty_key_store_still_has_keys_and_no_tables() {
         let mut db = o("database", "", "db3");
         db.detail = "current \u{b7} 0 keys".into();
         let objs = [db, o("tool", "", "Server Info")];
         let open = default_open(&[], &objs);
-        assert_eq!(labels(&rows(&[], &objs, &open, false, false, "")), ["Keys"]);
+        assert_eq!(labels(&rows(&[], &objs, &open, false, false, "", true)), ["Keys"]);
         assert!(open.contains("k:Key"));
-        assert_eq!(summary(&[], &objs, false), (0, "keys"));
+        assert_eq!(summary(&[], &objs, false, sql()), (0, "keys"));
         let mut pg = o("database", "", "keys");
         pg.detail = "current \u{b7} 7735 kB".into();
-        assert_eq!(labels(&rows(&[], &[pg], &BTreeSet::new(), false, false, "")), ["Tables"]);
+        assert_eq!(labels(&rows(&[], &[pg], &BTreeSet::new(), false, false, "", true)), ["Tables"]);
     }
 
     #[test]
@@ -620,11 +649,11 @@ mod tests {
         db.detail = "current".into();
         let objs = [db, o("schema", "", "public"), o("tool", "", "Session Manager"), o("job", "", "nightly"), o("sys", "Encodings", "UTF8"), o("sys", "Languages", "sql"), o("tablespace", "", "pg_default")];
         let mut open: BTreeSet<String> = ["database", "admin", "a:Jobs", "sysinfo", "x:Encodings"].map(String::from).into();
-        let l = labels(&rows(&tables, &objs, &open, true, false, ""));
+        let l = labels(&rows(&tables, &objs, &open, true, false, "", true));
         assert_eq!(l, ["Databases", "  o0", "Administer", "  Jobs", "    o3", "  o2", "System Info", "  Encodings", "    o4", "  Languages"]);
         // inside the database: its own groups only
         open.insert("k:Storage".into());
-        assert_eq!(labels(&rows(&tables, &objs, &open, false, false, "")), ["Schemas", "Storage", "  o6"]);
+        assert_eq!(labels(&rows(&tables, &objs, &open, false, false, "", true)), ["Schemas", "Storage", "  o6"]);
     }
 
     #[test]
@@ -634,13 +663,13 @@ mod tests {
         db.detail = "current".into();
         let objs = [db, o("schema", "", "dbo"), o("synonym", "dbo", "syn"), o("foreigntable", "dbo", "ft"), o("dbtrigger", "", "dt"), o("login", "", "sa")];
         let open: BTreeSet<String> = ["database", "security", "sec:Logins", "k:DbTrigger"].map(String::from).into();
-        let l = labels(&rows(&tables, &objs, &open, true, false, ""));
+        let l = labels(&rows(&tables, &objs, &open, true, false, "", true));
         assert!(l.contains(&"Security".to_string()) && l.contains(&"  Logins".to_string()) && l.contains(&"    o5".to_string()), "{l:?}");
-        let inner = labels(&rows(&tables, &objs, &open, false, false, ""));
+        let inner = labels(&rows(&tables, &objs, &open, false, false, "", true));
         assert!(inner.contains(&"Database triggers".to_string()) && inner.contains(&"  o4".to_string()), "{inner:?}");
         let mut open = default_open(&tables, &objs);
         open.extend(["schema".to_string(), "s:dbo".to_string(), "s:dbo/Synonym".to_string(), "s:dbo/ForeignTable".to_string()]);
-        let inner = labels(&rows(&tables, &objs, &open, false, false, ""));
+        let inner = labels(&rows(&tables, &objs, &open, false, false, "", true));
         assert!(inner.contains(&"    Synonyms".to_string()) && inner.contains(&"    Foreign Tables".to_string()), "{inner:?}");
     }
 
@@ -648,20 +677,20 @@ mod tests {
     fn system_objects_are_hidden_until_asked_for() {
         let tables = [t("users", false), t("sqlite_sequence", false), t("sys.objects", true), t("dbo.a", false)];
         assert_eq!(visible_tables(&tables, &[], false), 2);
-        assert_eq!(summary(&tables, &[], false), (2, "tables"));
+        assert_eq!(summary(&tables, &[], false, sql()), (2, "tables"));
         let mut db = o("database", "", "db0");
         db.detail = "current · 1509 keys".into();
-        assert_eq!(summary(&[], &[db, o("key", "", "a")], false), (1509, "keys"));
-        assert_eq!(summary(&[], &[o("key", "", "a"), o("key", "", "b")], false), (2, "keys"));
-        assert_eq!(summary(&[], &[o("docindex", "", "logs"), o("tool", "", "Nodes")], false), (1, "indices"));
+        assert_eq!(summary(&[], &[db, o("key", "", "a")], false, sql()), (1509, "keys"));
+        assert_eq!(summary(&[], &[o("key", "", "a"), o("key", "", "b")], false, sql()), (2, "keys"));
+        assert_eq!(summary(&[], &[o("docindex", "", "logs"), o("tool", "", "Nodes")], false, sql()), (1, "indices"));
         assert_eq!(visible_tables(&tables, &[], true), 4);
         let objs = [o("database", "", "master"), o("database", "", "app"), o("schema", "", "sys"), o("schema", "", "dbo"), o("tablesize", "", "dbo.a")];
         assert!(has_tree(&objs) && !has_tree(&[o("tablesize", "", "x")]));
         let open: BTreeSet<String> = ["database", "schema"].map(String::from).into();
-        let shown = labels(&rows(&tables, &objs, &open, true, false, ""));
+        let shown = labels(&rows(&tables, &objs, &open, true, false, "", true));
         assert!(shown.contains(&"  o1".to_string()) && !shown.contains(&"  o0".to_string()), "{shown:?}");
         assert!(shown.contains(&"  dbo".to_string()) && !shown.contains(&"  sys".to_string()), "{shown:?}");
-        let all = labels(&rows(&tables, &objs, &open, true, true, ""));
+        let all = labels(&rows(&tables, &objs, &open, true, true, "", true));
         assert!(all.contains(&"  o0".to_string()) && all.contains(&"  sys".to_string()), "{all:?}");
     }
 
@@ -669,7 +698,7 @@ mod tests {
     fn folded_groups_hide_their_children() {
         let tables = [t("a", false)];
         let objs = [o("index", "", "ix")];
-        let l = labels(&rows(&tables, &objs, &BTreeSet::new(), true, false, ""));
+        let l = labels(&rows(&tables, &objs, &BTreeSet::new(), true, false, "", true));
         assert_eq!(l, ["Tables", "Indexes"]);
     }
 
@@ -677,13 +706,13 @@ mod tests {
     fn a_filter_unfolds_what_matches_and_leaves_out_the_rest() {
         let tables = [t("public.orders", false), t("public.users", false), t("audit.order_log", true)];
         let objs = [o("schema", "", "public"), o("schema", "", "audit"), o("schema", "", "empty"), o("function", "public", "next_order"), o("role", "", "bob")];
-        let r = rows(&tables, &objs, &BTreeSet::new(), true, false, "order");
+        let r = rows(&tables, &objs, &BTreeSet::new(), true, false, "order", true);
         assert_eq!(labels(&r), ["Schemas", "  public", "    Tables", "      t0", "    Functions", "      o3", "  audit", "    Views", "      t2"]);
         assert!(r.iter().any(|r| matches!(r, Row::Group { kind: Kind::Table, count: 1, .. })), "counts are of what matches");
         assert_eq!((hits(&tables, &objs, false, "order"), hits(&tables, &objs, false, "nothing")), (3, 0));
         // Without schemas, and without any tree.
         let flat = [t("a", false), t("order", false)];
-        assert_eq!(labels(&rows(&flat, &[o("index", "", "order_ix")], &BTreeSet::new(), true, false, "order")), ["Tables", "  t1", "Indexes", "  o0"]);
-        assert_eq!(labels(&rows(&flat, &[], &BTreeSet::new(), true, false, "order")), ["t1"]);
+        assert_eq!(labels(&rows(&flat, &[o("index", "", "order_ix")], &BTreeSet::new(), true, false, "order", true)), ["Tables", "  t1", "Indexes", "  o0"]);
+        assert_eq!(labels(&rows(&flat, &[], &BTreeSet::new(), true, false, "order", true)), ["t1"]);
     }
 }

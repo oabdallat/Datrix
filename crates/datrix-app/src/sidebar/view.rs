@@ -161,7 +161,7 @@ impl App {
         let needle = self.sidebar.filter.trim().to_lowercase();
         let found = self.found_in(&c.name, &needle);
         let shut = self.sidebar.shut_conns.contains(&c.name) && !found;
-        let count = |s: &Session| if found { tree::hits(&s.tables, &s.objects, self.sidebar.show_system, &needle) } else { tree::summary(&s.tables, &s.objects, self.sidebar.show_system).0 };
+        let count = |s: &Session| if found { tree::hits(&s.tables, &s.objects, self.sidebar.show_system, &needle) } else { tree::summary(&s.tables, &s.objects, self.sidebar.show_system, self.caps(&s.name)).0 };
         let chips = guard_chips(c);
         let chips_w = if chips.is_some() { 50.0 } else { 0.0 };
         let state: Option<El> = if self.connecting.contains(&c.name) { Some(spinner(12.0).into()) } else { connected.map(|s| meta(count(s).to_string())) };

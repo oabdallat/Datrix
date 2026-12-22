@@ -32,7 +32,7 @@ pub(crate) enum ObjectsMsg {
 
 /// Objects whose stored text is a query or command: opening one runs it straight away.
 pub(crate) fn runs_on_open(kind: &str) -> bool {
-    matches!(kind, "tool" | "job" | "key" | "keypage" | "docindex" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace")
+    matches!(kind, "tool" | "job" | "key" | "keypage" | "docindex" | "collection" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace")
 }
 
 impl App {
@@ -240,9 +240,9 @@ impl App {
             self.status = format!("{} {}: no definition available", o.kind, o.name);
             return Task::none();
         }
-        // A key has one tab, unless its command was changed there.
+        // A key or collection has one tab, unless its command was changed there.
         let same = |t: &Tab| t.session.as_ref() == Some(&sess) && t.table.is_none() && t.editor.text().trim_end() == o.ddl;
-        let id = match self.tabs.iter().find(|t| o.kind == "key" && !self.home && same(t)).map(|t| t.id) {
+        let id = match self.tabs.iter().find(|t| matches!(o.kind.as_str(), "key" | "collection") && !self.home && same(t)).map(|t| t.id) {
             Some(id) => {
                 (self.er, self.drivers.open) = (None, false);
                 id

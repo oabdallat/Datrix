@@ -88,7 +88,7 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - run: cargo build --release --locked -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic -p datrix-odbc -p datrix-jdbc -p datrix-plugins
+      - run: cargo build --release --locked -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic -p datrix-mongodb -p datrix-odbc -p datrix-jdbc -p datrix-plugins
         env:
           DATRIX_REQUIRE_SIDECAR_JAR: "1"
       - name: Pack
@@ -102,6 +102,7 @@ jobs:
             "mysql|MySQL / MariaDB|MySQL and MariaDB servers|$t/datrix-plugin-mysql$x" \
             "redis|Redis / Valkey|Redis and Valkey servers|$t/datrix-plugin-redis$x" \
             "elastic|Elasticsearch / OpenSearch|Elasticsearch and OpenSearch servers|$t/datrix-plugin-elastic$x" \
+            "mongodb|MongoDB|MongoDB servers and Atlas|$t/datrix-plugin-mongodb$x" \
             "odbc|ODBC (generic)|Any database with an ODBC driver (uses the OS driver manager)|$t/datrix-plugin-odbc$x" \
             "jdbc|JDBC (generic)|Any database with a JDBC driver (needs a JDK)|$t/datrix-plugin-jdbc$x"
       - uses: actions/upload-artifact@v4

@@ -45,7 +45,7 @@ Depends: libc6 (>= $glibc), libgcc-s1, libvulkan1, libegl1, libwayland-client0, 
 Recommends: mesa-vulkan-drivers, libgl1-mesa-dri, libodbc2, openssh-client, xdg-desktop-portal
 Description: Desktop database client
  Datrix is a desktop database client. SQLite is built in; drivers for
- PostgreSQL, MySQL/MariaDB, Redis/Valkey, Elasticsearch/OpenSearch, ODBC and
+ PostgreSQL, MySQL/MariaDB, Redis/Valkey, Elasticsearch/OpenSearch, MongoDB, ODBC and
  JDBC are installed from inside the app.
 C
 dpkg-deb --root-owner-group -Zxz --build "$d" "$out/datrix-$v-linux-amd64.deb"

@@ -248,3 +248,25 @@ fn elastic_plugin_console_and_indices_cross_the_process_boundary() {
     assert!(!reg.get("elastic").unwrap().capabilities().transactions);
     c.execute("DELETE /dx-e2e", 1).unwrap();
 }
+
+/// Needs: DATRIX_TEST_PLUGIN_MONGO=<path to datrix-plugin-mongodb exe> and DATRIX_TEST_MONGO=host:port (no auth, no TLS).
+#[test]
+fn mongo_plugin_console_and_collections_cross_the_process_boundary() {
+    let (Ok(exe), Ok(hp)) = (std::env::var("DATRIX_TEST_PLUGIN_MONGO"), std::env::var("DATRIX_TEST_MONGO")) else { return };
+    let (id, name, fields) = host::probe(exe.as_ref(), std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!(id, "mongodb");
+    let mut reg = Registry::default();
+    reg.register(Box::new(ProcessDriver::new(&id, &name, &fields, exe.into())));
+    let (h, p) = hp.rsplit_once(':').unwrap();
+    let options = [("host", h), ("port", p), ("database", "dx_e2e"), ("tls", "off")].into_iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
+    let mut c = reg.connect(&ConnectionConfig { name: "t".into(), driver: "mongodb".into(), options }).unwrap();
+    c.execute(r#"{"dropDatabase": 1}"#, 1).unwrap();
+    assert_eq!(c.execute(r#"{"insert": "people", "documents": [{"_id": 1, "name": "ann"}]}"#, 1).unwrap().affected, Some(1));
+    let rs = c.execute(r#"{"find": "people"}"#, 10).unwrap();
+    assert_eq!((rs.columns, rs.rows), (vec!["_id".to_string(), "name".into()], vec![vec![Value::Int(1), Value::Text("ann".into())]]));
+    assert!(c.execute(r#"{"find": 1}"#, 1).is_err());
+    let objs = c.objects().unwrap();
+    assert!(objs.iter().any(|o| o.kind == "collection" && o.name == "people"), "{objs:?}");
+    assert!(!reg.get("mongodb").unwrap().capabilities().transactions);
+    c.execute(r#"{"dropDatabase": 1}"#, 1).unwrap();
+}

@@ -440,7 +440,7 @@ pub fn bundled_catalog(exe_dir: &Path) -> Catalog {
     };
     cat.jdbc.retain(|d| jdbc::validate(d).is_ok());
     cat.java.retain(|j| j.platform == me && crate::java::validate(j).is_ok());
-    let known = [("postgres", "PostgreSQL"), ("mysql", "MySQL / MariaDB"), ("redis", "Redis / Valkey"), ("elastic", "Elasticsearch / OpenSearch"), ("jdbc", "JDBC (generic)"), ("odbc", "ODBC")];
+    let known = [("postgres", "PostgreSQL"), ("mysql", "MySQL / MariaDB"), ("redis", "Redis / Valkey"), ("elastic", "Elasticsearch / OpenSearch"), ("mongodb", "MongoDB"), ("jdbc", "JDBC (generic)"), ("odbc", "ODBC")];
     for e in std::fs::read_dir(exe_dir).into_iter().flatten().flatten() {
         let file = e.file_name().to_string_lossy().to_string();
         let Some(id) = file.strip_prefix("datrix-plugin-").and_then(|r| r.strip_suffix(std::env::consts::EXE_SUFFIX)) else { continue };

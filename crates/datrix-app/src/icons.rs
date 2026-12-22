@@ -112,6 +112,7 @@ pub fn logo(driver: &str, size: f32) -> Option<Svg<'static, Theme>> {
         "db2" => l!("ibm", 0x45, 0x89, 0xff),
         "redis" => l!("redis", 0xff, 0x44, 0x38),
         "elastic" => l!("elasticsearch", 0x00, 0xbf, 0xb3),
+        "mongodb" => l!("mongodb", 0x47, 0xa2, 0x48),
         _ => return None,
     };
     Some(svg(svg::Handle::from_memory(bytes)).width(size).height(size).style(move |_: &Theme, _| svg::Style { color: Some(c) }))

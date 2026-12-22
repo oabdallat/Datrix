@@ -149,6 +149,9 @@ pub fn changes_schema(sql: &str, lang: &str) -> bool {
     if lang == "REST" {
         return requests(sql).iter().any(|(_, r)| !matches!(rest_method(r), Some("GET" | "HEAD") | None));
     }
+    if lang == "JSON" {
+        return !crate::read_only::reads(sql, lang, datrix_core::Dialect::Ansi);
+    }
     if lang == "CMD" {
         return commands(sql).iter().any(|l| {
             let first = l.split_whitespace().next().unwrap_or_default().to_ascii_lowercase();
@@ -194,6 +197,15 @@ pub fn destructive(sql: &str, lang: &str) -> Option<&'static str> {
                 "POST" if path.ends_with("_delete_by_query") => Some("_delete_by_query deletes every document the query matches."),
                 _ => None,
             }
+        });
+    }
+    if lang == "JSON" {
+        return documents(sql).iter().find_map(|(_, d)| match command_name(d)? {
+            "dropDatabase" => Some("dropDatabase deletes the database with all its collections."),
+            "drop" => Some("drop deletes the whole collection with its documents and indexes."),
+            // shortcut: an empty filter anywhere in it counts; parse the deletes if that asks too often.
+            "delete" if d.split_whitespace().collect::<String>().contains("\"q\":{}") => Some("This delete has an empty filter, so it can remove every document of the collection."),
+            _ => None,
         });
     }
     if lang == "SQL" {
@@ -250,6 +262,60 @@ pub fn requests(text: &str) -> Vec<(usize, String)> {
 pub fn request_at(text: &str, line: usize) -> Option<String> {
     let all = requests(text);
     all.iter().rev().find(|(n, _)| *n <= line).or(all.first()).map(|(_, r)| r.clone())
+}
+
+/// The commands of a MongoDB console (`lang` "JSON") with the line each starts on: each top-level JSON object, and
+/// each run of other text outside them (so the driver can say what is wrong with it). `//` and `#` comment lines are
+/// left out, as the driver leaves them out.
+pub fn documents(text: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = vec![];
+    let (mut depth, mut in_str, mut esc, mut junk) = (0usize, false, false, false);
+    for (n, l) in text.split('\n').enumerate() {
+        if l.trim_start().starts_with("//") || l.trim_start().starts_with('#') {
+            continue;
+        }
+        for ch in l.chars() {
+            // An object behind other text on its line belongs to that text, which the driver then rejects as a whole.
+            if depth == 0 && !ch.is_whitespace() && !junk {
+                out.push((n, String::new()));
+                junk = ch != '{';
+            }
+            if let (Some((_, d)), true) = (out.last_mut(), depth > 0 || !ch.is_whitespace() || junk) {
+                d.push(ch);
+            }
+            if in_str {
+                (esc, in_str) = (!esc && ch == '\\', esc || ch != '"');
+            } else if depth > 0 || (ch == '{' && !junk) {
+                match ch {
+                    '"' => in_str = true,
+                    '{' | '[' => depth += 1,
+                    '}' | ']' => depth -= 1,
+                    _ => {}
+                }
+            }
+        }
+        junk = false;
+        if let (Some((_, d)), true) = (out.last_mut(), depth > 0) {
+            d.push('\n');
+        }
+    }
+    for (_, d) in &mut out {
+        d.truncate(d.trim_end().len());
+    }
+    out
+}
+
+/// The MongoDB console command the cursor's line is in (before the first one: the first); None when there are none.
+pub fn document_at(text: &str, line: usize) -> Option<String> {
+    let all = documents(text);
+    all.iter().rev().find(|(n, _)| *n <= line).or(all.first()).map(|(_, d)| d.clone())
+}
+
+/// The name of a MongoDB command (its first key); None when it has none or spells it with escapes.
+pub fn command_name(doc: &str) -> Option<&str> {
+    let rest = doc.strip_prefix('{')?.trim_start().strip_prefix('"')?;
+    let name = &rest[..rest.find('"')?];
+    (!name.contains('\\')).then_some(name)
 }
 
 /// True for a statement that only reads, so re-running it (Refresh, after an edit or import) cannot
@@ -402,6 +468,22 @@ select \"x;\"", "/* ; */ select 1"]);
         assert_eq!(request_at(t, 5).unwrap().lines().next(), Some("POST /logs/_search"));
         assert_eq!(request_at("SELECT * FROM logs", 0), None, "SQL");
         assert!(requests("GET").is_empty(), "a method alone is not a request line");
+    }
+
+    #[test]
+    fn mongo_console_command_under_the_cursor() {
+        let t = "// list\n{\"find\": \"u\"} {\"ping\": 1}\n\n{\"insert\": \"u\",\n # note {\n \"documents\": [{\"s\": \"}\\\"{\"}]}\njunk here\n";
+        let all = documents(t);
+        assert_eq!(all.iter().map(|(n, _)| *n).collect::<Vec<_>>(), [1, 1, 3, 6]);
+        assert_eq!(all[2].1, "{\"insert\": \"u\",\n \"documents\": [{\"s\": \"}\\\"{\"}]}", "braces and escaped quotes in strings, a comment line left out");
+        assert_eq!(all[3].1, "junk here", "text that is no object is a command too, which the driver rejects");
+        assert_eq!(documents("find {\"drop\": \"u\"}"), [(0, "find {\"drop\": \"u\"}".to_string())], "not run as the object alone");
+        assert_eq!(document_at(t, 0).as_deref(), Some("{\"find\": \"u\"}"), "above the first command");
+        assert_eq!(document_at(t, 4).unwrap().lines().next(), Some("{\"insert\": \"u\","));
+        assert_eq!((command_name("{ \"find\": 1}"), command_name("{\"\\u0066\": 1}"), command_name("[]")), (Some("find"), None, None));
+        assert!(destructive("{\"find\": \"u\"}\n{\"dropDatabase\": 1}", "JSON").is_some() && destructive("{\"delete\": \"u\", \"deletes\": [{\"q\": { }, \"limit\": 0}]}", "JSON").is_some());
+        assert!(destructive("{\"delete\": \"u\", \"deletes\": [{\"q\": {\"a\": 1}, \"limit\": 1}]}", "JSON").is_none());
+        assert!(changes_schema("{\"insert\": \"u\", \"documents\": []}", "JSON") && !changes_schema("{\"find\": \"u\"}", "JSON"));
     }
 
     #[test]

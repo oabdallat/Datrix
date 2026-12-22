@@ -57,6 +57,7 @@ impl App {
             None if tab.session.as_deref().is_some_and(|s| self.session(s).is_none()) => empty("Not connected", "This tab belongs to a connection that is not open. Connect to run it."),
             None => empty("Ready", match self.lang(tab.session.as_deref()) {
                 "CMD" => "Write a command and press Ctrl + Enter, or click a key in the sidebar.",
+                "JSON" => "Write a command like {\"find\": \"users\"} and press Ctrl + Enter, or click a collection in the sidebar.",
                 _ => "Write a query and press Ctrl + Enter, or right-click a table in the sidebar.",
             }),
             Some(Err(e)) => container(scrollable(container(text(e.clone()).size(12.5)).padding([8, 12]).width(Fill).style(th::banner(false))).style(th::scroll)).padding(12).into(),

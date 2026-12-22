@@ -52,6 +52,7 @@ impl App {
             Some("db2") => "db2",
             Some("redis") => "redis",
             Some("elastic") => "elastic",
+            Some("mongodb") => "mongodb",
             _ => "other",
         }
     }
@@ -63,13 +64,9 @@ impl App {
     }
 
     /// Label of what the session's editor holds: SQL, commands for a Redis / Valkey console, or requests (and SQL)
-    /// for an Elasticsearch / OpenSearch console.
+    /// for an Elasticsearch / OpenSearch console, or command documents for a MongoDB console.
     pub(crate) fn lang(&self, sess: Option<&str>) -> &'static str {
-        match sess.map(|s| self.flavor(s)) {
-            Some("redis") => "CMD",
-            Some("elastic") => "REST",
-            _ => "SQL",
-        }
+        sess.map_or("SQL", |s| self.caps(s).query_language.label())
     }
 
     /// Statement prefix that asks the session's database for a query plan, when Datrix supports one there.
