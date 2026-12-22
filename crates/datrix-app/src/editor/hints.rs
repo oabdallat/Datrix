@@ -85,8 +85,8 @@ impl App {
         let cur = t.editor.cursor();
         let lang = self.lang(t.session.as_deref());
         let text = t.editor.text();
-        // A Redis console takes commands, not SQL; an Elasticsearch console takes both.
-        if cur.selection.is_some() || t.table.is_some() || !t.show_sql || lang == "CMD" || (lang == "REST" && !sqlsplit::requests(&text).is_empty()) {
+        // Redis and MongoDB consoles take commands, not SQL; an Elasticsearch console takes both.
+        if cur.selection.is_some() || t.table.is_some() || !t.show_sql || matches!(lang, "CMD" | "JSON") || (lang == "REST" && !sqlsplit::requests(&text).is_empty()) {
             self.editor.hints = None;
             return Task::none();
         }

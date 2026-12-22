@@ -152,6 +152,20 @@ count. `tables()` is empty; `objects()` lists indices and data streams (kind `do
 and cluster tools. The app's REST console runs the request under the cursor and asks before deleting whole indices
 or data streams, and before `_delete_by_query`. SQL follows its cursor up to the row limit and closes it.
 
+## Document databases (MongoDB)
+
+`datrix-mongodb` uses the same port through the official `mongodb` crate (sync API). The editor is a console of
+database commands written as JSON documents (Extended JSON: `{"$oid": "..."}`), one after another:
+`{"find": "users", "filter": {...}}`, `{"aggregate": "users", "pipeline": [...]}`. A command runs in the connection's
+database, or in the one its `"$db"` key names. Cursor commands (`find`, `aggregate`, `listCollections`,
+`listIndexes`) are read up to the row limit and the cursor is then killed; their documents become one column per
+top-level field, nested values as relaxed Extended JSON text. Writes report `n` (`nModified` for updates) unless the
+reply has `writeErrors`, which are shown instead. `objects()` lists databases (the current one marked, so another
+opens as `connection / database`), the current database's collections (kind `collection`, a click runs a `find`)
+and server tools. The app's console (`lang` "JSON") runs the document under the cursor (`sqlsplit::documents`);
+read-only allows only known read commands, and an aggregation with `$out` / `$merge` counts as a write. It asks before
+`drop`, `dropDatabase` and a `delete` with an empty filter.
+
 ## Read-only and production connections
 
 `environment` and `read_only` are saved in `ConnectionConfig::options`, not as fields: the struct is also sent to the

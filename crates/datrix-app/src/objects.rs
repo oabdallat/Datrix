@@ -32,7 +32,7 @@ pub(crate) enum ObjectsMsg {
 
 /// Objects whose stored text is a query or command: opening one runs it straight away.
 pub(crate) fn runs_on_open(kind: &str) -> bool {
-    matches!(kind, "tool" | "job" | "key" | "keypage" | "docindex" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace")
+    matches!(kind, "tool" | "job" | "key" | "keypage" | "docindex" | "collection" | "sys" | "datatype" | "eventtrigger" | "publication" | "subscription" | "tablespace")
 }
 
 impl App {

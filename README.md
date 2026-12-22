@@ -30,8 +30,8 @@ cargo run -p datrix-app
 Only SQLite is built in. To use the other drivers from a local build (close Datrix first):
 
 ```sh
-cargo build -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic -p datrix-odbc -p datrix-jdbc
-cargo run -p datrix-plugins --example dev_install -- target/debug postgres mysql redis elastic odbc jdbc
+cargo build -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic -p datrix-mongodb -p datrix-odbc -p datrix-jdbc
+cargo run -p datrix-plugins --example dev_install -- target/debug postgres mysql redis elastic mongodb odbc jdbc
 ```
 
 ## Test
@@ -51,7 +51,7 @@ Tests that need a real database skip themselves unless you set their `DATRIX_TES
 | `datrix-app` | The iced user interface |
 | `datrix-application` | Use cases: queries and commands |
 | `datrix-core` | Domain types and the driver traits |
-| `datrix-sqlite`, `-postgres`, `-mysql`, `-redis`, `-elastic`, `-odbc`, `-jdbc` | Drivers; all but SQLite run as separate plugin processes |
+| `datrix-sqlite`, `-postgres`, `-mysql`, `-redis`, `-elastic`, `-mongodb`, `-odbc`, `-jdbc` | Drivers; all but SQLite run as separate plugin processes |
 | `datrix-plugins`, `datrix-plugin-api` | Plugin host, signed catalog and wire protocol |
 | `datrix-store`, `datrix-tunnel` | Saved connections and keyring; SSH tunnels |
 | `datrix-contract` | One test suite every driver must pass, and the layering test |

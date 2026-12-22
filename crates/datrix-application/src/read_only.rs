@@ -1,6 +1,6 @@
 //! Read-only connections: a wrapper every use case and the console go through, so no path to the database can skip it.
 
-use crate::queries::sqlsplit::{code_words, commands, readings, requests, worded};
+use crate::queries::sqlsplit::{code_words, command_name, commands, documents, readings, requests, worded};
 use datrix_core::{Canceller, Capabilities, ColumnInfo, Connection, DbObject, Dialect, Error, ForeignKey, Result, ResultSet, Sink, StreamEnd, TableInfo, TableRef};
 
 pub const REFUSED: &str = "Not run: this connection is read-only, and only statements known to read are allowed. Turn Read-only off in the connection's settings to change data.";
@@ -19,7 +19,8 @@ struct ReadOnly {
     in_tx: bool,
 }
 
-/// Makes `inner` read-only. `lang` is the console's language: "SQL", "CMD" (Redis / Valkey) or "REST" (Elasticsearch / OpenSearch).
+/// Makes `inner` read-only. `lang` is the console's language: "SQL", "CMD" (Redis / Valkey), "REST" (Elasticsearch /
+/// OpenSearch) or "JSON" (MongoDB).
 pub fn wrap(inner: Box<dyn Connection>, lang: &'static str, caps: Capabilities, d: Dialect) -> Box<dyn Connection> {
     // ODBC and JDBC only know their database by its dialect.
     let mut c = ReadOnly { inner, lang, dialect: d, session: caps.read_only_session.or_else(|| d.read_only_session()), in_tx: false };
@@ -117,6 +118,7 @@ pub fn reads(text: &str, lang: &str, d: Dialect) -> bool {
     match lang {
         "CMD" => commands(text).into_iter().all(command_reads),
         "REST" if !requests(text).is_empty() => requests(text).iter().all(|(_, r)| request_reads(r)),
+        "JSON" => documents(text).iter().all(|(_, d)| document_reads(d)),
         // MySQL and MariaDB run what is in these comments.
         _ => !text.contains("/*!") && !text.contains("/*M!") && readings(d).into_iter().all(|l| worded(text, l).iter().all(|(a, b, w)| statement_reads(&text[*a..*b], w, d))),
     }
@@ -214,11 +216,25 @@ fn request_reads(r: &str) -> bool {
         }
 }
 
+/// A MongoDB console command, by its name. An aggregation that writes its result (`$out`, `$merge`) is a write, and
+/// JSON can spell a letter as `\u0024`.
+fn document_reads(d: &str) -> bool {
+    let reads = matches!(
+        command_name(d).unwrap_or_default(),
+        "find" | "aggregate" | "count" | "distinct" | "explain" | "listCollections" | "listDatabases" | "listIndexes" | "dbStats" | "collStats" | "dataSize" | "serverStatus"
+            | "buildInfo" | "hostInfo" | "ping" | "hello" | "isMaster" | "ismaster" | "currentOp" | "connectionStatus" | "usersInfo" | "rolesInfo" | "replSetGetStatus" | "getLog"
+            | "top" | "getParameter" | "getCmdLineOpts" | "listCommands" | "whatsmyuri"
+    );
+    reads && !d.contains("\\u") && !d.contains("\"$out\"") && !d.contains("\"$merge\"")
+}
+
 /// `text` updates, deletes, drops or truncates something, so a production connection asks first.
 pub fn destroys(text: &str, lang: &str, d: Dialect) -> bool {
     match lang {
         "CMD" => commands(text).into_iter().any(command_destroys),
         "REST" if !requests(text).is_empty() => requests(text).iter().any(|(_, r)| request_destroys(r)),
+        // Anything but a read or a command that only adds.
+        "JSON" => documents(text).iter().any(|(_, d)| !document_reads(d) && !matches!(command_name(d), Some("insert" | "create" | "createIndexes"))),
         _ => readings(d).into_iter().any(|l| worded(text, l).into_iter().any(|(a, b, w)| statement_destroys(&text[a..b], w, d))),
     }
 }
@@ -309,6 +325,13 @@ mod tests {
         ] {
             assert_eq!(reads(text, "REST", Dialect::Ansi), ok, "{text}");
         }
+        for (text, ok) in [
+            ("{\"find\": \"u\", \"filter\": {\"a\": \"delete\"}}\n// {\"drop\": \"u\"}", true), ("{\"aggregate\": \"u\", \"pipeline\": [], \"$db\": \"x\"}", true), ("{\"serverStatus\": 1}", true), ("", true),
+            ("{\"find\": \"u\"}\n{\"delete\": \"u\", \"deletes\": []}", false), ("{\"aggregate\": \"u\", \"pipeline\": [{\"$out\": \"v\"}]}", false), ("{\"aggregate\": \"u\", \"pipeline\": [{\"\\u0024merge\": \"v\"}]}", false),
+            ("{\"\\u0066ind\": \"u\"}", false), ("{\"Find\": \"u\"}", false), ("find users", false), ("{\"$db\": \"a\", \"drop\": \"u\"}", false), ("{\"insert\": \"u\", \"documents\": [{\"x\": \"}{\\\"find\"}]}", false),
+        ] {
+            assert_eq!(reads(text, "JSON", Dialect::Ansi), ok, "{text}");
+        }
     }
 
     #[test]
@@ -327,6 +350,9 @@ mod tests {
             ("POST /_bulk\n{\"update\":{\"_id\":\"1\"}}\n{\"doc\":{}}", true), ("POST /logs/_bulk\n{\"index\":{}}\n{\"a\":\"delete\"}", false),
         ] {
             assert_eq!(destroys(text, "REST", Dialect::Ansi), yes, "{text}");
+        }
+        for (text, yes) in [("{\"update\": \"u\", \"updates\": []}", true), ("{\"drop\": \"u\"}", true), ("{\"nosuch\": 1}", true), ("{\"insert\": \"u\", \"documents\": []}", false), ("{\"find\": \"u\"}", false)] {
+            assert_eq!(destroys(text, "JSON", Dialect::Ansi), yes, "{text}");
         }
     }
 

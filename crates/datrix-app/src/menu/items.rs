@@ -261,9 +261,9 @@ impl App {
         groups(vec![make.map(|a| self.create_item(s, schema, a, format!("Create {}...", a.label().to_lowercase()))).into_iter().collect(), last])
     }
 
-    /// Redis and Elasticsearch: commands instead of SQL, no tables to create or diagram.
+    /// Redis, Elasticsearch and MongoDB: commands instead of SQL, no tables to create or diagram.
     pub(crate) fn console(&self, s: &str) -> bool {
-        matches!(self.flavor(s), "redis" | "elastic")
+        matches!(self.flavor(s), "redis" | "elastic" | "mongodb")
     }
 
     fn system_item(&self) -> Mi {

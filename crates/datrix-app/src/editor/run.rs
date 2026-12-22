@@ -41,10 +41,14 @@ impl App {
         let lang = self.lang(self.active_tab().session.as_deref());
         let Some(t) = self.tab(id) else { return Task::none() };
         // The selection if there is one, else the statement under the cursor (its line, on a command console;
-        // its request, on a REST console, where text without request lines is SQL).
+        // its request, on a REST console, where text without request lines is SQL; its JSON document, on a MongoDB console).
         let text = t.editor.text();
         let cur = t.editor.cursor().position;
-        let rest = if lang == "REST" { sqlsplit::request_at(&text, cur.line) } else { None };
+        let rest = match lang {
+            "REST" => sqlsplit::request_at(&text, cur.line),
+            "JSON" => sqlsplit::document_at(&text, cur.line),
+            _ => None,
+        };
         let mut sql = match t.editor.selection().filter(|s| !s.trim().is_empty()) {
             Some(sel) => sel,
             None if rest.is_some() => rest.unwrap_or_default(),
@@ -119,8 +123,13 @@ impl App {
         {
             return self.update(Msg::Menu(MenuMsg::Ask(format!("{what} Run the script?"), "Run", Box::new(Msg::Editor(EditorMsg::RunScriptConfirmed)))));
         }
-        let rest = if lang == "REST" { sqlsplit::requests(&text) } else { vec![] };
-        // A command console runs line by line, a REST console request by request; SQL statement by statement.
+        let rest = match lang {
+            "REST" => sqlsplit::requests(&text),
+            "JSON" => sqlsplit::documents(&text),
+            _ => vec![],
+        };
+        // A command console runs line by line, a REST console request by request, a MongoDB console document by
+        // document; SQL statement by statement.
         let mut list: std::collections::VecDeque<String> = if lang == "CMD" {
             sqlsplit::commands(&text).into_iter().map(str::to_string).collect()
         } else if !rest.is_empty() {

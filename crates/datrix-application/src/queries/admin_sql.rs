@@ -270,7 +270,7 @@ fn target(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static str, Strin
     let pg = flavor == "postgres";
     let current = o.detail.contains("current");
     Some(match o.kind.as_str() {
-        _ if matches!(flavor, "redis" | "elastic") => return None,
+        _ if matches!(flavor, "redis" | "elastic" | "mongodb") => return None,
         "table" => ("TABLE", full),
         "view" => ("VIEW", full),
         "matview" => ("MATERIALIZED VIEW", full),

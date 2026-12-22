@@ -384,10 +384,11 @@ pub struct Capabilities {
 
 impl Capabilities {
     pub fn for_driver(id: &str) -> Self {
-        // ODBC exposes no portable foreign-key metadata; Redis (MULTI is not BEGIN) and Elasticsearch have neither.
+        // ODBC exposes no portable foreign-key metadata; Redis (MULTI is not BEGIN), Elasticsearch and MongoDB (whose
+        // transactions span commands of a session, not a console) have neither.
         let read_only_session = if id == "sqlite" { Some("PRAGMA query_only = ON") } else { Dialect::for_driver(id).read_only_session() };
         match id {
-            "redis" | "elastic" => Capabilities { transactions: false, foreign_keys: false, read_only_session },
+            "redis" | "elastic" | "mongodb" => Capabilities { transactions: false, foreign_keys: false, read_only_session },
             _ => Capabilities { transactions: true, foreign_keys: id != "odbc", read_only_session },
         }
     }
@@ -556,6 +557,7 @@ pub const KNOWN_DRIVERS: &[KnownDriver] = &[
     KnownDriver { id: "mysql", name: "MySQL / MariaDB", blurb: "Server over the network" },
     KnownDriver { id: "redis", name: "Redis / Valkey", blurb: "Key-value server, command console" },
     KnownDriver { id: "elastic", name: "Elasticsearch / OpenSearch", blurb: "Search server, REST console and SQL" },
+    KnownDriver { id: "mongodb", name: "MongoDB", blurb: "Document database, JSON command console" },
     KnownDriver { id: "odbc", name: "ODBC (generic)", blurb: "Any database with an ODBC driver" },
     KnownDriver { id: "jdbc", name: "JDBC (custom jar, needs Java)", blurb: "Any database: point Datrix at a JDBC driver jar yourself" },
 ];
@@ -596,6 +598,17 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
             FieldSpec::new("api_key", "API key (optional)", Password, ""),
             FieldSpec::new("tls", "Use HTTPS", Toggle, "on"),
             FieldSpec::new("verify", "Verify server certificate", Toggle, "on"),
+        ],
+        // A connection string (replica sets, `mongodb+srv://`) wins over host and port; user and password win over its own.
+        "mongodb" => vec![
+            FieldSpec::new("host", "Host", Text, "localhost"),
+            FieldSpec::new("port", "Port", Number, "27017"),
+            FieldSpec::new("database", "Database", Text, ""),
+            FieldSpec::new("user", "User (optional)", Text, ""),
+            FieldSpec::new("password", "Password", Password, ""),
+            FieldSpec::new("auth_source", "Authentication database (empty = admin)", Text, ""),
+            FieldSpec::new("tls", "Use TLS (verify server certificate)", Toggle, "on"),
+            FieldSpec::new("uri", "Connection string (optional, mongodb:// or mongodb+srv://, without the password)", Text, ""),
         ],
         "odbc" => vec![
             FieldSpec::new("connection_string", "DSN or connection string (e.g. DSN=mydb or Driver={...};Server=...)", Text, ""),

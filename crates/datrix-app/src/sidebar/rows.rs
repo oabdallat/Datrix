@@ -66,7 +66,7 @@ fn kind_icon(kind: tree::Kind) -> Ico {
         tree::Kind::Storage => Ico::Drive,
         tree::Kind::Job => Ico::Clock,
         tree::Kind::Key => Ico::Key,
-        tree::Kind::DocIndex => Ico::Layers,
+        tree::Kind::DocIndex | tree::Kind::Collection => Ico::Layers,
         tree::Kind::Admin => Ico::Shield,
         tree::Kind::SysInfo => Ico::Info,
         tree::Kind::Sys => Ico::Folder,
@@ -93,7 +93,7 @@ fn object_icon(o: &DbObject) -> Ico {
         "tablespace" => Ico::Drive,
         "job" => Ico::Clock,
         "key" => Ico::Key,
-        "docindex" => Ico::Layers,
+        "docindex" | "collection" => Ico::Layers,
         "keypage" => Ico::More,
         "sys" => Ico::Hash,
         "tool" => match o.name.as_str() {

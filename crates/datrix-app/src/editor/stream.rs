@@ -186,7 +186,7 @@ impl App {
             None => format!("{} \u{b7} {} ms{more}", count_of(n as u64, "row"), end.elapsed_ms),
         };
         // Only a schema change needs the (expensive) metadata crawl; plain DML does not.
-        let changed = t.session.clone().filter(|_| (end.affected.is_some() || lang == "CMD") && sqlsplit::changes_schema(&t.sql, lang));
+        let changed = t.session.clone().filter(|_| (end.affected.is_some() || matches!(lang, "CMD" | "JSON")) && sqlsplit::changes_schema(&t.sql, lang));
         // The next statement of a running script: (its number, how many there are, its text).
         let mut next = None;
         if cancelled {

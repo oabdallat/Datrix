@@ -42,6 +42,8 @@ pub enum Kind {
     Key,
     /// Elasticsearch / OpenSearch indices and data streams.
     DocIndex,
+    /// MongoDB collections and views.
+    Collection,
     /// Connection-level "Administer" heading (sessions, locks, jobs).
     Admin,
     /// Connection-level "System Info" heading, and the groups inside it.
@@ -83,6 +85,7 @@ impl Kind {
             Kind::Job => "Jobs",
             Kind::Key => "Keys",
             Kind::DocIndex => "Indices",
+            Kind::Collection => "Collections",
             Kind::Admin => "Administer",
             Kind::SysInfo => "System Info",
             Kind::Sys => "",
@@ -119,6 +122,7 @@ impl Kind {
             "job" => Kind::Job,
             "key" => Kind::Key,
             "docindex" => Kind::DocIndex,
+            "collection" => Kind::Collection,
             "sys" => Kind::Sys,
             _ => return None,
         })
@@ -197,7 +201,7 @@ fn schema_of(t: &TableRef) -> &str {
 /// Kinds listed inside a schema, in display order.
 const IN_SCHEMA: [Kind; 13] = [Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Kinds listed at the top of a schema-less database, after tables and views.
-const PLAIN: [Kind; 15] = [Kind::Key, Kind::DocIndex, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
+const PLAIN: [Kind; 16] = [Kind::Key, Kind::DocIndex, Kind::Collection, Kind::ForeignTable, Kind::ExternalTable, Kind::Dictionary, Kind::Matview, Kind::Sequence, Kind::Synonym, Kind::DataType, Kind::Package, Kind::Aggregate, Kind::Function, Kind::Procedure, Kind::Index, Kind::Trigger];
 /// Groups of a database that sit beside its schemas, in display order.
 const DB_LEVEL: [Kind; 9] = [Kind::DbTrigger, Kind::Event, Kind::EventTrigger, Kind::Publication, Kind::Subscription, Kind::Extension, Kind::Storage, Kind::Role, Kind::User];
 
@@ -269,6 +273,9 @@ pub fn summary(tables: &[TableInfo], objects: &[DbObject], system: bool) -> (usi
     }
     if tables.is_empty() && objects.iter().any(|o| o.kind == "docindex") {
         return (objects.iter().filter(|o| o.kind == "docindex").count(), "indices");
+    }
+    if tables.is_empty() && objects.iter().any(|o| o.kind == "collection") {
+        return (objects.iter().filter(|o| o.kind == "collection").count(), "collections");
     }
     (visible_tables(tables, objects, system), "tables")
 }
@@ -428,8 +435,9 @@ pub fn rows(tables: &[TableInfo], objects: &[DbObject], open: &BTreeSet<String>,
     if plain {
         // No schemas (MySQL, SQLite): tables and views, then the rest, straight under the connection.
         let tabs: Vec<usize> = (0..tables.len()).filter(|&i| !tables[i].is_view && vis(i)).collect();
-        // A key-value store or search server (keys or indices, no tables) gets no empty Tables folder.
-        let kv = tabs.is_empty() && (key_store(objects) || objects.iter().any(|o| o.kind == "docindex"));
+        // A key-value store, search server or document database (keys, indices or collections, no tables) gets no
+        // empty Tables folder.
+        let kv = tabs.is_empty() && (key_store(objects) || objects.iter().any(|o| matches!(o.kind.as_str(), "docindex" | "collection")));
         if !kv && group(&mut out, "table".into(), Kind::Table, tabs.len(), 0) {
             out.extend(tabs.into_iter().map(|idx| Row::Table { idx, depth: 1 }));
         }
