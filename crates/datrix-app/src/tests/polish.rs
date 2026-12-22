@@ -170,6 +170,11 @@ fn a_connection_is_duplicated_and_moved_from_its_menu() {
     assert_eq!(saved.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["a", "a copy", "a copy 2"]);
     assert!(saved.iter().all(|c| c.options["path"] == "/tmp/x.db"));
     assert_eq!((store.layout().unwrap().folder_of("a copy"), store.layout().unwrap().folder_of("a")), ("work", ""));
+    // Folders start folded: a move into a nested one unfolds it and the folders around it.
+    t.app.sidebar.layout.add("work", "prod").unwrap();
+    t.app.sidebar.collapsed = ["work".to_string(), "work/prod".to_string()].into();
+    t.send(Msg::Sidebar(SidebarMsg::MoveConn("a copy 2".into(), "work/prod".into())));
+    assert!(t.app.sidebar.collapsed.is_empty());
 }
 
 #[test]
