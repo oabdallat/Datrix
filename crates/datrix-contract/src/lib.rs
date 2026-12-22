@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 pub fn run(driver: &dyn Driver, cfg: &ConnectionConfig) {
     let id = driver.id();
+    assert!(driver.capabilities().tables, "{id}: has no tables, so its contract is console()");
     let mut c = driver.connect(cfg).unwrap_or_else(|e| panic!("{id}: connect: {e}"));
 
     // clean slate (child first because of the foreign key)
@@ -67,6 +68,52 @@ pub fn run(driver: &dyn Driver, cfg: &ConnectionConfig) {
     dotted_name(driver, c.as_mut());
     streaming(id, c.as_mut());
     cancelling(id, c);
+}
+
+/// The contract for a driver without tables (`Capabilities::tables` false: Redis, Elasticsearch, MongoDB). Its editor
+/// is a console in its own query language and its sidebar is what `objects()` lists, so the clauses use only the
+/// commands its tools hold; nothing has to exist on the server, and nothing is written.
+pub fn console(driver: &dyn Driver, cfg: &ConnectionConfig) {
+    let id = driver.id();
+    // Transactions and foreign keys are capabilities of their own, tested where a driver claims them.
+    assert!(!driver.capabilities().tables, "{id}: has tables, so its contract is run()");
+    let mut c = driver.connect(cfg).unwrap_or_else(|e| panic!("{id}: connect: {e}"));
+
+    // 1. no tables, and asking is no error
+    assert!(c.tables().unwrap_or_else(|e| panic!("{id}: tables(): {e}")).is_empty(), "{id}: tables() is empty");
+    assert!(c.columns(&"ct_none".into()).unwrap_or_else(|e| panic!("{id}: columns(): {e}")).is_empty(), "{id}: columns() is empty");
+
+    // 2. the sidebar's tools: each runs, or fails without taking the connection along (a replica set tool on a single
+    // server); at least one runs. 3. The row limit, for every kind of reply: a cut result says so, a whole one does not.
+    // Tools show live state, so their row count may move by a row or two between calls: only a reply with 3 rows or
+    // more must come back cut at limit 1.
+    let tools: Vec<String> = c.objects().unwrap_or_else(|e| panic!("{id}: objects(): {e}")).into_iter().filter(|o| o.kind == "tool").map(|o| o.ddl).collect();
+    let mut good = None;
+    for t in &tools {
+        match c.execute(t, 100_000) {
+            Ok(all) => {
+                assert!(!all.truncated, "{id}: `{t}` says it was cut, with room for {} rows", all.rows.len());
+                let one = c.execute(t, 1).unwrap_or_else(|e| panic!("{id}: `{t}` with limit 1: {e}"));
+                assert!(one.rows.len() <= 1, "{id}: `{t}` with limit 1 gave {} rows", one.rows.len());
+                assert!(one.truncated || all.rows.len() < 3, "{id}: `{t}` cut {} rows to 1 without saying so", all.rows.len());
+                good.get_or_insert(t.clone());
+            }
+            Err(e) => assert!(!c.lost(), "{id}: `{t}` failed ({e}) and lost the connection"),
+        }
+    }
+    let good = good.unwrap_or_else(|| panic!("{id}: none of the tools runs: {tools:?}"));
+
+    // 4. what is no command fails, and the connection survives it
+    assert!(c.execute("not a command (datrix contract)", 1).is_err(), "{id}: nonsense must fail");
+    assert!(c.execute(&good, 1).is_ok() && !c.lost(), "{id}: connection usable after an error");
+
+    // 5. streaming (the default: the whole result in batches) keeps to the limit too
+    let mut rows = 0;
+    let end = c.stream(&good, 1, &mut |b| {
+        rows += b.rows.len();
+        ControlFlow::Continue(())
+    });
+    assert!(end.is_ok() && rows <= 1, "{id}: stream with limit 1: {rows} rows");
 }
 
 /// 6b. A dot in a table's name is part of the name: the listed table can be described, read and written.

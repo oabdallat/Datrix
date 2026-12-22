@@ -1161,8 +1161,11 @@ name = "datrix-contract"
 version = "0.1.1"
 dependencies = [
  "datrix-core",
+ "datrix-elastic",
+ "datrix-mongodb",
  "datrix-mysql",
  "datrix-postgres",
+ "datrix-redis",
  "datrix-sqlite",
 ]
 

@@ -208,6 +208,9 @@ impl Connection for MongoConn {
         for cmd in commands(sql)? {
             rs = self.run(cmd, limit)?;
         }
+        // Cursors stop at the limit themselves; other replies (field/value rows, write errors) are cut here.
+        rs.truncated |= rs.rows.len() > limit;
+        rs.rows.truncate(limit);
         rs.elapsed_ms = start.elapsed().as_millis();
         Ok(rs)
     }

@@ -19,11 +19,10 @@ struct ReadOnly {
     in_tx: bool,
 }
 
-/// Makes `inner` read-only. `lang` is the console's language: "SQL", "CMD" (Redis / Valkey), "REST" (Elasticsearch /
-/// OpenSearch) or "JSON" (MongoDB).
-pub fn wrap(inner: Box<dyn Connection>, lang: &'static str, caps: Capabilities, d: Dialect) -> Box<dyn Connection> {
+/// Makes `inner` read-only. What it lets through is judged in the driver's query language (`caps.query_language`).
+pub fn wrap(inner: Box<dyn Connection>, caps: Capabilities, d: Dialect) -> Box<dyn Connection> {
     // ODBC and JDBC only know their database by its dialect.
-    let mut c = ReadOnly { inner, lang, dialect: d, session: caps.read_only_session.or_else(|| d.read_only_session()), in_tx: false };
+    let mut c = ReadOnly { inner, lang: caps.query_language.label(), dialect: d, session: caps.read_only_session.or_else(|| d.read_only_session()), in_tx: false };
     c.lock_session();
     Box::new(c)
 }
@@ -406,7 +405,7 @@ mod tests {
 
     #[test]
     fn nothing_is_written_through_a_read_only_connection() {
-        let mut c = wrap(sqlite(), "SQL", Capabilities::for_driver("sqlite"), Dialect::Ansi);
+        let mut c = wrap(sqlite(), Capabilities::for_driver("sqlite"), Dialect::Ansi);
         let t = TableRef::new("", "t");
         let e = crate::commands::insert_row::execute(c.as_mut(), Dialect::Ansi, &t, &[("a".to_string(), "2".to_string())].into()).unwrap_err();
         assert!(e.to_string().contains("read-only"), "{e}");
@@ -415,6 +414,16 @@ mod tests {
         assert_eq!(c.tables().unwrap().len(), 1);
         // The database refuses too, should a write ever look like a read.
         assert_eq!(c.execute("PRAGMA query_only", 1).unwrap().rows[0][0], datrix_core::Value::Int(1));
+    }
+
+    #[test]
+    fn the_driver_language_decides_what_reads() {
+        // A MongoDB connection: its commands are judged as MongoDB commands, not as SQL.
+        let caps = Capabilities::for_driver("mongodb");
+        let mut c = wrap(sqlite(), Capabilities { read_only_session: None, ..caps }, Dialect::Ansi);
+        assert_eq!(c.execute("{\"drop\": \"t\"}", 1).unwrap_err().to_string(), REFUSED);
+        assert_eq!(c.execute("SELECT 1", 1).unwrap_err().to_string(), REFUSED, "SQL is no MongoDB command");
+        assert_ne!(c.execute("{\"find\": \"t\"}", 1).unwrap_err().to_string(), REFUSED, "a read gets through (SQLite then fails on it)");
     }
 
     /// The server itself refuses writes, also in a transaction, and PostgreSQL keeps nothing of it afterwards. Needs

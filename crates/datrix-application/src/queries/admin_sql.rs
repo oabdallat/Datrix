@@ -270,7 +270,6 @@ fn target(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static str, Strin
     let pg = flavor == "postgres";
     let current = o.detail.contains("current");
     Some(match o.kind.as_str() {
-        _ if matches!(flavor, "redis" | "elastic" | "mongodb") => return None,
         "table" => ("TABLE", full),
         "view" => ("VIEW", full),
         "matview" => ("MATERIALIZED VIEW", full),
@@ -471,7 +470,6 @@ mod tests {
         let h2 = drop_sql("other", Dialect::Ansi, &o("sequence", "public", "S", "", "")).unwrap().1;
         assert_eq!(h2, "DROP SEQUENCE \"S\";\n", "its schema is really PUBLIC");
         assert!(sql(Admin::Table, "other", Dialect::Ansi, "public", None).starts_with("CREATE TABLE \"new_table\""));
-        assert_eq!(drop_sql("redis", Dialect::Ansi, &o("database", "", "db1", "", "")), None);
     }
 
     #[test]

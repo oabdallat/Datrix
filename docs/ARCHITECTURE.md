@@ -55,8 +55,34 @@ also have a `State`. `app.rs` ties them together: `App` holds the states, `Msg` 
 ## Adding a driver
 
 Implement `Driver` + `Connection` in a new `datrix-<db>` crate (or as a plugin binary using
-`datrix-plugin-api`), add a case to `datrix-contract/tests/drivers.rs`. If its SQL dialect or
-capabilities differ, extend `Dialect::for_driver` / `Capabilities::for_driver`.
+`datrix-plugin-api`), add a case to `datrix-contract/tests/drivers.rs`: `run` for a SQL driver, `console` for one
+without tables. If its SQL dialect or capabilities differ, extend `Dialect::for_driver` / `Capabilities::for_driver`.
+
+## Drivers that are not SQL (DTX-011)
+
+Redis, Elasticsearch and MongoDB use the same `Connection` port as the SQL drivers; there is no second port. Each
+takes its own console language in `execute`, `tables()` is empty, and its sidebar is `objects()`: `DbObject`s whose
+`kind` the tree groups (`key`, `docindex`, `collection`, `tool`...) and whose `ddl` is the command a click runs.
+
+What makes them differ is in `Capabilities`, never in a driver id: `query_language` (`Sql`, `RedisCommands`, `Rest`,
+`MongoJson`; its `label()` is the `lang` the use cases take: "SQL", "CMD", "REST", "JSON"), `tables` (false: the
+editor is a console, and creating, dropping, renaming and the ER diagram are not offered) and `keys` (numbered
+databases of keys that one command can change together, so all of the server's sessions refresh). `read_only::wrap`
+judges text by the capability's language. `datrix-contract::console` is the contract these drivers pass: no tables,
+the sidebar's tools run, the row limit holds for every kind of reply, nonsense fails without losing the connection,
+streams keep to the limit.
+
+Considered and not done:
+* **A second port** (`DocumentConnection`, `KeyValueConnection`) with typed browse calls. Three drivers show the text
+  port carries these stores; a second port would double the plugin protocol, the read-only wrapper and the session
+  code for no feature that needs it yet. Revisit with a feature that cannot be a command, such as paged key browsing
+  with typed value editors.
+* **Nested values in `Value`** (`Value::Doc`, `KeyEntry`). Nested data travels as JSON text, which the grid already
+  shows collapsed. A new `Value` variant on the wire fails to decode in an app older than the plugin, and plugins come
+  from the latest release whatever the app's version (decisions/2026-12-14). Add it with the value viewer (DTX-006),
+  behind a protocol version the host announces, which `Request::Hello` does not carry yet.
+* **New protocol messages.** `Execute`, `Stream` and `Objects` carry the consoles; capabilities are worked out by the
+  host from the driver id (`Capabilities::for_driver`), so they need no message either.
 
 ## Decisions
 
@@ -139,7 +165,7 @@ command in redis-cli syntax and turns the reply into a grid (maps are key/value 
 `INFO` section/field/value). `tables()` is empty; `objects()` lists the databases (`db0`..), the first 1000 keys
 (SCAN, never KEYS; kind `key`, a click runs the command that shows its value) and tools (INFO, CLIENT LIST...).
 RESP3 is used when the server speaks it (Redis 6+, Valkey), RESP2 otherwise. A dedicated key-value port with
-typed editors and paged key browsing is DTX-011; this driver is the first step and needs no protocol change.
+typed editors and paged key browsing was left for later by DTX-011 (see "Drivers that are not SQL").
 
 ## Search servers (Elasticsearch, OpenSearch)
 

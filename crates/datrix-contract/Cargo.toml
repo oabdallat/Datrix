@@ -12,6 +12,9 @@ datrix-core = { path = "../datrix-core" }
 datrix-sqlite = { path = "../datrix-sqlite" }
 datrix-postgres = { path = "../datrix-postgres" }
 datrix-mysql = { path = "../datrix-mysql" }
+datrix-redis = { path = "../datrix-redis" }
+datrix-elastic = { path = "../datrix-elastic" }
+datrix-mongodb = { path = "../datrix-mongodb" }
 
 [lints]
 workspace = true
