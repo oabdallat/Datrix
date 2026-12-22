@@ -4,7 +4,7 @@
 /// (the public half of the production key, see docs/RELEASING.md); the fallback is the DEV key.
 const DEV_PUBLISHER_KEY: &str = "6d42be61df0f1b8b829790ff5669be6b0d0a09f490073f99fbcbaf2a93f0edbe";
 
-pub(super) const PUBLISHER_KEY: &str = match option_env!("DATRIX_PUBLISHER_KEY") {
+pub(crate) const PUBLISHER_KEY: &str = match option_env!("DATRIX_PUBLISHER_KEY") {
     Some(k) => k,
     None if cfg!(debug_assertions) => DEV_PUBLISHER_KEY,
     None => panic!("release builds need DATRIX_PUBLISHER_KEY (production public key); see docs/RELEASING.md"),
@@ -71,6 +71,6 @@ const fn str_eq(a: &str, b: &str) -> bool {
 const DEFAULT_CATALOG: Option<&str> = option_env!("DATRIX_CATALOG_URL");
 
 /// A runtime `DATRIX_CATALOG` (path or https URL) wins over the compiled-in default.
-pub(super) fn catalog_source() -> Option<String> {
+pub(crate) fn catalog_source() -> Option<String> {
     std::env::var("DATRIX_CATALOG").ok().filter(|s| !s.is_empty()).or_else(|| DEFAULT_CATALOG.map(String::from))
 }

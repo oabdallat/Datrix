@@ -107,13 +107,20 @@ impl Operation for FocusIn {
 impl App {
     pub(crate) fn update_window(&mut self, msg: WindowMsg) -> Task<Msg> {
         match msg {
-            WindowMsg::Close => self.ask_quit(),
+            WindowMsg::Close => {
+                self.updates.restarting = false; // a restart that was asked for and cancelled
+                self.ask_quit()
+            }
             WindowMsg::Moved => {
                 let s = self.window.size;
                 iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, false)))
             }
             // Close: the window's rectangle and state as it is now, then save and close.
             WindowMsg::CloseNow => {
+                // Again, before anything is stopped: a window may have been opened while this one asked.
+                if self.restart_blocked() {
+                    return Task::none();
+                }
                 let s = self.window.size;
                 let place = move || iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, true)));
                 let stopped = self.stop_all();
@@ -164,7 +171,7 @@ impl App {
         running.into_iter().filter_map(|id| self.stop_tab(id)).collect()
     }
 
-    fn ask_quit(&mut self) -> Task<Msg> {
+    pub(crate) fn ask_quit(&mut self) -> Task<Msg> {
         let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
         let mut text = vec![];
         if !pending.is_empty() {
@@ -209,6 +216,21 @@ impl App {
             self.remember_unfinished(t, "Datrix was closed while it ran");
         }
         self.tabs = tabs;
+        let restarting = self.updates.restarting;
+        if !self.start_new_version() {
+            return Task::none();
+        }
+        if restarting {
+            // Everything is saved. Work in the background, such as connecting to a server that does not answer, must not
+            // keep this process around without a window: the Windows setup waits for its end.
+            std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                std::process::exit(0);
+            });
+        }
+        if let Some(p) = &self.updates.progress {
+            p.cancel(); // the process ends only when the download does
+        }
         iced::window::oldest().and_then(iced::window::close)
     }
 

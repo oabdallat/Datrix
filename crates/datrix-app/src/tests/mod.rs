@@ -12,6 +12,7 @@ mod scripts;
 mod stopping;
 mod suggestions;
 mod tab_strip;
+mod updates;
 
 use crate::app::{App, Msg};
 use crate::results::ResultsMsg;

@@ -110,8 +110,9 @@ jobs:
           path: dist
           if-no-files-found: error
 
+  # After `app`: the catalog also pins the app's own packages, which is what the app updates itself from.
   publish:
-    needs: [version, plugins, public-release]
+    needs: [version, plugins, app, public-release]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -124,6 +125,11 @@ jobs:
           pattern: dist-*
           merge-multiple: true
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: app-*
+          merge-multiple: true
+          path: app
       - run: cargo build --release --locked -p datrix-plugins --bin datrix-pack
       - name: JDBC driver lock
         run: |
@@ -133,6 +139,17 @@ jobs:
           # Same for the Java runtime archives (Temurin, pinned per platform).
           target/release/datrix-pack jre-lock --verify 21 catalog/jre-lock.json
           cp catalog/jre-lock.json dist/jre-lock.json
+      - name: List the app packages
+        run: |
+          v="${{ needs.version.outputs.version }}"
+          target/release/datrix-pack app dist "$v" "https://github.com/$PUBLIC_REPO/releases/tag/v$v" \
+            "https://github.com/$PUBLIC_REPO/releases/download/v$v" \
+            "windows-x86_64|setup|app/datrix-$v-windows-x64-setup.exe" \
+            "windows-x86_64|zip|app/datrix-$v-windows-x64.zip" \
+            "macos-aarch64|dmg|app/datrix-$v-macos-arm64.dmg" \
+            "macos-aarch64|tgz|app/datrix-$v-macos-arm64.tar.gz" \
+            "linux-x86_64|appimage|app/datrix-$v-linux-x86_64.AppImage" \
+            "linux-x86_64|tgz|app/datrix-$v-linux-x64.tar.gz"
       - name: Sign catalog
         env:
           DATRIX_SIGNING_KEY: ${{ secrets.DATRIX_SIGNING_KEY }}
@@ -142,13 +159,15 @@ jobs:
           (umask 077; printf '%s' "$DATRIX_SIGNING_KEY" > "$key")
           target/release/datrix-pack sign dist "$key"
           rm -f "$key"
-          rm dist/entries-*.json dist/jdbc-lock.json dist/jre-lock.json
+          rm dist/entries-*.json dist/jdbc-lock.json dist/jre-lock.json dist/app.json
       - name: Upload to the public release
         env:
           GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
-        run: gh release upload "v${{ needs.version.outputs.version }}" dist/* --repo "$PUBLIC_REPO" --clobber
+        # The app packages go up together with the catalog that pins their hashes: after a re-run on a public release
+        # whose later steps failed, the two would not match and no copy of Datrix could update.
+        run: gh release upload "v${{ needs.version.outputs.version }}" app/* dist/* --repo "$PUBLIC_REPO" --clobber
 
-  # The app itself, attached to the same release: a portable archive and an installer per OS
+  # The app itself, attached to the same release by `publish`: a portable archive and an installer per OS
   # (Windows Inno Setup .exe, macOS .dmg, Linux AppImage, .deb and .rpm; scripts in packaging/). Code signing is still open.
   app:
     needs: [version, public-release]
@@ -170,7 +189,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: System libraries (Linux)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config desktop-file-utils # desktop-file-utils: appimagetool validates the .desktop file
+        run: sudo apt-get update && sudo apt-get install -y libdbus-1-dev pkg-config desktop-file-utils appstream # desktop-file-utils: appimagetool validates the .desktop file; appstream: the .deb's store catalog
       # Compile-time settings the release build requires (docs/RELEASING.md).
       - run: cargo build --release --locked -p datrix-app
         env:
@@ -181,10 +200,8 @@ jobs:
         shell: bash
         # Already on the runner image; pinned because version 7 installs to another folder than the path below.
         run: '[ -x "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" ] || choco install innosetup --version 6.7.1 -y --no-progress'
-      - name: Package and upload
+      - name: Package
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.RELEASES_TOKEN }}
         run: |
           out="datrix-${{ needs.version.outputs.version }}-${{ matrix.name }}"
           mkdir "$out"; cp LICENSE THIRD_PARTY.md "$out/"
@@ -202,9 +219,15 @@ jobs:
               bash packaging/linux/make-deb.sh "$v" target/release/datrix-app dist
               # The .rpm is built in Fedora, so rpmbuild derives its library Requires the way Fedora does.
               docker run --rm -v "$PWD:/w" -w /w fedora:latest bash -c \
-                'dnf install -y -q rpm-build desktop-file-utils && bash packaging/linux/make-rpm.sh "$0" target/release/datrix-app dist' "$v" ;;
+                'dnf install -y -q rpm-build desktop-file-utils appstream && bash packaging/linux/make-rpm.sh "$0" target/release/datrix-app dist' "$v" ;;
           esac
-          gh release upload "v$v" "$f" dist/* --repo "$PUBLIC_REPO" --clobber
+          mv "$f" dist/
+      # For `publish`, which hashes, signs and uploads exactly these files.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-${{ matrix.name }}
+          path: dist
+          if-no-files-found: error
 
   # Only when every file is attached: make the release public (and the one `latest` points at).
   finalize:

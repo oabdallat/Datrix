@@ -29,7 +29,7 @@ fn committed_lock_installs_from_maven_central() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).unwrap();
     let key = SigningKey::from_bytes(&[9u8; 32]);
-    let (json, sig) = sign_catalog(vec![], defs.clone(), jre, &key);
+    let (json, sig) = sign_catalog(vec![], defs.clone(), jre, vec![], &key);
     fs::write(root.join("catalog.json"), json).unwrap();
     fs::write(root.join("catalog.json.sig"), sig).unwrap();
     let cat = load_catalog(&root.join("catalog.json").to_string_lossy(), &key.verifying_key().to_bytes()).unwrap();

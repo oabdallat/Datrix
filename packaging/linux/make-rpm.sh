@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: make-rpm.sh <version> <path to datrix-app binary> <output dir>
 # Builds datrix-<version>-linux-x86_64.rpm (Fedora, RHEL and other RPM distros) from an already built binary.
-# Needs rpmbuild and desktop-file-validate (Fedora: `dnf install rpm-build desktop-file-utils`). Run it on an RPM
+# Needs rpmbuild, desktop-file-validate and appstreamcli (Fedora: `dnf install rpm-build desktop-file-utils appstream`). Run it on an RPM
 # distro (CI uses a Fedora container): rpmbuild reads the binary's shared libraries there and turns them into
 # the package's Requires, so `dnf install` pulls in what is missing.
 set -euo pipefail
@@ -18,6 +18,7 @@ cp "$bin" "$src/datrix"
 cp "$here/datrix.desktop" "$here/io.github.oabdallat.Datrix.metainfo.xml" "$root/LICENSE" "$root/THIRD_PARTY.md" "$src/"
 cp "$root"/crates/datrix-app/assets/brand/kit/png/icon-{16,24,32,48,64,128,256,512}.png "$src/"
 cp "$root/crates/datrix-app/assets/brand/kit/icon.svg" "$src/datrix.svg"
+bash "$here/make-catalog.sh" "$src/datrix.yml"
 
 cat > "$work/datrix.spec" <<SPEC
 Name:           datrix
@@ -62,6 +63,7 @@ for s in 16 24 32 48 64 128 256 512; do
 done
 install -Dm644 $src/datrix.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/datrix.svg
 install -Dm644 $src/io.github.oabdallat.Datrix.metainfo.xml %{buildroot}%{_datadir}/metainfo/io.github.oabdallat.Datrix.metainfo.xml
+install -Dm644 $src/datrix.yml %{buildroot}%{_datadir}/swcatalog/yaml/datrix.yml
 install -Dm644 $src/LICENSE %{buildroot}%{_licensedir}/datrix/LICENSE
 install -Dm644 $src/THIRD_PARTY.md %{buildroot}%{_docdir}/datrix/THIRD_PARTY.md
 
@@ -71,6 +73,7 @@ install -Dm644 $src/THIRD_PARTY.md %{buildroot}%{_docdir}/datrix/THIRD_PARTY.md
 %{_bindir}/datrix
 %{_datadir}/applications/datrix.desktop
 %{_datadir}/metainfo/io.github.oabdallat.Datrix.metainfo.xml
+%{_datadir}/swcatalog/yaml/datrix.yml
 %{_datadir}/icons/hicolor/*/apps/datrix.*
 
 %changelog

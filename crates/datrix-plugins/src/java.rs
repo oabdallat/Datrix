@@ -28,7 +28,7 @@ pub struct JavaDef {
 }
 
 /// The app has no console of its own on Windows, so a child console program would flash a window.
-fn no_window(cmd: &mut std::process::Command) {
+pub(crate) fn no_window(cmd: &mut std::process::Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -38,10 +38,10 @@ fn no_window(cmd: &mut std::process::Command) {
     let _ = cmd;
 }
 
-/// True when `java -version` exits successfully within `limit`; a hung runtime is killed.
-fn runs_within(java: &std::path::Path, limit: std::time::Duration) -> bool {
-    let mut cmd = std::process::Command::new(java);
-    cmd.arg("-version").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+/// True when `exe arg` exits successfully within `limit`; a hung program is killed.
+pub(crate) fn runs_within(exe: &std::path::Path, arg: &str, limit: std::time::Duration) -> bool {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg(arg).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     no_window(&mut cmd);
     let Ok(mut child) = cmd.spawn() else {
         return false;
@@ -172,7 +172,7 @@ pub fn install_java(dir: &Path, def: &JavaDef, p: &Progress) -> Result<(), Strin
         }
         std::fs::write(tmp.join(MARKER), serde_json::to_vec_pretty(def).expect("serializes")).map_err(|e| e.to_string())?;
         let java = find_exe(&tmp).ok_or("the runtime archive has no bin/java")?;
-        if !runs_within(&java, std::time::Duration::from_secs(20)) {
+        if !runs_within(&java, "-version", std::time::Duration::from_secs(20)) {
             return Err("the downloaded Java does not run".into());
         }
         // The new runtime goes in first; the working one is only removed once its replacement is in place.
@@ -202,7 +202,7 @@ fn safe(name: &Path) -> bool {
     name.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
 }
 
-fn unzip(bytes: &[u8], to: &Path) -> Result<(), String> {
+pub(crate) fn unzip(bytes: &[u8], to: &Path) -> Result<(), String> {
     let mut z = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
     let mut total = 0u64;
     for i in 0..z.len() {
@@ -227,7 +227,7 @@ fn unzip(bytes: &[u8], to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn untgz(bytes: &[u8], to: &Path) -> Result<(), String> {
+pub(crate) fn untgz(bytes: &[u8], to: &Path) -> Result<(), String> {
     let mut ar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
     ar.set_preserve_permissions(true);
     let mut total = 0u64;

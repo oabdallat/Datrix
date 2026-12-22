@@ -28,27 +28,33 @@ pub trait SecretStore {
 
 pub struct OsKeyring;
 
+fn keyring_error(e: keyring::Error) -> StoreError {
+    // A snap reaches the keyring only after the user allows it.
+    let snap = cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|p| p.starts_with("/snap"));
+    StoreError::Keyring(if snap { format!("{e}. To let Datrix use it, run: sudo snap connect datrix:password-manager-service") } else { e.to_string() })
+}
+
 impl OsKeyring {
     fn entry(key: &str) -> Result<keyring::Entry> {
-        keyring::Entry::new("datrix", key).map_err(|e| StoreError::Keyring(e.to_string()))
+        keyring::Entry::new("datrix", key).map_err(keyring_error)
     }
 }
 
 impl SecretStore for OsKeyring {
     fn set(&self, key: &str, value: &str) -> Result<()> {
-        Self::entry(key)?.set_password(value).map_err(|e| StoreError::Keyring(e.to_string()))
+        Self::entry(key)?.set_password(value).map_err(keyring_error)
     }
     fn get(&self, key: &str) -> Result<Option<String>> {
         match Self::entry(key)?.get_password() {
             Ok(v) => Ok(Some(v)),
             Err(keyring::Error::NoEntry) => Ok(None),
-            Err(e) => Err(StoreError::Keyring(e.to_string())),
+            Err(e) => Err(keyring_error(e)),
         }
     }
     fn delete(&self, key: &str) -> Result<()> {
         match Self::entry(key)?.delete_credential() {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(e) => Err(StoreError::Keyring(e.to_string())),
+            Err(e) => Err(keyring_error(e)),
         }
     }
 }
@@ -124,6 +130,8 @@ pub struct UiSettings {
     pub sidebar: Option<f32>,
     /// Keep the statements that were run (see [`Store::history`]).
     pub history: bool,
+    /// Look for a new version of Datrix at startup.
+    pub updates: bool,
 }
 
 /// The window's normal (not maximized) rectangle in screen points, and whether it was maximized.
@@ -139,7 +147,7 @@ pub struct WindowState {
 
 impl Default for UiSettings {
     fn default() -> Self {
-        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.15, window: None, sidebar: None, history: true }
+        Self { dark: true, mode: "system".into(), look: "amber".into(), scale: 1.15, window: None, sidebar: None, history: true, updates: true }
     }
 }
 
@@ -360,8 +368,8 @@ mod tests {
         assert!(store.ui_settings().dark, "dark by default");
         assert!(store.ui_settings().history, "history is kept by default");
         let w = WindowState { x: Some(10.0), y: Some(20.0), width: 900.0, height: 600.0, maximized: true };
-        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3, window: Some(w), sidebar: Some(300.0), history: false }).unwrap();
-        assert!(!store.ui_settings().history);
+        store.save_ui_settings(&UiSettings { dark: false, mode: "light".into(), look: "coral".into(), scale: 1.3, window: Some(w), sidebar: Some(300.0), history: false, updates: false }).unwrap();
+        assert!(!store.ui_settings().history && !store.ui_settings().updates);
         assert_eq!(store.ui_settings().window, Some(w));
         assert_eq!(store.ui_settings().sidebar, Some(300.0));
         assert!(!store.ui_settings().dark);
