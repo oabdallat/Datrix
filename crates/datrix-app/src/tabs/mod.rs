@@ -127,7 +127,7 @@ impl App {
     }
 
     /// The open connection a new tab belongs to: the one last picked, else the active tab's (or the kept placeholder's).
-    fn next_session(&self) -> Option<&str> {
+    pub(crate) fn next_session(&self) -> Option<&str> {
         [&self.wanted, &self.active_tab().session].into_iter().flatten().map(String::as_str).find(|s| self.session(s).is_some())
     }
 

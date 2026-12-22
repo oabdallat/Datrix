@@ -151,7 +151,7 @@ impl App {
         let needle = self.sidebar.filter.trim().to_lowercase();
         let needle = if self.filter_hits(s, &needle) { needle.as_str() } else { "" };
         let sizes = Sizes::new(&s.objects);
-        for r in tree::rows(&s.tables, &s.objects, &s.nodes, !body, self.sidebar.show_system, needle) {
+        for r in tree::rows(&s.tables, &s.objects, &s.nodes, !body, self.sidebar.show_system, needle, self.caps(&s.name).tables) {
             col = match r {
                 tree::Row::Group { key, kind, label, count, depth, open } => col.push(self.group_row(s, key, kind, label, count, open, indent(depth + extra))),
                 tree::Row::Item { idx, depth } if s.objects[idx].kind == "database" => self.database_rows(col, s, idx, base, depth, extra),

@@ -79,6 +79,19 @@ fn a_key_has_one_tab_named_after_it() {
 }
 
 #[test]
+fn a_collection_has_one_tab_too() {
+    let (mut app, log) = keys_app();
+    let find = r#"{"find": "people", "filter": {}, "limit": 100}"#;
+    app.sessions[0].objects.push(DbObject::new("collection", "", "people", "3 docs", find));
+    let idx = app.sessions[0].objects.len() - 1;
+    let tabs = app.tabs.len();
+    send(&mut app, Msg::Objects(ObjectsMsg::OpenObject("r".into(), idx)));
+    send(&mut app, Msg::Objects(ObjectsMsg::OpenObject("r".into(), idx)));
+    assert_eq!((app.active_tab().title.as_str(), app.tabs.len()), ("people", tabs + 1), "a double-click opens it once");
+    assert_eq!(*log.lock().unwrap(), [find, find], "and reads it again");
+}
+
+#[test]
 fn flushing_asks_then_empties_the_database_the_sidebar_shows() {
     let (mut app, log) = keys_app();
     let flush = app.flush_msg("r").unwrap();

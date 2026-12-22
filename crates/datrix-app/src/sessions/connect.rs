@@ -115,7 +115,7 @@ impl App {
         let resume = self.resume.remove(&name);
         match r {
             Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
-                let (n, what) = tree::summary(&tables, &objects, self.sidebar.show_system);
+                let (n, what) = tree::summary(&tables, &objects, self.sidebar.show_system, self.caps(&name));
                 let what = if n == 1 { what.strip_suffix("ices").map_or_else(|| what.trim_end_matches('s').to_string(), |w| format!("{w}ex")) } else { what.to_string() };
                 self.status = format!("Connected to {name} · {n} {what}");
                 if let Some(n) = objects_note {
