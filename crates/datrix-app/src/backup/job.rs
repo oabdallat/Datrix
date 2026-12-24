@@ -140,9 +140,15 @@ pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, from: &P
         let v = version(c.as_mut(), p)?;
         let mut touched = false;
         let r = datrix_backup::restore(&Server::new(&cfg)?, v, db, from, ctl, &mut || {
-            same(holds(reg, &full, c.as_mut(), p, db)?)?;
-            touched = true;
-            prepare_target::execute(c.as_mut(), p, db, shown).map_err(|e| e.to_string())
+            let mut tried = false;
+            let r = ctl.interruptible(c.canceller(), || {
+                same(holds(reg, &full, c.as_mut(), p, db)?)?;
+                tried = true;
+                prepare_target::execute(c.as_mut(), p, db, shown).map_err(|e| e.to_string())
+            });
+            // Refused or stopped, it may not have changed anything yet.
+            touched = tried && (r.is_ok() || holds(reg, &full, c.as_mut(), p, db).ok() != Some(shown));
+            r
         });
         // (PostgreSQL undoes everything.)
         r.map_err(|e| if touched && p != Product::Postgres { format!("{e}\n\n{db} is incomplete now: restore it again.") } else { e })?;
