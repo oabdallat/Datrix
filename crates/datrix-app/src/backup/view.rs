@@ -9,8 +9,14 @@ use datrix_backup::Engine;
 use iced::widget::{Column, Space, column, container, row};
 use iced::{Center, Fill};
 
-fn size(bytes: u64) -> String {
-    if bytes < 1 << 30 { mb(bytes) } else { format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64) }
+pub(super) fn size(bytes: u64) -> String {
+    if bytes < 1 << 20 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else if bytes < 1 << 30 {
+        mb(bytes)
+    } else {
+        format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
+    }
 }
 
 fn line<'a>(label: &'a str, value: impl Into<El<'a>>) -> El<'a> {
@@ -40,14 +46,17 @@ impl App {
     pub(crate) fn restore_view<'a>(&'a self, d: &'a Dialog) -> El<'a> {
         let msg = Msg::Backup;
         let file = d.file.file_name().unwrap_or(d.file.as_os_str()).to_string_lossy();
-        let mut body = Column::new().spacing(12).push(line("File", text(file).size(12.5).wrapping(iced::widget::text::Wrapping::WordOrGlyph)));
+        // One row whether or not `about` is there: a row more or less above the field below would take the focus from it.
+        let mut of_file = Column::new().spacing(12).push(text(file).size(12.5).wrapping(iced::widget::text::Wrapping::WordOrGlyph));
         if let Some(Ok(f)) = &d.found {
             let name = f.info.engine.name(f.info.mariadb);
             let mut about = vec![f.info.major.map_or_else(|| name.to_string(), |m| format!("{name} {m}"))];
             about.extend(f.info.database.as_ref().map(|d| format!("database {d}")));
             about.extend(f.info.made.clone());
-            body = body.push(line("", text(about.join(", ")).size(12).style(th::t_dim)));
+            of_file = of_file.push(text(about.join(", ")).size(12).style(th::t_dim));
         }
+        let label = container(text("File").size(12).style(th::t_dim)).width(80);
+        let mut body = Column::new().spacing(12).push(row![label, of_file].spacing(8));
         // The file of a SQLite connection is the connection's own.
         let name: El = if d.engine == Engine::Sqlite {
             text(d.db.as_str()).size(12.5).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into()

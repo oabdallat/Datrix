@@ -58,9 +58,9 @@ pub(crate) struct Job {
 pub(crate) struct Dialog {
     conn: String,
     file: PathBuf,
-    db: String,
+    pub(crate) db: String,
     typed: String,
-    engine: Engine,
+    pub(crate) engine: Engine,
     prod: bool,
     looking: bool,
     pub(crate) found: Option<Result<Found, String>>,

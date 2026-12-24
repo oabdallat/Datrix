@@ -1,7 +1,6 @@
 //! The work itself, on a worker thread and on connections of its own.
 
 use crate::sessions::connect::open_fresh;
-use crate::widgets::mb;
 use datrix_application::commands::prepare_target;
 use datrix_application::queries::backup_target::{self, Holds, Product};
 use datrix_backup::{Control, Engine, FileInfo, Server, Version, engine_of};
@@ -126,7 +125,7 @@ pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, to: &Path
         sqlite(ctl, |step| datrix_sqlite::copy::backup(Path::new(db), to, step))?;
     }
     let size = std::fs::metadata(to).map_err(|e| e.to_string())?.len();
-    Ok(format!("Backed up {} to {} ({}){note}", file_name(Path::new(db)), file_name(to), mb(size)))
+    Ok(format!("Backed up {} to {} ({}){note}", file_name(Path::new(db)), file_name(to), super::view::size(size)))
 }
 
 /// `shown`: what the user was told is in `db`, and agreed to replace.

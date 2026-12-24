@@ -53,7 +53,7 @@ fn setup(d: &Dir, options: &[(&str, &str)]) -> (App, String, PathBuf, PathBuf) {
     let file = d.0.join("from.backup");
     msg(&mut app, BackupTo("from".into(), from.to_string_lossy().into(), Some(file.clone())));
     assert!(file.exists() && app.confirm.is_none(), "{}", app.status);
-    assert!(app.status.contains("from.backup") && app.status.contains("MB"), "{}", app.status);
+    assert!(app.status.contains("from.backup") && app.status.contains("KB"), "{}", app.status);
     (app, to.to_string_lossy().into(), to, file)
 }
 
@@ -193,6 +193,33 @@ fn what_a_backup_leaves_out_is_said_in_a_dialog() {
     let _running = app.update(Msg::Backup(BackupTo("to".into(), db, Some(d.0.join("a")))));
     msg(&mut app, Done(Ok("Backed up shop\n\nrounded: t.f".into())));
     assert!(said(&app).contains("rounded: t.f") && app.status == "Backed up shop", "{}", app.status);
+}
+
+/// The first letter makes what was found about the target go away: the field must stay the one that is typed in.
+#[test]
+fn a_name_can_be_typed_in_one_go() {
+    use iced::keyboard::{Event::KeyPressed, Key, Location, Modifiers, key::Physical};
+    use iced::mouse::{Button, Event::*};
+    let d = Dir::new("letters");
+    let (mut app, db, _, file) = setup(&d, &[]);
+    msg(&mut app, RestoreFrom("to".into(), db, Some(file)));
+    let dialog = app.backup.dialog.as_mut().unwrap();
+    (dialog.engine, dialog.db) = (datrix_backup::Engine::Postgres, String::new()); // SQLite has no such field
+    let mut w = Window::open();
+    let letter = |w: &mut Window, app: &mut App, c: &str| {
+        let key = Key::Character(c.into());
+        w.run(app, vec![iced::Event::Keyboard(KeyPressed { key: key.clone(), modified_key: key, physical_key: Physical::Unidentified(iced::keyboard::key::NativeCode::Unidentified), location: Location::Standard, modifiers: Modifiers::empty(), text: Some(c.into()), repeat: false })], vec![]);
+        app.backup.dialog.as_ref().unwrap().db.clone()
+    };
+    for y in (200..500).step_by(10) {
+        w.mouse = iced::Point::new(630.0, y as f32);
+        w.run(&mut app, [CursorMoved { position: w.mouse }, ButtonPressed(Button::Left), ButtonReleased(Button::Left)].map(iced::Event::Mouse).into(), vec![]);
+        if letter(&mut w, &mut app, "a") == "a" {
+            assert_eq!(letter(&mut w, &mut app, "b"), "ab");
+            return;
+        }
+    }
+    panic!("the field was not found");
 }
 
 #[test]
