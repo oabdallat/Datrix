@@ -181,6 +181,12 @@ Oracle Free 23.26.4 and Db2 12.1, small schemas on this computer.
 * **Said so by the server:** a Db2 account that is not `DBADM` can neither back up nor restore. Nothing is changed.
 * **An error that is none:** servers from which the OLAP option was removed report its export as failed (`DBMS_CUBE_EXP`).
 
+* **Found by the review, and fixed:** refused now are Db2 query tables `MAINTAINED BY USER`, XML schemas, and an Oracle target with older time zone
+  rules than the source (Oracle itself says so only when the target is empty). Rights on a Db2 schema are given again after it is
+  emptied; those on its objects are gone, and the accounts are named. A schema that Db2 made by itself (owner `SYSIBM`) can be replaced. An
+  Oracle job that died is noticed, and its log shown.
+* **The moment of an Oracle backup:** Oracle finds `SYSTIMESTAMP` only to about 3 seconds and may take an earlier moment, so rows written just
+  before were missing. Datrix waits 5 seconds first.
 * **A deadlock in Db2's catalog** with another session rolled back a restore's `CREATE TABLE`. Each statement of a restore is tried again.
 * **About 1 GB in one table:** Oracle 88 s and 312 s, Db2 39 s and 278 s. Stop took under half a second. Datrix itself used at
   most 22 MB, the JDBC bridge 380 MB (Oracle) and 680 MB (Db2).

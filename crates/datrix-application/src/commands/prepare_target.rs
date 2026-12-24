@@ -2,7 +2,7 @@
 
 use crate::Result;
 use crate::queries::backup_target::{self, Holds, ORACLE_OBJECTS, Product, command};
-use datrix_core::{Connection, Dialect, Value};
+use datrix_core::{Connection, Dialect, ResultSet, Value};
 
 /// Drops everything in an Oracle schema but the account itself, over and over until nothing more goes: an object may need
 /// another one gone first. A link can only be dropped by its owner; for others it stays.
@@ -42,6 +42,28 @@ END;"#,
     )
 }
 
+/// Statements that give the rights in `rows` of Db2's `SYSCAT.SCHEMAAUTH` again. Older versions know fewer of them.
+fn schema_grants(rows: &ResultSet, schema: &str) -> Vec<String> {
+    const RIGHTS: [&str; 12] = ["ALTERIN", "CREATEIN", "DROPIN", "SELECTIN", "INSERTIN", "UPDATEIN", "DELETEIN", "EXECUTEIN", "SCHEMAADM", "ACCESSCTRL", "DATAACCESS", "LOAD"];
+    let mut out = vec![];
+    for row in &rows.rows {
+        let get = |name: &str| rows.columns.iter().position(|c| c.eq_ignore_ascii_case(name)).and_then(|i| row.get(i)).map(|v| v.to_string().trim_end().to_string()).unwrap_or_default();
+        let kind = match get("GRANTEETYPE").as_str() {
+            "U" => "USER ",
+            "R" => "ROLE ",
+            _ => "GROUP ",
+        };
+        let who = if get("GRANTEE") == "PUBLIC" { "PUBLIC".to_string() } else { format!("{kind}{}", Dialect::Fetch.quote_ident(&get("GRANTEE"))) };
+        for right in RIGHTS {
+            let held = get(&format!("{right}AUTH"));
+            if held == "Y" || held == "G" {
+                out.push(format!("GRANT {right} ON SCHEMA {} TO {who}{}", Dialect::Fetch.quote_ident(schema), if held == "G" { " WITH GRANT OPTION" } else { "" }));
+            }
+        }
+    }
+    out
+}
+
 /// Oracle and Db2: takes everything out of a schema.
 fn empty_schema(c: &mut dyn Connection, p: Product, db: &str) -> Result<()> {
     if p == Product::Oracle {
@@ -50,6 +72,12 @@ fn empty_schema(c: &mut dyn Connection, p: Product, db: &str) -> Result<()> {
         let name = Dialect::Fetch.quote_str(db);
         let rs = c.execute(&format!("SELECT owner FROM SYSCAT.SCHEMATA WHERE schemaname = {name}"), 1)?;
         let owner = rs.rows.first().and_then(|r| r.first()).ok_or("the server did not say whose schema it is")?.to_string();
+        // Db2 gives the owner's again by itself, and nobody can give rights to themself.
+        let rights = c.execute(
+            &format!("SELECT * FROM SYSCAT.SCHEMAAUTH WHERE schemaname = {name} AND NOT (grantortype = 'S' AND grantee = {}) AND NOT (granteetype = 'U' AND grantee = SESSION_USER)", Dialect::Fetch.quote_str(owner.trim_end())),
+            100_000,
+        )?;
+        let rights = schema_grants(&rights, db);
         // The procedure needs this one, which a new database does not have. (As in IBM's manual.)
         if backup_target::count(c, "SELECT COUNT(*) FROM SYSCAT.TABLESPACES WHERE tbspace = 'SYSTOOLSPACE'")? == 0 {
             c.execute("CREATE TABLESPACE SYSTOOLSPACE IN IBMCATGROUP MANAGED BY AUTOMATIC STORAGE EXTENTSIZE 4", 1)?;
@@ -65,7 +93,12 @@ fn empty_schema(c: &mut dyn Connection, p: Product, db: &str) -> Result<()> {
         .map_err(|e| format!("Db2 did not empty the schema. That takes an administrator's rights (DBADM).\n{e}"))?;
         // It stays, empty, if it is the session's own: the block above is then an object in it.
         if !backup_target::exists(c, p, db)? {
-            c.execute(&format!("CREATE SCHEMA {} AUTHORIZATION {}", Dialect::Fetch.quote_ident(db), Dialect::Fetch.quote_ident(owner.trim_end())), 1)?;
+            // Db2 owns one that it made by itself, for a CREATE TABLE. Nobody can make that again.
+            let whose = if owner.trim_end() == "SYSIBM" { String::new() } else { format!(" AUTHORIZATION {}", Dialect::Fetch.quote_ident(owner.trim_end())) };
+            c.execute(&format!("CREATE SCHEMA {}{whose}", Dialect::Fetch.quote_ident(db)), 1)?;
+            for grant in rights {
+                c.execute(&grant, 1).map_err(|e| format!("The schema is empty now, and a right on it could not be given again ({grant}): {e}"))?;
+            }
         }
     }
     let left = backup_target::objects(c, p, db)?;
@@ -177,17 +210,36 @@ mod tests {
     #[test]
     fn a_db2_schema_is_made_again_with_its_owner() {
         let one = |t: &str| vec![vec![text(t)]];
-        let mut f = Fake::new(vec![one("BOB  "), one("0"), vec![], vec![], one("0"), vec![], one("0")]);
+        let mut f = Fake::new(vec![one("BOB  "), vec![], one("0"), vec![], vec![], one("0"), vec![], one("0")]);
         execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap();
-        assert!(f.asked[0].contains("SELECT owner") && f.asked[2].contains("TABLESPACE SYSTOOLSPACE") && f.asked[3].contains("ADMIN_DROP_SCHEMA('S'"), "{:?}", f.asked);
-        assert_eq!(f.asked[5], "CREATE SCHEMA \"S\" AUTHORIZATION \"BOB\"");
+        assert!(f.asked[0].contains("SELECT owner") && f.asked[3].contains("TABLESPACE SYSTOOLSPACE") && f.asked[4].contains("ADMIN_DROP_SCHEMA('S'"), "{:?}", f.asked);
+        assert_eq!(f.asked[6], "CREATE SCHEMA \"S\" AUTHORIZATION \"BOB\"");
         let mut f = Fake::new(vec![vec![]]);
         assert!(execute(&mut f, Product::Db2, "S", Holds::Objects(3)).is_err() && f.asked.len() == 1, "not dropped before it can be made again");
-        let mut f = Fake::new(vec![one("BOB"), one("1"), vec![], one("1"), one("0")]);
+        let mut f = Fake::new(vec![one("BOB"), vec![], one("1"), vec![], one("1"), one("0")]);
         execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap();
         assert!(!f.asked.iter().any(|s| s.starts_with("CREATE")), "it is the session's own schema and stayed");
-        let mut f = Fake::new(vec![one("BOB"), one("1"), vec![], one("1"), one("2")]);
+        let mut f = Fake::new(vec![one("BOB"), vec![], one("1"), vec![], one("1"), one("2")]);
         assert!(execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap_err().to_string().contains("2 objects"), "something is left");
+    }
+
+    #[test]
+    fn rights_on_a_db2_schema_are_given_again() {
+        let row = |cells: [&str; 5]| cells.map(text).to_vec();
+        let rs = ResultSet {
+            columns: ["GRANTEE", "GRANTEETYPE", "CREATEINAUTH", "LOADAUTH", "SCHEMARCACAUTH"].map(String::from).to_vec(),
+            rows: vec![row(["BOB  ", "U", "G", "Y", "N"]), row(["PUBLIC", "G", "Y", "N", "N"]), row(["a\"b", "R", "N", "Y", "N"])],
+            ..Default::default()
+        };
+        assert_eq!(
+            schema_grants(&rs, "S"),
+            [
+                "GRANT CREATEIN ON SCHEMA \"S\" TO USER \"BOB\" WITH GRANT OPTION",
+                "GRANT LOAD ON SCHEMA \"S\" TO USER \"BOB\"",
+                "GRANT CREATEIN ON SCHEMA \"S\" TO PUBLIC",
+                "GRANT LOAD ON SCHEMA \"S\" TO ROLE \"a\"\"b\"",
+            ]
+        );
     }
 
     #[test]

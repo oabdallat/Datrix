@@ -61,6 +61,13 @@ impl Held {
         Self { db, tx: false }
     }
 
+    /// After a statement of the user's succeeded. Some drivers cannot say that it ended the transaction; those that take
+    /// COMMIT and ROLLBACK as calls do that for the bare word.
+    pub(crate) fn ran(&mut self, sql: &str) {
+        let word = sql.trim();
+        self.tx &= self.db.in_transaction().is_some() || !(word.eq_ignore_ascii_case("COMMIT") || word.eq_ignore_ascii_case("ROLLBACK"));
+    }
+
     /// Notices a transaction that went without a COMMIT or ROLLBACK from the app.
     pub(crate) fn still_in_tx(&mut self) -> bool {
         self.tx &= !self.db.closed() && self.db.in_transaction() != Some(false);
@@ -78,6 +85,35 @@ impl std::ops::Deref for Held {
 impl std::ops::DerefMut for Held {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.db
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datrix_core::ResultSet;
+
+    /// A driver that cannot say whether a transaction is open.
+    struct Silent;
+    impl Connection for Silent {
+        fn execute(&mut self, _: &str, _: usize) -> datrix_core::Result<ResultSet> {
+            Ok(ResultSet::default())
+        }
+        fn tables(&mut self) -> datrix_core::Result<Vec<TableInfo>> {
+            Ok(vec![])
+        }
+        fn columns(&mut self, _: &TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn a_typed_commit_ends_the_transaction() {
+        for (sql, open) in [(" commit ", false), ("ROLLBACK", false), ("ROLLBACK TO SAVEPOINT a", true), ("DELETE FROM t", true), ("-- commit", true)] {
+            let mut held = Held { db: Box::new(Silent), tx: true };
+            held.ran(sql);
+            assert_eq!(held.still_in_tx(), open, "{sql}");
+        }
     }
 }
 

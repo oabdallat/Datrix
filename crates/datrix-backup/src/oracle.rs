@@ -20,6 +20,9 @@ const BLOCK: usize = 60_000;
 /// What a restore leaves to the target: the account and its rights; and jobs, which would start to run there.
 const LEFT_OUT: &str = "'USER', 'SYSTEM_GRANT', 'ROLE_GRANT', 'DEFAULT_ROLE', 'TABLESPACE_QUOTA', 'PROCOBJ'";
 
+/// Version of the server's time zone file. Everyone may read it.
+const ZONES: &str = "SELECT property_value FROM database_properties WHERE property_name = 'DST_PRIMARY_TT_VERSION'";
+
 fn q(s: &str) -> String {
     Dialect::Fetch.quote_str(s)
 }
@@ -97,7 +100,7 @@ fn read_log(text: &str) -> Result<Log, String> {
     if last.starts_with("Job ") && last.contains(" completed ") {
         return Ok(log);
     }
-    Err(format!("Oracle did not finish the job. The end of its log: {last}"))
+    Err(format!("Oracle did not finish the job. The end of its log: {last}\n{}", told(&log.errors)).trim_end().into())
 }
 
 /// Oracle's words for a user: the errors, without the statements between them.
@@ -165,9 +168,15 @@ impl ServerFiles<'_> {
                 file(self.log(), 3)
             ),
         )?;
-        while number(c, &format!("SELECT COUNT(*) FROM user_datapump_jobs WHERE job_name = {}", q(&self.job)))? > 0 {
+        // A finished job is gone. One that died stays, and nobody works at it; its log says why.
+        let mut dead = 0;
+        while let Some(state) = column(c, &format!("SELECT state FROM user_datapump_jobs WHERE job_name = {}", q(&self.job)))?.first() {
             if ctl.stopped() {
                 return Err(STOPPED.into());
+            }
+            dead = if state == "NOT RUNNING" { dead + 1 } else { 0 };
+            if dead == 5 {
+                break;
             }
             std::thread::sleep(Duration::from_secs(1));
         }
@@ -248,6 +257,12 @@ pub(crate) fn unhex(text: &str) -> Result<Vec<u8>, String> {
 /// Whether code names `schema` as the owner of something: `shop.cust`, `"SHOP".cust`. Also inside strings, as code can run
 /// those; in a comment it does no harm to be wrong.
 fn names(code: &str, schema: &str) -> bool {
+    // A quote mark within a text, or without its partner, is no name's: then what follows it counts too.
+    let stray = code.contains('\'') || code.matches('"').count() % 2 == 1;
+    names_in(code, schema) || (stray && names_in(&code.replace('"', " "), schema))
+}
+
+fn names_in(code: &str, schema: &str) -> bool {
     let (mut chars, mut after_dot) = (code.char_indices().peekable(), false);
     while let Some((at, ch)) = chars.next() {
         let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
@@ -331,11 +346,19 @@ pub fn backup(c: &mut dyn Connection, major: u32, schema: &str, folder: &str, to
     let mut m = Manifest::new(Engine::Oracle, major, schema, made);
     m.valid = valid(c, schema)?;
     m.names_itself = naming_itself(c, schema)?;
-    let jobs = column(c, &format!("SELECT job_name FROM all_scheduler_jobs WHERE owner = {} ORDER BY 1", q(schema)))?;
+    m.time_zones = number(c, ZONES).unwrap_or(0);
+    let jobs = column(
+        c,
+        &format!(
+            "SELECT object_type || ' ' || object_name FROM all_objects WHERE owner = {} AND generated = 'N' \
+             AND object_type IN ('JOB', 'PROGRAM', 'SCHEDULE', 'CHAIN', 'SCHEDULER GROUP', 'CREDENTIAL', 'FILE WATCHER', 'RULE', 'RULE SET', 'EVALUATION CONTEXT') ORDER BY 1",
+            q(schema)
+        ),
+    )?;
     let links = column(c, &format!("SELECT db_link FROM all_db_links WHERE owner = {} ORDER BY 1", q(schema)))?;
     let mut limits = vec![];
     if !jobs.is_empty() {
-        limits.push(format!("Scheduled jobs are left out of a restore, or they would start to run there: {}.", list(&jobs)));
+        limits.push(format!("Scheduled jobs, and the programs, schedules and rules for them, are left out of a restore, or jobs would start to run there: {}.", list(&jobs)));
     }
     if !links.is_empty() {
         limits.push(format!("Database links go on pointing at the same servers after a restore, with their passwords: {}.", list(&links)));
@@ -358,6 +381,15 @@ pub fn backup(c: &mut dyn Connection, major: u32, schema: &str, folder: &str, to
 /// Whether encrypted data was stored unencrypted.
 fn export(c: &mut dyn Connection, files: &ServerFiles, schema: &str, w: &mut Writer, m: &mut Manifest, ctl: &Control) -> Result<bool, String> {
     let setup = format!("DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', {}); DBMS_DATAPUMP.SET_PARAMETER(h, 'FLASHBACK_TIME', 'SYSTIMESTAMP');", q(&format!("IN ({})", q(schema))));
+    // Oracle finds a time only to about 3 seconds, and may take an earlier moment: without this, the last changes before the
+    // backup could be missing from it.
+    let begun = std::time::Instant::now();
+    while !cfg!(test) && begun.elapsed() < Duration::from_secs(5) {
+        if ctl.stopped() {
+            return Err(STOPPED.into());
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
     let log = files.job(c, "'EXPORT', 'SCHEMA'", &setup, ctl)?;
     let (open, bad): (Vec<_>, Vec<_>) = log.errors.into_iter().partition(|(code, _)| *code == 39173);
     if !bad.is_empty() {
@@ -415,6 +447,11 @@ pub fn restore(
 ) -> Result<Vec<String>, String> {
     let m = archive::check(from, &|| ctl.stopped())?;
     m.fits(Engine::Oracle, major)?;
+    // Oracle refuses this too (ORA-39405), but only when the schema has been emptied.
+    let zones = number(c, ZONES).unwrap_or(0);
+    if zones > 0 && m.time_zones > zones {
+        return Err(format!("The backup's server knows newer time zone rules (version {}) than this one ({zones}), and Oracle does not import from such a server. Update the time zone file here first.", m.time_zones));
+    }
     if m.schema != schema && !m.names_itself.is_empty() {
         return Err(format!(
             "This backup can only be restored as {}: some of its code names that schema, and would not work under another name, or use the other schema's data. It is in {}.",
@@ -499,7 +536,6 @@ mod tests {
     /// A server whose export makes a file of three bytes.
     fn server(sql: &str) -> Result<Vec<Vec<&'static str>>, Error> {
         Ok(match sql {
-            _ if sql.contains("COUNT(*) FROM user_datapump_jobs") => vec![vec!["0"]],
             _ if sql.contains("TO_CLOB(") => vec![vec![EXPORT]],
             _ if sql.contains("GETLENGTH") => vec![vec!["3"]],
             _ if sql.starts_with("WITH FUNCTION") => vec![vec!["010203"]],
@@ -552,7 +588,7 @@ mod tests {
 
     #[test]
     fn code_that_names_its_schema_is_found() {
-        for yes in ["SELECT * FROM shop.cust", "select * from \"SHOP\" . cust", "x:='delete from Shop.t'", "a(shop.f(1))"] {
+        for yes in ["SELECT * FROM shop.cust", "select * from \"SHOP\" . cust", "x:='delete from Shop.t'", "a(shop.f(1))", "v := '\"'; DELETE FROM shop.cust;", "v := '\"'; DELETE FROM shop.cust; w := '\"';", "\" DELETE FROM shop.cust"] {
             assert!(names(yes, "SHOP"), "{yes}");
         }
         for no in ["SELECT shop FROM t", "workshop.cust", "shop_a.cust", "\"shop\".cust", "other.shop.id", "other . shop.id", "\"SHOP", ""] {
@@ -572,7 +608,7 @@ mod tests {
         let mut lost = false;
         let mut c = Fake(
             |sql: &str| {
-                lost |= sql.contains("COUNT(*) FROM user_datapump_jobs");
+                lost |= sql.contains("FROM user_datapump_jobs");
                 if lost { Err(Error::Connect("gone".into())) } else { server(sql) }
             },
             vec![],
@@ -596,10 +632,36 @@ mod tests {
         let d = Tmp::new("ora-stop");
         let ctl = Control::default();
         ctl.stop();
-        let mut c = Fake(|sql: &str| if sql.contains("COUNT(*) FROM user_datapump_jobs") { Ok(vec![vec!["1"]]) } else { server(sql) }, vec![]);
+        let mut c = Fake(|sql: &str| if sql.contains("FROM user_datapump_jobs") { Ok(vec![vec!["EXECUTING"]]) } else { server(sql) }, vec![]);
         assert_eq!(backup(&mut c, 23, "SHOP", "F", &d.0.join("s.zip"), &ctl), Err(STOPPED.into()));
         assert!(c.1.iter().any(|s| s.contains("STOP_JOB(h, 1, 0, 0)")) && c.1.last().unwrap().contains("FREMOVE"));
         assert!(!d.0.join("s.zip").exists());
+    }
+
+    /// Oracle keeps such a job, and nobody works at it any more.
+    #[test]
+    fn a_job_that_died_is_no_endless_wait() {
+        let d = Tmp::new("ora-dead");
+        const DEAD: &str = "ORA-39095: Dump file space has been exhausted\nJob \"S\".\"J\" stopped due to fatal error at Thu Dec 24";
+        let ctl = std::sync::Arc::new(Control::default());
+        let late = ctl.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(10));
+            late.stop();
+        });
+        let dead = |sql: &str| {
+            if sql.contains("FROM user_datapump_jobs") {
+                Ok(vec![vec!["NOT RUNNING"]])
+            } else if sql.contains("TO_CLOB(") {
+                Ok(vec![vec![DEAD]])
+            } else {
+                server(sql)
+            }
+        };
+        let mut c = Fake(dead, vec![]);
+        let e = backup(&mut c, 23, "SHOP", "F", &d.0.join("s.zip"), &ctl).unwrap_err();
+        assert!(e.contains("fatal error") && e.contains("ORA-39095"), "{e}");
+        assert!(c.1.iter().any(|s| s.contains("STOP_JOB")));
     }
 
     #[test]
@@ -620,6 +682,11 @@ mod tests {
         assert!(ask("SHOP", 21, &f, server).contains("older"));
         let damaged = |sql: &str| if sql.starts_with("WITH FUNCTION") { Ok(vec![vec!["010204"]]) } else { server(sql) };
         assert!(ask("SHOP", 23, &f, damaged).contains("did not arrive"));
+        // Oracle would refuse it itself (ORA-39405), but only when the schema is empty.
+        let zones = |sql: &str| if sql.contains("DST_PRIMARY_TT_VERSION") { Ok(vec![vec!["44"]]) } else { server(sql) };
+        let newer = d.0.join("zones.zip");
+        backup(&mut Fake(|sql: &str| if sql.contains("DST_PRIMARY_TT_VERSION") { Ok(vec![vec!["46"]]) } else { server(sql) }, vec![]), 23, "SHOP", "F", &newer, &Control::default()).unwrap();
+        assert!(ask("SHOP", 23, &newer, zones).contains("time zone"));
         let cut = d.0.join("cut.zip");
         std::fs::write(&cut, &std::fs::read(&f).unwrap()[..200]).unwrap();
         assert!(ask("SHOP", 23, &cut, server).contains("not whole"));

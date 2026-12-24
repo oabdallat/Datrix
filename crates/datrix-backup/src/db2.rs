@@ -11,6 +11,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::ops::ControlFlow;
 use std::path::Path;
 
+/// The kind of a statement about a materialized query table. Its text is as the user wrote it, so it does not tell.
+const MADE_FROM_QUERY: &str = "MQT";
 const STRUCTURE: &str = "structure.json";
 /// What a row holds itself. A longer value is read, stored and written in pieces of [`PIECE`].
 const SHORT: usize = 16_000;
@@ -196,10 +198,10 @@ fn literal(ty: Type, text: &str) -> Result<String, String> {
     }
 }
 
-/// Generated statements that can run on an empty schema and have to before rows come. A table made from a query, an alias
-/// or a constraint has to wait.
+/// Generated statements that can run on an empty schema and have to before rows come. A table made from a query
+/// ([`MADE_FROM_QUERY`]), an alias or a constraint has to wait.
 fn before_rows(s: &Statement) -> bool {
-    matches!(s.kind.as_str(), "SEQUENCE" | "TYPE") || s.sql.starts_with("CREATE TABLE \"")
+    matches!(s.kind.as_str(), "SEQUENCE" | "TYPE") || (s.kind != MADE_FROM_QUERY && s.sql.starts_with("CREATE TABLE \""))
 }
 
 /// A table or index without the names of production's table spaces: `IN "A", "B"`, `INDEX IN "C"`, also of its partitions.
@@ -254,6 +256,8 @@ fn refuse(c: &mut dyn Connection, schema: &str) -> Result<(), String> {
         (format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND type NOT IN ('T', 'V', 'S', 'A')"), "tables of this kind (nicknames, typed or temporary tables) cannot be copied"),
         (format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND type = 'T' AND (control <> ' ' OR secpolicyid <> 0)"), "rules hide rows or columns of these tables, so a copy could lack some"),
         (format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND type = 'T' AND temporaltype IN ('S', 'B')"), "the history of these tables cannot be copied"),
+        (format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND type = 'S' AND SUBSTR(property, 1, 1) = 'Y'"), "these query tables are filled by their users (MAINTAINED BY USER), so Db2 cannot fill them again"),
+        (format!("SELECT objectname FROM SYSCAT.XSROBJECTS WHERE objectschema = {s}"), "XML schemas cannot be copied"),
         (format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND type = 'T' AND status <> 'N'"), "these tables cannot be read as they are (check pending or inoperative)"),
         (
             format!(
@@ -274,7 +278,7 @@ fn refuse(c: &mut dyn Connection, schema: &str) -> Result<(), String> {
 
 fn tables(c: &mut dyn Connection, schema: &str, limits: &mut Vec<String>) -> Result<Vec<Table>, String> {
     let sql = format!(
-        "SELECT c.tabname, c.colname, c.typename, c.codepage, c.generated, c.identity, c.rowchangetimestamp FROM SYSCAT.COLUMNS c JOIN SYSCAT.TABLES t ON t.tabschema = c.tabschema AND t.tabname = c.tabname \
+        "SELECT c.tabname, c.colname, c.typename, c.codepage, c.generated, c.identity, CASE WHEN 'Y' IN (c.rowchangetimestamp, c.rowbegin, c.rowend, c.transactionstartid) THEN 'Y' ELSE 'N' END FROM SYSCAT.COLUMNS c JOIN SYSCAT.TABLES t ON t.tabschema = c.tabschema AND t.tabname = c.tabname \
          WHERE c.tabschema = {} AND t.type = 'T' ORDER BY c.tabname, c.colno",
         q(schema)
     );
@@ -321,13 +325,14 @@ fn structure(c: &mut dyn Connection, schema: &str) -> Result<Vec<Statement>, Str
              UNION ALL SELECT varname FROM SYSCAT.VARIABLES WHERE varschema = {s} UNION ALL SELECT typename FROM SYSCAT.DATATYPES WHERE typeschema = {s}"
         ),
     )?;
+    let from_query: BTreeSet<String> = names(c, &format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND type = 'S'"))?.into_iter().collect();
     let missing: Vec<String> = there.into_iter().filter(|n| !described.contains(n.as_str())).collect();
     if !missing.is_empty() {
         return Err(format!("This schema cannot be backed up without loss: Db2 does not describe {}.", list(&missing)));
     }
     Ok(r.into_iter()
         .filter(|r| r[0].trim_end() != "SCHEMA") // the target has it
-        .map(|r| Statement { kind: r[0].trim_end().into(), sql: r[1].trim().into(), schema: Some(r[2].trim_end()).filter(|q| !q.is_empty()).unwrap_or(schema).into() })
+        .map(|r| Statement { kind: if r[0].trim_end() == "TABLE" && from_query.contains(r[3].trim_end()) { MADE_FROM_QUERY } else { r[0].trim_end() }.into(), sql: r[1].trim().into(), schema: Some(r[2].trim_end()).filter(|q| !q.is_empty()).unwrap_or(schema).into() })
         .collect())
 }
 
@@ -385,6 +390,8 @@ fn copy_rows(c: &mut dyn Connection, from: &str, t: &Table, little_endian: bool,
                     got.long.push(Long { column, row_id: text(r.len() - 1).ok_or("the server did not say which row it is")?, units });
                     Cell::Pieces(units.div_ceil(PIECE))
                 }
+                // The bridge gives NULL for a text that is one NUL character.
+                (None, Some(1..)) => return Err(format!("{}.{} holds a text that is only a NUL character (code 0), which cannot be copied", t.name, col.name)),
                 (None, _) => Cell::Null,
             });
             filled[column] += u64::from(cells.last() != Some(&Cell::Null));
@@ -437,9 +444,9 @@ pub fn backup(c: &mut dyn Connection, major: u32, schema: &str, block_changes: b
     let tables = tables(c, schema, &mut limits)?;
     let structure = structure(c, schema)?;
     m.valid = names(c, &format!("SELECT * FROM ({}) ORDER BY 1", objects(schema)))?;
-    let rights = number(c, &format!("SELECT COUNT(*) FROM SYSCAT.TABAUTH WHERE tabschema = {} AND grantortype <> 'S'", q(schema)))?;
-    if rights > 0 {
-        limits.push("Rights given to other accounts on tables and views are not part of the backup, and a restore removes those of the schema it replaces.".into());
+    let who = with_rights(c, schema)?;
+    if !who.is_empty() {
+        limits.push(format!("Rights that these accounts have on tables, views and other objects are not part of the backup: {}.", list(&who)));
     }
     let mut w = Writer::new(to)?;
     let text = serde_json::to_vec(&structure).map_err(|e| e.to_string())?;
@@ -465,6 +472,12 @@ pub fn backup(c: &mut dyn Connection, major: u32, schema: &str, block_changes: b
     Ok(limits)
 }
 
+/// Accounts with rights on objects of the schema, which go with these objects.
+fn with_rights(c: &mut dyn Connection, schema: &str) -> Result<Vec<String>, String> {
+    let of = [("TABAUTH", "tabschema"), ("ROUTINEAUTH", "schema"), ("SEQUENCEAUTH", "seqschema"), ("VARIABLEAUTH", "varschema")];
+    names(c, &of.map(|(view, col)| format!("SELECT grantee FROM SYSCAT.{view} WHERE {col} = {} AND grantortype <> 'S'", q(schema))).join(" UNION "))
+}
+
 /// Copies every table; the names of those that were written to meanwhile.
 fn copy_all(c: &mut dyn Connection, schema: &str, tables: &[Table], block: bool, w: &mut Writer, m: &mut Manifest, ctl: &Control) -> Result<Vec<String>, String> {
     let name = |t: &Table| format!("{}.{}", id(schema), id(&t.name));
@@ -487,7 +500,7 @@ fn copy_all(c: &mut dyn Connection, schema: &str, tables: &[Table], block: bool,
         let seen: Vec<u64> = std::iter::once(got.count).chain(filled).collect();
         if seen != before {
             if count(c, &from, t)? == before {
-                return Err(format!("{} did not arrive as it is on the server. A text that is one NUL character (code 0) looks like NULL here, and cannot be copied.", t.name));
+                return Err(format!("{} did not arrive as it is on the server", t.name));
             }
             changed.push(t.name.clone());
         }
@@ -514,6 +527,7 @@ pub fn restore(
     let mut zip = archive::open(from)?;
     let structure: Vec<Statement> = serde_json::from_reader(BufReader::new(zip.by_name(STRUCTURE).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
     let (early, late): (Vec<_>, Vec<_>) = structure.into_iter().partition(before_rows);
+    let who = with_rights(c, schema)?;
     prepare(c)?;
     create(c, early, ctl)?;
     for i in 0..m.rows.len() {
@@ -524,7 +538,7 @@ pub fn restore(
         run_again(c, &format!("REFRESH TABLE {}.{}", id(schema), id(&t)))?;
     }
     verify(c, schema, &m)?;
-    Ok(vec![])
+    Ok(if who.is_empty() { vec![] } else { vec![format!("Rights on the replaced tables, views and other objects are gone. Give them again to: {}.", list(&who))] })
 }
 
 /// Runs statements in order; those that fail are tried again after the others, as they may need one of them.
@@ -542,7 +556,7 @@ fn create(c: &mut dyn Connection, mut todo: Vec<Statement>, ctl: &Control) -> Re
                 run_again(c, &format!("SET CURRENT PATH = SYSTEM PATH, {}", id(&s.schema)))?;
                 place = s.schema.clone();
             }
-            let made = matches!(s.kind.as_str(), "TABLE" | "INDEX") && s.sql.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE"));
+            let made = matches!(s.kind.as_str(), "TABLE" | "INDEX" | MADE_FROM_QUERY) && s.sql.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE"));
             let sql = if made { default_space(&s.sql) } else { s.sql.clone() };
             if let Err(e) = run_again(c, &sql) {
                 if why.is_empty() {
@@ -685,6 +699,26 @@ mod tests {
         fn columns(&mut self, _: &TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
             Ok(vec![])
         }
+    }
+
+    /// Its text arrives as NULL, though it is one character long. Counting cannot tell while others write to the table.
+    #[test]
+    fn a_nul_character_is_never_taken_for_null() {
+        struct Nul;
+        impl Connection for Nul {
+            fn execute(&mut self, _: &str, _: usize) -> datrix_core::Result<ResultSet> {
+                Ok(ResultSet { rows: vec![vec![Value::Null, Value::Int(1), Value::Text("01".into())]], ..Default::default() })
+            }
+            fn tables(&mut self) -> datrix_core::Result<Vec<TableInfo>> {
+                Ok(vec![])
+            }
+            fn columns(&mut self, _: &TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
+                Ok(vec![])
+            }
+        }
+        let t = Table { name: "T".into(), columns: vec![Column { name: "V".into(), ty: Type::Text, identity: false }] };
+        let e = copy_rows(&mut Nul, "T", &t, true, &mut vec![], &Control::default()).map(|_| ()).unwrap_err();
+        assert!(e.contains("T.V") && e.contains("NUL"), "{e}");
     }
 
     #[test]

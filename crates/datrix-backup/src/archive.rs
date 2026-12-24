@@ -33,6 +33,9 @@ pub(crate) struct Manifest {
     /// SHA-256 of an Oracle dump file.
     #[serde(default)]
     pub(crate) sha256: String,
+    /// Version of an Oracle server's time zone file; 0: unknown.
+    #[serde(default)]
+    pub(crate) time_zones: u64,
 }
 
 impl Manifest {

@@ -146,10 +146,16 @@ fn oracle_production_replaces_staging() {
     run(sys.as_mut(), &["ALTER USER DATRIX_BK_A QUOTA UNLIMITED ON datrix_bk_ts"]);
     let mut from = connect(ORACLE, false, "DATRIX_BK_A", "prod").unwrap().unwrap();
     oracle_schema(from.as_mut(), "datrix_bk_ts");
-    std::thread::sleep(Duration::from_secs(5)); // Oracle finds a moment in the past only to about 3 seconds
+    run(
+        from.as_mut(),
+        &[
+            "BEGIN DBMS_SCHEDULER.CREATE_PROGRAM('PROG', 'PLSQL_BLOCK', 'BEGIN NULL; END;'); END;",
+            "BEGIN DBMS_SCHEDULER.CREATE_SCHEDULE('SCHED', repeat_interval => 'FREQ=DAILY'); END;",
+        ],
+    );
     let file = d.0.join("a.zip");
     let limits = oracle_backup(from.as_mut(), "DATRIX_BK_A", &file, &Control::default()).unwrap();
-    assert!(limits.len() == 2 && limits[0].contains("NIGHTLY") && limits[1].contains("LK"), "{limits:?}");
+    assert!(limits.len() == 2 && ["NIGHTLY", "PROGRAM PROG", "SCHEDULE SCHED"].iter().all(|n| limits[0].contains(n)) && limits[1].contains("LK"), "{limits:?}");
     let (data, view) = (rows(from.as_mut(), ORACLE_DATA), rows(from.as_mut(), "SELECT pk.f(1), sq.NEXTVAL FROM dual"));
     const ODD: &str = "SELECT p.street, n.column_value, i.x.getStringVal() FROM people p, nested t, TABLE(t.n) n, iot i ORDER BY 2";
     let odd = rows(from.as_mut(), ODD);
@@ -191,6 +197,7 @@ fn oracle_another_name_by_an_administrator() {
     );
     let file = d.0.join("b.zip");
     // Written to all the time: the backup is of one moment.
+    // (What was there when the backup began is in it.)
     let done = Arc::new(Control::default());
     let writer = {
         let done = done.clone();
@@ -325,6 +332,9 @@ fn db2_schema(c: &mut dyn Connection) {
             "CREATE VARIABLE gv INT DEFAULT 5",
             "CREATE TABLE mq AS (SELECT COUNT(*) n FROM cust) DATA INITIALLY DEFERRED REFRESH DEFERRED",
             "REFRESH TABLE mq",
+            // As most tools write it, and it needs a view.
+            "CREATE VIEW plain AS SELECT id FROM cust",
+            "CREATE TABLE \"DATRIX_BK_A\".\"MQV\" AS (SELECT COUNT(*) n FROM plain) DATA INITIALLY DEFERRED REFRESH DEFERRED",
             "COMMENT ON TABLE cust IS 'it''s'",
         ],
     );
@@ -366,7 +376,12 @@ fn db2_production_replaces_staging() {
     let mut to = db2_connect(true).unwrap();
     db2_empty(to.as_mut(), "DATRIX_BK_A");
     run(to.as_mut(), &["CREATE TABLE DATRIX_BK_A.only_here(i INT)", "CREATE TABLE DATRIX_BK_A.cust(i INT)", "CREATE VIEW DATRIX_BK_A.old AS SELECT * FROM DATRIX_BK_A.cust", "SET CURRENT SCHEMA = DATRIX_BK_A"]);
-    assert_eq!(db2_restore(to.as_mut(), "DATRIX_BK_A", &file, &Control::default()), Ok(vec![]));
+    // The schema's rights stay, and those that go with the old tables are named.
+    run(to.as_mut(), &["GRANT CREATEIN, SELECTIN ON SCHEMA DATRIX_BK_A TO USER appuser WITH GRANT OPTION", "GRANT LOAD ON SCHEMA DATRIX_BK_A TO USER appuser", "GRANT DROPIN ON SCHEMA DATRIX_BK_A TO PUBLIC", "GRANT SELECT ON DATRIX_BK_A.cust TO USER appuser"]);
+    let rights = "SELECT TRIM(grantee), createinauth, selectinauth, loadauth, dropinauth FROM SYSCAT.SCHEMAAUTH WHERE schemaname = 'DATRIX_BK_A' AND grantortype <> 'S' ORDER BY 1";
+    let limits = db2_restore(to.as_mut(), "DATRIX_BK_A", &file, &Control::default()).unwrap();
+    assert!(limits.len() == 1 && limits[0].contains("APPUSER"), "{limits:?}");
+    assert_eq!(rows(to.as_mut(), rights), ["APPUSER|G|G|Y|N", "PUBLIC|N|N|N|Y"]);
     let got = db2_data(to.as_mut());
     for (got, want) in got.iter().zip(&data) {
         assert_eq!(got, want);
@@ -388,7 +403,8 @@ fn db2_refuses_what_it_would_lose() {
     let d = Dir::new("db2-refuse");
     let to = d.0.join("b.zip");
     db2_empty(c, "DATRIX_BK_B");
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 6] = [
+        (&["CREATE TABLE DATRIX_BK_B.t(i INT)", "CREATE TABLE \"DATRIX_BK_B\".\"MU\" AS (SELECT i FROM DATRIX_BK_B.t) DATA INITIALLY DEFERRED REFRESH DEFERRED MAINTAINED BY USER"], "MU"),
         (&["CREATE MODULE DATRIX_BK_B.m"], "modules"),
         (&["CREATE TYPE DATRIX_BK_B.dt AS INTEGER WITH COMPARISONS", "CREATE TABLE DATRIX_BK_B.t(i DATRIX_BK_B.dt)"], "type DT"),
         (&["CREATE TABLE DATRIX_BK_B.t(i INT)", "ALTER TABLE DATRIX_BK_B.t ACTIVATE ROW ACCESS CONTROL"], "rules hide"),
@@ -402,6 +418,10 @@ fn db2_refuses_what_it_would_lose() {
         assert!(!to.exists() && !d.0.join("b.zip.part").exists());
         db2_empty(c, "DATRIX_BK_B");
     }
+    run(c, &["BEGIN DECLARE s, n VARCHAR(128); SET s = 'DATRIX_BK_B'; SET n = 'XS'; CALL SYSPROC.XSR_REGISTER(s, n, 'http://x/y.xsd', BLOB('<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\"><xs:element name=\"a\"/></xs:schema>'), NULL); END"]);
+    let e = db2_backup(c, "DATRIX_BK_B", false, &to, &Control::default()).unwrap_err();
+    run(c, &["DROP XSROBJECT DATRIX_BK_B.XS"]);
+    assert!(e.contains("XML schemas"), "{e}");
     // Another name.
     run(c, &["CREATE TABLE DATRIX_BK_B.t(i INT)"]);
     db2_backup(c, "DATRIX_BK_B", false, &to, &Control::default()).unwrap();
@@ -456,6 +476,23 @@ fn db2_blocks_changes_and_stops() {
 }
 
 #[test]
+fn db2_a_schema_db2_made_itself() {
+    let _shared = SPACES.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut conn) = db2_connect(false) else { return };
+    let c = conn.as_mut();
+    let d = Dir::new("db2-implicit");
+    let file = d.0.join("f.zip");
+    // Without CREATE SCHEMA it belongs to SYSIBM.
+    let make = ["CREATE TABLE DATRIX_BK_F.t(i INT)", "INSERT INTO DATRIX_BK_F.t VALUES (1)"];
+    run(c, &make);
+    assert_eq!(db2_backup(c, "DATRIX_BK_F", false, &file, &Control::default()), Ok(vec![]));
+    assert_eq!(db2_restore(c, "DATRIX_BK_F", &file, &Control::default()), Ok(vec![]));
+    assert_eq!(rows(c, "SELECT i FROM DATRIX_BK_F.t"), ["1"]);
+    assert_eq!(rows(c, "SELECT createinauth FROM SYSCAT.SCHEMAAUTH WHERE schemaname = 'DATRIX_BK_F' AND grantee = 'PUBLIC'"), ["Y"], "anyone could create in it");
+    db2_drop(conn, false, "DATRIX_BK_F");
+}
+
+#[test]
 fn db2_odd_tables() {
     let _alone = SPACES.write().unwrap_or_else(PoisonError::into_inner);
     let Some(mut from) = db2_connect(false) else { return };
@@ -490,11 +527,13 @@ fn db2_odd_tables() {
             "INSERT INTO xi VALUES ('<a><b>1</b></a>')",
             "CREATE INDEX xb ON xi(x) GENERATE KEY USING XMLPATTERN '/a/b' AS SQL DOUBLE",
             "CREATE TABLE void(i INT)",
+            "CREATE TABLE stamped(i INT NOT NULL, s TIMESTAMP(12) NOT NULL GENERATED ALWAYS AS ROW BEGIN, e TIMESTAMP(12) NOT NULL GENERATED ALWAYS AS ROW END, t TIMESTAMP(12) GENERATED ALWAYS AS TRANSACTION START ID, PERIOD SYSTEM_TIME (s, e))",
+            "INSERT INTO stamped(i) VALUES (1)",
         ],
     );
     let file = d.0.join("e.zip");
     let limits = db2_backup(from.as_mut(), "DATRIX_BK_E", false, &file, &Control::default()).unwrap();
-    assert!(limits.len() == 1 && limits[0].contains("CHANGED.AT"), "{limits:?}");
+    assert!(limits.len() == 1 && ["CHANGED.AT", "STAMPED.S", "STAMPED.E", "STAMPED.T"].iter().all(|c| limits[0].contains(c)), "{limits:?}");
     let mut to = db2_connect(true).unwrap();
     db2_empty(to.as_mut(), "DATRIX_BK_E");
     assert_eq!(db2_restore(to.as_mut(), "DATRIX_BK_E", &file, &Control::default()), Ok(vec![]));
