@@ -1,0 +1,160 @@
+//! The work itself, on a worker thread and on connections of its own.
+
+use crate::sessions::connect::open_fresh;
+use datrix_application::commands::prepare_target;
+use datrix_application::queries::backup_target::{self, Holds, Product};
+use datrix_backup::{Control, Engine, FileInfo, Server, Version, engine_of};
+use datrix_core::{Connection, ConnectionConfig, Registry};
+use std::path::Path;
+
+/// What the restore dialog has to know before it can offer to go on.
+#[derive(Debug, Clone)]
+pub(crate) struct Found {
+    pub(crate) info: FileInfo,
+    /// Of the target's server; None for SQLite.
+    pub(crate) version: Option<Version>,
+    pub(crate) holds: Holds,
+}
+
+/// None for SQLite, which has no server.
+pub(super) fn product(e: Engine) -> Option<Product> {
+    match e {
+        Engine::Postgres => Some(Product::Postgres),
+        Engine::MySql => Some(Product::MySql),
+        Engine::Mongo => Some(Product::Mongo),
+        Engine::Sqlite => None,
+    }
+}
+
+fn engine(cfg: &ConnectionConfig) -> Result<Engine, String> {
+    engine_of(cfg).map_err(|why| why.unwrap_or("this database cannot be backed up yet").to_string())
+}
+
+fn version(c: &mut dyn Connection, p: Product) -> Result<Version, String> {
+    backup_target::version(c, p).map(|(major, mariadb)| Version { major, mariadb }).map_err(|e| e.to_string())
+}
+
+fn sqlite_holds(db: &str) -> Result<Holds, String> {
+    let n = datrix_sqlite::copy::objects(Path::new(db)).map_err(|e| e.to_string())?;
+    Ok(if n > 0 { Holds::Objects(n) } else if Path::new(db).exists() { Holds::Empty } else { Holds::Missing })
+}
+
+/// `c` is open on the database the connection `full` names.
+fn holds(reg: &Registry, full: &ConnectionConfig, c: &mut dyn Connection, p: Product, db: &str) -> Result<Holds, String> {
+    let text = |e: datrix_application::AppError| e.to_string();
+    if p != Product::Postgres || datrix_backup::default_database(full).as_deref() == Some(db) {
+        return backup_target::holds(c, p, db).map_err(text);
+    }
+    if !backup_target::exists(c, p, db).map_err(text)? {
+        return Ok(Holds::Missing);
+    }
+    // PostgreSQL shows a database's objects only from inside it.
+    let mut inside = full.clone();
+    inside.options.insert("database".into(), db.into());
+    let (mut c, _, _hold) = open_fresh(reg, inside)?;
+    backup_target::holds(c.as_mut(), p, db).map_err(text)
+}
+
+pub(super) fn look(reg: &Registry, full: &ConnectionConfig, file: &Path, db: &str) -> Result<Found, String> {
+    let info = datrix_backup::inspect(file)?;
+    let e = engine(full)?;
+    let Some(p) = product(e) else {
+        info.fits(e, false)?;
+        return Ok(Found { info, version: None, holds: sqlite_holds(db)? });
+    };
+    let (mut c, _, _hold) = open_fresh(reg, full.clone())?;
+    let v = version(c.as_mut(), p)?;
+    info.fits(e, v.mariadb)?;
+    let holds = holds(reg, full, c.as_mut(), p, db)?;
+    Ok(Found { info, version: Some(v), holds })
+}
+
+/// Counts for the status bar what SQLite reports as a total.
+fn sqlite(ctl: &Control, work: impl FnOnce(datrix_sqlite::copy::Step) -> datrix_core::Result<()>) -> Result<(), String> {
+    if ctl.stopped() {
+        return Err(datrix_backup::STOPPED.into());
+    }
+    let mut before = 0;
+    let mut step = |total: u64| {
+        ctl.add(total.saturating_sub(before));
+        before = total;
+        !ctl.stopped()
+    };
+    work(&mut step).map_err(|e| e.to_string())
+}
+
+fn file_name(p: &Path) -> String {
+    p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// What a MySQL backup of `db` will not hold as it is. After an empty line: that part of a result gets a dialog.
+fn mysql_limits(c: &mut dyn Connection, db: &str) -> datrix_application::Result<String> {
+    let names = |v: Vec<String>| format!("{}{}", v[..v.len().min(5)].join(", "), if v.len() > 5 { format!(" and {} more", v.len() - 5) } else { String::new() });
+    let mut out = String::new();
+    let hidden = backup_target::hidden(c, db)?;
+    if !hidden.is_empty() {
+        out += &format!("\n\nIt may lack {}: this account seems to have no right to see them, and the tool leaves them out without a word.", hidden.join(" and "));
+    }
+    let floats = backup_target::float_columns(c, db)?;
+    if !floats.is_empty() {
+        out += &format!("\n\nValues in FLOAT columns are rounded to six digits, as the tool writes them so: {}.", names(floats));
+    }
+    let odd = backup_target::not_transactional(c, db)?;
+    if !odd.is_empty() {
+        out += &format!("\n\nTables that are not InnoDB are not from the same moment as the rest: {}.", names(odd));
+    }
+    Ok(out)
+}
+
+/// `full` names the database `db`.
+pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, to: &Path, ctl: &Control) -> Result<String, String> {
+    let mut note = String::new();
+    let e = engine(&full)?;
+    if let Some(p) = product(e) {
+        let (mut c, cfg, _hold) = open_fresh(reg, full)?;
+        let v = version(c.as_mut(), p)?;
+        if p == Product::MySql {
+            note = mysql_limits(c.as_mut(), db).map_err(|e| e.to_string())?;
+        }
+        if p == Product::Mongo {
+            note = " \u{b7} what was written meanwhile may be in it only in part".into();
+        }
+        drop(c);
+        datrix_backup::backup(&Server::new(&cfg)?, v, db, to, ctl)?;
+    } else {
+        sqlite(ctl, |step| datrix_sqlite::copy::backup(Path::new(db), to, step))?;
+    }
+    let size = std::fs::metadata(to).map_err(|e| e.to_string())?.len();
+    Ok(format!("Backed up {} to {} ({}){note}", file_name(Path::new(db)), file_name(to), super::view::size(size)))
+}
+
+/// `shown`: what the user was told is in `db`, and agreed to replace.
+pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, from: &Path, shown: Holds, ctl: &Control) -> Result<String, String> {
+    if full.read_only() {
+        return Err(crate::widgets::READ_ONLY.into());
+    }
+    let same = |now: Holds| if now == shown { Ok(()) } else { Err(format!("{db} has changed since you looked. Nothing was restored: open the backup again to see what is in it now.")) };
+    let e = engine(&full)?;
+    if let Some(p) = product(e) {
+        let (mut c, cfg, _hold) = open_fresh(reg, full.clone())?;
+        let v = version(c.as_mut(), p)?;
+        let mut touched = false;
+        let r = datrix_backup::restore(&Server::new(&cfg)?, v, db, from, ctl, &mut || {
+            let mut tried = false;
+            let r = ctl.interruptible(c.canceller(), || {
+                same(holds(reg, &full, c.as_mut(), p, db)?)?;
+                tried = true;
+                prepare_target::execute(c.as_mut(), p, db, shown).map_err(|e| e.to_string())
+            });
+            // Refused or stopped, it may not have changed anything yet.
+            touched = tried && (r.is_ok() || holds(reg, &full, c.as_mut(), p, db).ok() != Some(shown));
+            r
+        });
+        // (PostgreSQL undoes everything.)
+        r.map_err(|e| if touched && p != Product::Postgres { format!("{e}\n\n{db} is incomplete now: restore it again.") } else { e })?;
+    } else {
+        same(sqlite_holds(db)?)?;
+        sqlite(ctl, |step| datrix_sqlite::copy::restore(from, Path::new(db), step))?;
+    }
+    Ok(format!("Restored {} into {}", file_name(from), file_name(Path::new(db))))
+}

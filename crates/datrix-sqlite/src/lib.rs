@@ -1,3 +1,5 @@
+pub mod copy;
+
 use datrix_core::*;
 use rusqlite::types::ValueRef;
 use std::time::Instant;

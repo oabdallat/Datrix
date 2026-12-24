@@ -34,6 +34,29 @@ cargo build -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic
 cargo run -p datrix-plugins --example dev_install -- target/debug postgres mysql redis elastic mongodb odbc jdbc
 ```
 
+## Back up and restore
+
+Right-click a connection or one of its databases: **Back up database...** and **Restore database...**. SQLite needs nothing
+else. The others use the vendor's own tools, found on `PATH` or in their usual folders:
+
+| Database | Tools | Version |
+|---|---|---|
+| PostgreSQL | `pg_dump`, `pg_restore`, `psql` | The server's major version or newer |
+| MySQL | `mysqldump`, `mysql` from MySQL, not MariaDB's | The server's major version or newer |
+| MariaDB | `mariadb-dump`, `mariadb` | The server's major version or newer |
+| MongoDB | [MongoDB Database Tools](https://www.mongodb.com/docs/database-tools/) | Any |
+
+The files are the tools' own formats, so they also work without Datrix. Accounts and permissions are not part of a backup.
+A restore into PostgreSQL or SQLite that fails leaves the old data as it was; into MySQL, MariaDB or MongoDB it leaves the
+database incomplete.
+
+What the tools do not copy exactly:
+
+- MySQL and MariaDB: values in `FLOAT` columns are rounded to six digits (`DOUBLE` is exact), and triggers or routines the
+  account has no right to see are left out. Datrix says so after such a backup.
+- PostgreSQL: settings made with `ALTER DATABASE ... SET`, publications and subscriptions are left out, and tables go to the
+  default tablespace.
+
 ## Test
 
 ```sh
@@ -54,6 +77,7 @@ Tests that need a real database skip themselves unless you set their `DATRIX_TES
 | `datrix-sqlite`, `-postgres`, `-mysql`, `-redis`, `-elastic`, `-mongodb`, `-odbc`, `-jdbc` | Drivers; all but SQLite run as separate plugin processes |
 | `datrix-plugins`, `datrix-plugin-api` | Plugin host, signed catalog and wire protocol |
 | `datrix-store`, `datrix-tunnel` | Saved connections and keyring; SSH tunnels |
+| `datrix-backup` | Backup and restore through the vendors' tools |
 | `datrix-contract` | One test suite every driver must pass, and the layering test |
 
 ## Docs

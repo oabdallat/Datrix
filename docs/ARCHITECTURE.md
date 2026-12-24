@@ -15,6 +15,7 @@ Hexagonal (ports and adapters) in four layers, one crate per boundary. Arrows on
                   datrix-plugins + datrix-plugin-api                   out-of-process driver host
                   datrix-store                                         saved connections + OS keyring
                   datrix-tunnel                                        SSH tunnels
+                  datrix-backup                                        runs pg_dump, mysqldump, mongodump...
 ```
 
 Support crate: `datrix-contract` holds the driver contract suite and the layer-rule test.
@@ -43,7 +44,7 @@ Support crate: `datrix-contract` holds the driver contract suite and the layer-r
 ## Inside datrix-app
 
 One module per feature: `connections`, `drivers`, `sessions`, `sidebar`, `tabs`, `editor`, `results`, `menu`, `er`,
-`history`, `settings`, `updates`, `objects`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
+`history`, `settings`, `updates`, `objects`, `backup`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
 also have a `State`. `app.rs` ties them together: `App` holds the states, `Msg` wraps the feature messages
 (`Msg::Editor(EditorMsg::Run)`), `update` passes each to its feature. `shell.rs` and `workspace.rs` lay out the window,
 `widgets.rs`, `theme.rs` and `icons.rs` are shared, `platform.rs` holds what only one operating system needs.

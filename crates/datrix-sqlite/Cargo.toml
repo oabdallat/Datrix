@@ -6,7 +6,7 @@ edition = "2024"
 
 [dependencies]
 datrix-core = { path = "../datrix-core" }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
 
 [lints]
 workspace = true

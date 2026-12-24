@@ -1127,6 +1127,7 @@ name = "datrix-app"
 version = "0.1.2"
 dependencies = [
  "datrix-application",
+ "datrix-backup",
  "datrix-core",
  "datrix-plugins",
  "datrix-sqlite",
@@ -1155,6 +1156,18 @@ dependencies = [
  "serde_json",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "datrix-backup"
+version = "0.1.2"
+dependencies = [
+ "datrix-application",
+ "datrix-core",
+ "datrix-mongodb",
+ "datrix-mysql",
+ "datrix-postgres",
+ "flate2",
 ]
 
 [[package]]

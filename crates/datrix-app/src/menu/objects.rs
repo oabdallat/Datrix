@@ -87,6 +87,7 @@ impl App {
             first.push(item(Ico::Plug, "Connect", Msg::Objects(ObjectsMsg::OpenObject(s.to_string(), idx))));
         }
         let mut mid = vec![item(Ico::Copy, "Copy name", Msg::CopyText(o.name.clone())), self.refresh_item(if open { &own } else { s })];
+        mid.extend(self.backup_items(s, Some(&o.name)));
         if open && !current {
             mid.push(item(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(own.clone()))));
         }

@@ -1,6 +1,7 @@
 //! What each right-click menu offers.
 
 use crate::app::{App, Msg};
+use crate::backup::BackupMsg;
 use crate::connections::{ConnectionsMsg, FolderOpt};
 use crate::editor::EditorMsg;
 use crate::er::ErMsg;
@@ -144,6 +145,7 @@ impl App {
             }
             v.push(Mi::Sep);
             v.push(self.refresh_item(n));
+            v.extend(self.backup_items(n, None));
             if !self.console(n) {
                 v.push(self.system_item());
             }
@@ -151,6 +153,7 @@ impl App {
             v.push(item(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(n.to_string()))));
         } else {
             v.push(item(Ico::Plug, "Connect", Msg::Sessions(SessionsMsg::Connect(n.to_string()))));
+            v.extend(self.backup_items(n, None));
         }
         if !self.saved.iter().any(|c| c.name == n) {
             return v; // a database of a connection
@@ -275,6 +278,19 @@ impl App {
     }
 
     /// What a connection or an open database starts with: an editor and its diagram.
+    /// Backup and restore of `db`, or of the database session `s` is in.
+    pub(super) fn backup_items(&self, s: &str, db: Option<&str>) -> Vec<Mi> {
+        const LABELS: [(Ico, &str); 2] = [(Ico::Export, "Back up database..."), (Ico::Upload, "Restore database...")];
+        let Some(cfg) = self.saved_of(s) else { return vec![] };
+        if let Err(why) = datrix_backup::engine_of(cfg) {
+            return why.map_or(vec![], |why| LABELS.map(|(i, l)| Mi::Off(i, l, why)).into());
+        }
+        let own = s.strip_prefix(&format!("{} / ", cfg.name));
+        let Some(db) = db.or(own).map(String::from).or_else(|| datrix_backup::default_database(cfg)) else { return vec![] };
+        let [(i, back_up), (j, restore)] = LABELS;
+        vec![item(i, back_up, Msg::Backup(BackupMsg::Backup(cfg.name.clone(), db.clone()))), item(j, restore, Msg::Backup(BackupMsg::Restore(cfg.name.clone(), db)))]
+    }
+
     pub(super) fn work_items(&self, s: &str) -> Vec<Mi> {
         if self.console(s) {
             return vec![item(Ico::Script, "New console", Msg::Objects(ObjectsMsg::NewScript(s.to_string())))];

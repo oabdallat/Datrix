@@ -121,6 +121,9 @@ impl App {
                 if self.restart_blocked() {
                     return Task::none();
                 }
+                if let Some(j) = &self.backup.job {
+                    j.ctl.stop();
+                }
                 let s = self.window.size;
                 let place = move || iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, true)));
                 let stopped = self.stop_all();
@@ -182,7 +185,8 @@ impl App {
             format!("{}{more}.", names[..names.len().min(5)].join(", "))
         };
         // Rows of a table tab are only being read: nothing to ask about.
-        let running: Vec<String> = self.tabs.iter().filter(|t| t.running && t.table.is_none()).map(|t| format!("'{}'", t.title)).collect();
+        let mut running: Vec<String> = self.tabs.iter().filter(|t| t.running && t.table.is_none()).map(|t| format!("'{}'", t.title)).collect();
+        running.extend(self.backup.job.as_ref().map(|j| j.what.clone()));
         if !running.is_empty() {
             text.push(format!("Still running, and stopped when you quit: {}", list(running)));
         }
@@ -278,6 +282,8 @@ impl App {
                 self.settings.open = false;
             } else if self.form.is_some() {
                 self.form = None;
+            } else {
+                self.backup.dialog = None;
             }
         }
         (self.menu, self.sidebar.drag) = (None, None);

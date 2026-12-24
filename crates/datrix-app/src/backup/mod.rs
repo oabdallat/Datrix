@@ -1,0 +1,323 @@
+//! Backup and restore of a whole database: one job at a time, beside whatever the user goes on doing.
+
+mod job;
+mod view;
+
+use crate::app::{App, Msg};
+use crate::icons::{Ico, Tone};
+use crate::menu::Confirm;
+use crate::sessions::{blocking, with_conn};
+use datrix_application::commands::prepare_target;
+use datrix_application::queries::backup_target::Holds;
+use datrix_backup::{Control, Engine, default_database, engine_of};
+use datrix_core::{ConnectionConfig, Environment};
+use iced::Task;
+use job::Found;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+/// `(String, String)`: a saved connection and a database of it (for SQLite, the path of its file).
+#[derive(Debug, Clone)]
+pub(crate) enum BackupMsg {
+    Backup(String, String),
+    /// ...to this file; None: the user picked none.
+    BackupTo(String, String, Option<PathBuf>),
+    Restore(String, String),
+    RestoreFrom(String, String, Option<PathBuf>),
+    /// What [`look`](App::look) number so-and-so found.
+    Looked(u64, Result<Found, String>),
+    /// The restore dialog: another target database, a new look at it, the typed confirmation.
+    Name(String),
+    LookAgain,
+    Typed(String),
+    Cancel,
+    Go,
+    Stop,
+    Done(Result<String, String>),
+}
+
+#[derive(Default)]
+pub(crate) struct State {
+    pub(crate) job: Option<Job>,
+    pub(crate) dialog: Option<Dialog>,
+    /// Number of the last look at a target: an answer to an earlier one is dropped.
+    look: u64,
+}
+
+pub(crate) struct Job {
+    /// "Backing up shop"
+    pub(crate) what: String,
+    pub(crate) ctl: Arc<Control>,
+    since: Instant,
+    /// The connection and database a restore writes.
+    target: Option<(String, String)>,
+}
+
+/// The restore dialog.
+pub(crate) struct Dialog {
+    conn: String,
+    file: PathBuf,
+    pub(crate) db: String,
+    typed: String,
+    pub(crate) engine: Engine,
+    prod: bool,
+    looking: bool,
+    pub(crate) found: Option<Result<Found, String>>,
+}
+
+/// How a database is called on screen: a SQLite one by its file name.
+fn short(engine: Engine, db: &str) -> String {
+    let file = Path::new(db).file_name().filter(|_| engine == Engine::Sqlite);
+    file.map_or_else(|| db.to_string(), |f| f.to_string_lossy().into_owned())
+}
+
+impl Dialog {
+    fn word(&self) -> String {
+        short(self.engine, &self.db)
+    }
+
+    /// The user has to type the target's name first.
+    fn asks(&self) -> bool {
+        self.prod || matches!(&self.found, Some(Ok(Found { holds: Holds::Objects(_), .. })))
+    }
+
+    /// What was found in the target, once the user may go on.
+    fn ready(&self) -> Option<Holds> {
+        let Some(Ok(f)) = &self.found else { return None };
+        (!self.asks() || self.typed == self.word()).then_some(f.holds)
+    }
+
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut out = vec![];
+        if self.prod {
+            out.push("This is a PRODUCTION connection.".into());
+        }
+        let Some(Ok(f)) = &self.found else { return out };
+        if let Holds::Objects(n) = f.holds {
+            let things = if n == 1 { "1 object" } else { &format!("{n} objects") };
+            let undo = if matches!(self.engine, Engine::MySql | Engine::Mongo) { " If this fails, the database is left incomplete." } else { "" };
+            out.push(format!("\"{}\" holds {things} (tables, views and so on). Everything in it will be replaced.{undo}", self.word()));
+        }
+        if let (Some(made), Some(v)) = (f.info.major, f.version)
+            && made > v.major
+        {
+            out.push(format!("The backup is from version {made} and this server is version {}: it may not accept everything.", v.major));
+        }
+        out
+    }
+}
+
+/// `shop-2026-12-24.dump`
+fn suggested_name(engine: Engine, db: &str) -> String {
+    let word = short(engine, db);
+    let (stem, ext) = match engine {
+        Engine::Postgres => (word.as_str(), "dump"),
+        Engine::MySql => (word.as_str(), "sql"),
+        Engine::Mongo => (word.as_str(), "archive.gz"),
+        Engine::Sqlite => word.rsplit_once('.').filter(|(s, _)| !s.is_empty()).unwrap_or((&word, "db")),
+    };
+    let stem = stem.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc()).date();
+    format!("{stem}-{now}.{ext}")
+}
+
+/// The end of a tool's last words, as much as a dialog has room for.
+fn last_words(e: &str) -> String {
+    let lines: Vec<&str> = e.lines().collect();
+    let text = lines[lines.len().saturating_sub(12)..].join("\n");
+    let skip = text.chars().count().saturating_sub(1200);
+    text.chars().skip(skip).collect()
+}
+
+impl App {
+    pub(crate) fn update_backup(&mut self, msg: BackupMsg) -> Task<Msg> {
+        match msg {
+            BackupMsg::Backup(conn, db) => {
+                let Some(engine) = self.saved_of(&conn).and_then(|c| engine_of(c).ok()).filter(|_| !self.job_runs()) else { return Task::none() };
+                let name = suggested_name(engine, &db);
+                Task::perform(async move { rfd::AsyncFileDialog::new().set_file_name(name).save_file().await }, move |f| {
+                    Msg::Backup(BackupMsg::BackupTo(conn.clone(), db.clone(), f.map(|f| f.path().to_path_buf())))
+                })
+            }
+            BackupMsg::BackupTo(conn, db, Some(to)) => self.back_up(&conn, db, to),
+            BackupMsg::Restore(conn, db) => {
+                if self.job_runs() {
+                    return Task::none();
+                }
+                Task::perform(async { rfd::AsyncFileDialog::new().pick_file().await }, move |f| Msg::Backup(BackupMsg::RestoreFrom(conn.clone(), db.clone(), f.map(|f| f.path().to_path_buf()))))
+            }
+            BackupMsg::RestoreFrom(conn, db, Some(file)) => {
+                let Some(cfg) = self.saved_of(&conn) else { return Task::none() };
+                let Ok(engine) = engine_of(cfg) else { return Task::none() };
+                let prod = cfg.environment() == Environment::Prod;
+                self.backup.dialog = Some(Dialog { conn, file, db, typed: String::new(), engine, prod, looking: false, found: None });
+                self.look()
+            }
+            BackupMsg::BackupTo(..) | BackupMsg::RestoreFrom(..) => Task::none(),
+            BackupMsg::Looked(n, r) => {
+                if let Some(d) = self.backup.dialog.as_mut().filter(|_| n == self.backup.look) {
+                    (d.looking, d.found) = (false, Some(r));
+                }
+                Task::none()
+            }
+            BackupMsg::Name(db) => {
+                self.backup.look += 1;
+                if let Some(d) = &mut self.backup.dialog {
+                    (d.db, d.looking, d.found) = (db, false, None);
+                    d.typed.clear();
+                }
+                Task::none()
+            }
+            BackupMsg::LookAgain => self.look(),
+            BackupMsg::Typed(t) => {
+                if let Some(d) = &mut self.backup.dialog {
+                    d.typed = t;
+                }
+                Task::none()
+            }
+            BackupMsg::Cancel => {
+                self.backup.dialog = None;
+                Task::none()
+            }
+            BackupMsg::Go => self.restore_now(),
+            BackupMsg::Stop => {
+                if let Some(j) = &self.backup.job {
+                    j.ctl.stop();
+                }
+                Task::none()
+            }
+            BackupMsg::Done(r) => self.job_done(r),
+        }
+    }
+
+    /// The connection a restore dialog is about.
+    pub(crate) fn restore_target(&self) -> Option<&str> {
+        self.backup.dialog.as_ref().map(|d| d.conn.as_str())
+    }
+
+    /// Says so in the status bar if a job runs.
+    fn job_runs(&mut self) -> bool {
+        let Some(j) = &self.backup.job else { return false };
+        self.status = format!("One at a time: {} still runs", j.what);
+        true
+    }
+
+    fn look(&mut self) -> Task<Msg> {
+        self.backup.look += 1;
+        let n = self.backup.look;
+        let Some(d) = &mut self.backup.dialog else { return Task::none() };
+        if d.db.is_empty() {
+            return Task::none();
+        }
+        (d.looking, d.found) = (true, None);
+        let (conn, file, db) = (d.conn.clone(), d.file.clone(), d.db.clone());
+        let full = self.with_password(&conn);
+        let reg = self.registry.clone();
+        Task::perform(blocking(move || job::look(&reg, &full?, &file, &db)), move |r| Msg::Backup(BackupMsg::Looked(n, r)))
+    }
+
+    /// The saved connection `name` with its password from the keyring.
+    fn with_password(&self, name: &str) -> Result<ConnectionConfig, String> {
+        self.resolved(self.saved_of(name).ok_or_else(|| format!("The connection {name} is gone"))?)
+    }
+
+    fn start_backup_job(&mut self, what: String, target: Option<(String, String)>, work: impl FnOnce(&Control) -> Result<String, String> + Send + 'static) -> Task<Msg> {
+        let ctl = Arc::new(Control::default());
+        self.status = "Ready".into();
+        self.backup.job = Some(Job { what, ctl: ctl.clone(), since: Instant::now(), target });
+        Task::perform(blocking(move || work(&ctl)), |r| Msg::Backup(BackupMsg::Done(r)))
+    }
+
+    fn back_up(&mut self, conn: &str, db: String, to: PathBuf) -> Task<Msg> {
+        if self.job_runs() {
+            return Task::none();
+        }
+        let full = self.with_password(conn);
+        let Some(engine) = self.saved_of(conn).and_then(|c| engine_of(c).ok()) else { return Task::none() };
+        let reg = self.registry.clone();
+        self.start_backup_job(format!("Backing up {}", short(engine, &db)), None, move |ctl| {
+            let mut full = full?;
+            if engine != Engine::Sqlite {
+                full.options.insert("database".into(), db.clone());
+            }
+            job::backup(&reg, full, &db, &to, ctl)
+        })
+    }
+
+    fn restore_now(&mut self) -> Task<Msg> {
+        let Some(shown) = self.backup.dialog.as_ref().and_then(Dialog::ready) else { return Task::none() };
+        if self.job_runs() {
+            return Task::none();
+        }
+        let conn = self.restore_target().unwrap_or_default().to_string();
+        // The restore would wait for it, and it for the user.
+        if let Some(s) = self.pending_sessions(&conn).first() {
+            self.status = format!("{s} has uncommitted changes: commit or roll them back first");
+            return Task::none();
+        }
+        let Some(d) = self.backup.dialog.take() else { return Task::none() };
+        let full = self.with_password(&conn);
+        let reg = self.registry.clone();
+        self.start_backup_job(format!("Restoring {}", d.word()), Some((conn, d.db.clone())), move |ctl| job::restore(&reg, full?, &d.db, &d.file, shown, ctl))
+    }
+
+    fn job_done(&mut self, r: Result<String, String>) -> Task<Msg> {
+        let Some(job) = self.backup.job.take() else { return Task::none() };
+        let after = job.target.map_or_else(Task::none, |(conn, db)| self.show_restored(&conn, &db));
+        let e = match r {
+            Ok(done) => {
+                let (done, limits) = done.split_once("\n\n").unwrap_or((&done, ""));
+                self.status = done.to_string();
+                if limits.is_empty() {
+                    return after;
+                }
+                let title = "The backup has limits".to_string();
+                // (In place of a menu or dialog of the user's: this one must be seen.)
+                let ask = self.open_confirm(Confirm { title, icon: (Ico::Alert, Tone::Warn), text: format!("{done}\n\n{limits}"), ok: "OK", danger: false, then: Msg::Noop, refocus: false });
+                return Task::batch([after, ask]);
+            }
+            Err(e) => e,
+        };
+        if job.ctl.stopped() {
+            let left = e.split_once("\n\n").map_or(String::new(), |(_, left)| format!(" \u{b7} {left}"));
+            self.status = format!("Stopped: {}{left}", job.what);
+            return after;
+        }
+        self.status = format!("{} failed", job.what);
+        // Not over a dialog the user has opened meanwhile.
+        if self.dialog_open() {
+            self.status.push_str(&format!(": {e}"));
+            return after;
+        }
+        let ask = self.open_confirm(Confirm {
+            title: self.status.clone(),
+            icon: (Ico::Alert, Tone::Danger),
+            text: last_words(&e),
+            ok: "OK",
+            danger: false,
+            then: Msg::Noop,
+            refocus: false,
+        });
+        Task::batch([after, ask])
+    }
+
+    /// Reads the open sessions of a restored database again, and the server's list of databases.
+    fn show_restored(&self, conn: &str, db: &str) -> Task<Msg> {
+        let Some(cfg) = self.saved_of(conn) else { return Task::none() };
+        let product = engine_of(cfg).ok().and_then(job::product);
+        let own = format!("{conn} / {db}");
+        let inside = [(conn, default_database(cfg).as_deref() == Some(db)), (own.as_str(), true)];
+        Task::batch(inside.into_iter().filter_map(|(name, inside)| {
+            let c = self.session(name)?.conn.clone();
+            let refresh = Msg::Sessions(crate::sessions::SessionsMsg::RefreshConn(name.to_string()));
+            let db = db.to_string();
+            let enter = blocking(move || match product {
+                Some(p) if inside => with_conn(&c, |c| prepare_target::enter_again(c, p, &db).map_err(|e| datrix_core::Error::Query(e.to_string()))),
+                _ => Ok(()),
+            });
+            Some(Task::perform(enter, move |_| refresh.clone()))
+        }))
+    }
+}
+
