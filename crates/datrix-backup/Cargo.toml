@@ -1,0 +1,12 @@
+[package]
+name = "datrix-backup"
+version.workspace = true
+license.workspace = true
+edition = "2024"
+description = "Infrastructure: whole-database backup and restore through the vendors' own tools."
+
+[dependencies]
+datrix-core = { path = "../datrix-core" }
+
+[lints]
+workspace = true

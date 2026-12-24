@@ -1158,6 +1158,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "datrix-backup"
+version = "0.1.2"
+dependencies = [
+ "datrix-core",
+]
+
+[[package]]
 name = "datrix-contract"
 version = "0.1.2"
 dependencies = [
