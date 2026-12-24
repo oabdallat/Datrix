@@ -224,10 +224,7 @@ pub fn restore(s: &Server, v: Version, db: &str, from: &Path, ctl: &Control, pre
 }
 
 fn restore_with(t: &Tools, s: &Server, db: &str, from: &Path, ctl: &Control, prepare: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
-    let info = file::inspect(from)?;
-    if info.engine != s.engine || info.mariadb != t.mariadb {
-        return Err(format!("This is a {} backup, and the server is {}", info.engine.name(info.mariadb), s.engine.name(t.mariadb)));
-    }
+    file::inspect(from)?.fits(s.engine, t.mariadb)?;
     file::check(from, s.engine, t, &|| ctl.stopped())?;
     let Prepared { cmd, secret: _secret } = command::load(t, s, db)?;
     let source = if s.engine == Engine::Postgres {

@@ -96,6 +96,8 @@ enum Mi {
     Item(Ico, String, Msg, bool),
     /// A row that opens a submenu to its right.
     Sub(Ico, &'static str, Vec<Mi>),
+    /// An entry that is off, and why.
+    Off(Ico, &'static str, &'static str),
     Sep,
     /// A line of read-only text.
     Info(String),
@@ -226,6 +228,10 @@ impl App {
                     let b: El = if open == Some(idx) { container(b).style(th::row_bg(false, true, false)).into() } else { b.into() };
                     col = col.push(mouse_area(b).on_enter(Msg::Menu(MenuMsg::Sub(Some(idx)))));
                 }
+                Mi::Off(i, label, why) => {
+                    let b = button(row![icon(i, 14.0, Tone::Faint), text(label).size(12.5)].spacing(10).align_y(Center)).padding([4, 10]).width(Fill).style(th::menu_item(false));
+                    col = col.push(tip(b, why));
+                }
                 Mi::Sep => {
                     col = col.push(container(container(Space::new()).width(Fill).height(1).style(th::separator)).padding([5, 4]));
                 }
@@ -305,6 +311,7 @@ mod tests {
             .filter_map(|m| match m {
                 Mi::Item(_, l, ..) | Mi::Info(l) => Some(l),
                 Mi::Sub(_, l, _) => Some(l.to_string()),
+                Mi::Off(_, l, why) => Some(format!("{l} ({why})")),
                 Mi::Sep => None,
             })
             .collect()
@@ -330,6 +337,27 @@ mod tests {
         assert!(labels(&app, Target::KeyGroup("r".into(), String::new(), 3)).contains(&flush));
         let folder = labels(&app, Target::KeyGroup("r".into(), "app:configuration:".into(), 2));
         assert!(!folder.contains(&flush) && folder.contains(&"2 listed keys".to_string()), "{folder:?}");
+    }
+
+    #[test]
+    fn backup_is_offered_where_it_works() {
+        let (mut app, _) = keys_app();
+        let mut add = |name: &str, driver: &str, options: &[(&str, &str)]| {
+            app.saved.push(datrix_core::ConnectionConfig { name: name.into(), driver: driver.into(), options: options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() });
+        };
+        add("pg", "postgres", &[("database", "shop")]);
+        add("my", "mysql", &[]);
+        add("odbc", "odbc", &[("odbc_provider", "postgres")]);
+        let backup = |l: Vec<String>| l.into_iter().filter(|l| l.starts_with("Back up") || l.starts_with("Restore")).collect::<Vec<_>>();
+        let both = ["Back up database...", "Restore database..."];
+        assert_eq!(backup(labels(&app, Target::Conn("pg".into()))), both);
+        assert_eq!(backup(labels(&app, Target::Conn("odbc".into()))), both.map(|l| format!("{l} (needs a native or JDBC connection)")));
+        assert!(backup(labels(&app, Target::Conn("my".into()))).is_empty(), "it is in no database");
+        assert!(backup(labels(&app, Target::Conn("r".into()))).is_empty());
+        let shop = DbObject::new("database", "", "shop", "", "");
+        let menu = |app: &App, s: &str| backup(app.database_menu(s, &shop, 0).into_iter().filter_map(|m| if let Mi::Item(_, l, ..) = m { Some(l) } else { None }).collect());
+        assert_eq!(menu(&app, "my"), both);
+        assert!(menu(&app, "r").is_empty());
     }
 
     #[test]

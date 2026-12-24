@@ -117,7 +117,8 @@ impl App {
         } else {
             Space::new().into()
         };
-        column![th::hline(), container(row![left, Space::new().width(Fill), right].align_y(Center)).height(th::STATUS_H - 1.0).padding([0, 12]).width(Fill).align_y(Center).style(th::chrome)].into()
+        let job = self.backup.job.as_ref().map(|j| container(j.view()).padding([0, 16]));
+        column![th::hline(), container(row![left, Space::new().width(Fill), job, right].align_y(Center)).height(th::STATUS_H - 1.0).padding([0, 12]).width(Fill).align_y(Center).style(th::chrome)].into()
     }
 
     /// Shown when every tab has been closed.

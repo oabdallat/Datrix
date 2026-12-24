@@ -10,12 +10,28 @@ use crate::sidebar::tree;
 use crate::tabs::model::Tab;
 use datrix_application::queries::probe_dialect;
 use datrix_application::read_only;
+use datrix_core::{Connection, ConnectionConfig, Registry};
 use datrix_plugins as plugins;
 use datrix_tunnel as tunnel;
 use iced::Task;
 use std::sync::{Arc, Mutex};
 
+/// Opens a connection and its SSH tunnel. Also returns `full` with the host and port that lead there.
+pub(crate) fn open_fresh(reg: &Registry, mut full: ConnectionConfig) -> Result<(Box<dyn Connection>, ConnectionConfig, Hold), String> {
+    let t = tunnel::apply(&mut full.options)?;
+    let mut ready = full.clone();
+    plugins::jdbc::prepare(&mut ready.options)?; // after the tunnel: it may have moved host/port
+    let c = reg.connect(&ready).map_err(|e| e.to_string())?;
+    Ok((c, full, Hold(t.map(Arc::new))))
+}
+
 impl App {
+    /// `cfg` with its passwords from the keyring.
+    pub(crate) fn resolved(&self, cfg: &ConnectionConfig) -> Result<ConnectionConfig, String> {
+        let Some(store) = &self.store else { return Ok(cfg.clone()) };
+        store.resolve(cfg, &self.fields_for(&cfg.driver, &cfg.options)).map_err(|e| format!("Cannot read saved password: {e}"))
+    }
+
     pub(crate) fn connect(&mut self, name: String) -> Task<Msg> {
         if self.session(&name).is_some() {
             let id = self.active;
@@ -35,14 +51,12 @@ impl App {
             }
             return t;
         }
-        let fields = self.fields_for(&cfg.driver, &cfg.options);
-        let full = match self.store.as_ref().map(|s| s.resolve(&cfg, &fields)) {
-            Some(Ok(c)) => c,
-            Some(Err(e)) => {
-                self.status = format!("Cannot read saved password: {e}");
+        let full = match self.resolved(&cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = e;
                 return Task::none();
             }
-            None => cfg,
         };
         if !self.connecting.insert(name.clone()) {
             return Task::none();
@@ -53,10 +67,7 @@ impl App {
         let lock = full.read_only().then(|| (self.caps(&name), self.dialect(&name)));
         Task::perform(
             blocking(move || {
-                let mut full = full;
-                let t = tunnel::apply(&mut full.options)?;
-                plugins::jdbc::prepare(&mut full.options)?; // after the tunnel: it may have moved host/port
-                let mut c = reg.connect(&full).map_err(|e| e.to_string())?;
+                let (mut c, full, hold) = open_fresh(&reg, full)?;
                 let cancel = c.canceller();
                 let tables = c.tables().map_err(|e| e.to_string())?;
                 let objects = objects_or_note(c.as_mut());
@@ -65,7 +76,7 @@ impl App {
                 if let Some((caps, d)) = lock {
                     c = read_only::wrap(c, caps, dialect.unwrap_or(d));
                 }
-                Ok((ConnBox(Arc::new(Mutex::new(Held::new(c))), cancel), tables, objects, Hold(t.map(Arc::new)), dialect))
+                Ok((ConnBox(Arc::new(Mutex::new(Held::new(c))), cancel), tables, objects, hold, dialect))
             }),
             move |r| Msg::Sessions(SessionsMsg::Connected(name.clone(), r)),
         )

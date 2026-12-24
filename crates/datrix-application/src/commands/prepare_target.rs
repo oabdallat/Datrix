@@ -32,6 +32,14 @@ pub fn execute(c: &mut dyn Connection, p: Product, db: &str, holds: Holds) -> Re
     Ok(())
 }
 
+/// A MySQL session that was in `db` is in no database since that was dropped.
+pub fn enter_again(c: &mut dyn Connection, p: Product, db: &str) -> Result<()> {
+    if p == Product::MySql {
+        c.execute(&format!("USE {}", Dialect::MySql.quote_ident(db)), 1)?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -58,6 +66,15 @@ mod tests {
         let mut f = Fake::new(vec![vec![]]);
         assert!(execute(&mut f, Product::MySql, "d", Holds::Objects(3)).is_err() && f.asked.len() == 1, "not dropped before it can be made again");
         assert_eq!(asked(Product::Mongo, Holds::Objects(3), vec![]), [r#"{"dropDatabase":1,"$db":"a`b\"c"}"#]);
+    }
+
+    #[test]
+    fn a_mysql_session_goes_back_into_its_database() {
+        for (p, want) in [(Product::MySql, &["USE `a``b`"][..]), (Product::Postgres, &[]), (Product::Mongo, &[])] {
+            let mut f = Fake::new(vec![]);
+            enter_again(&mut f, p, "a`b").unwrap();
+            assert_eq!(f.asked, want);
+        }
     }
 
     #[test]

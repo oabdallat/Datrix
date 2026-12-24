@@ -55,7 +55,16 @@ pub fn version(c: &mut dyn Connection, p: Product) -> Result<(u32, bool)> {
     Ok((major, text.contains("MariaDB")))
 }
 
+/// Refuses the databases a server keeps its accounts and settings in.
 pub fn exists(c: &mut dyn Connection, p: Product, db: &str) -> Result<bool> {
+    let system: &[&str] = match p {
+        Product::Postgres => &["template0", "template1"],
+        Product::MySql => &["mysql", "sys", "information_schema", "performance_schema"],
+        Product::Mongo => &["admin", "local", "config"],
+    };
+    if system.iter().any(|s| s.eq_ignore_ascii_case(db)) {
+        return Err(format!("{db} belongs to the server itself: choose another database").into());
+    }
     Ok(match p {
         Product::Postgres => count(c, &format!("SELECT count(*) FROM pg_database WHERE datname = {}", Dialect::Postgres.quote_str(db)))? > 0,
         Product::MySql => count(c, &format!("SELECT count(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = {}", Dialect::MySql.quote_str(db)))? > 0,
@@ -179,6 +188,14 @@ pub(crate) mod tests {
         assert!(ask(Product::Postgres).contains("'a\"b`c''d'"));
         assert!(ask(Product::MySql).contains("'a\"b`c''d'"));
         assert!(ask(Product::Mongo).contains(r#""a\"b`c'd""#));
+    }
+
+    #[test]
+    fn the_servers_own_databases_are_no_target() {
+        for (p, db) in [(Product::Postgres, "template1"), (Product::MySql, "mysql"), (Product::MySql, "SYS"), (Product::Mongo, "admin")] {
+            let mut f = Fake::new(vec![]);
+            assert!(exists(&mut f, p, db).unwrap_err().to_string().contains("belongs to the server") && f.asked.is_empty(), "{db}");
+        }
     }
 
     #[test]

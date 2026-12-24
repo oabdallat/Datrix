@@ -1,6 +1,6 @@
 //! Open database connections, and running work on them off the UI thread.
 
-mod connect;
+pub(crate) mod connect;
 mod flavor;
 mod metadata;
 pub(crate) mod transactions;
@@ -340,12 +340,15 @@ impl App {
 
     /// `msg` starts a change of data on a read-only connection: its button is off, its key does nothing.
     pub(crate) fn locked(&self, msg: &Msg) -> bool {
+        use crate::backup::BackupMsg::{Go, Restore, RestoreFrom};
         use crate::objects::ObjectsMsg::{CountKeys, KeyRun};
         use crate::results::{edits::EditsMsg::*, transfer::TransferMsg::{DoImport, ImportTable, StartImport}};
         match msg {
             Msg::Edits(EditKey | StartEdit | SaveEdits | Apply(true) | StartInsert | DoInsert | DeleteRow | NullSel | Paste | PasteText(_) | DuplicateRow | NewDocument | EditDocument) | Msg::Transfer(StartImport | DoImport) => {
                 self.read_only(self.active_tab().session.as_deref())
             }
+            Msg::Backup(Restore(s, _) | RestoreFrom(s, _, _)) => self.read_only(Some(s)),
+            Msg::Backup(Go) => self.read_only(self.restore_target()),
             Msg::Transfer(ImportTable(s, _)) | Msg::Objects(KeyRun(s, _) | CountKeys(s, _)) => self.read_only(Some(s)),
             Msg::Menu(crate::menu::MenuMsg::Ask(_, _, then)) => self.locked(then),
             _ => false,

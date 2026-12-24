@@ -23,6 +23,16 @@ pub struct FileInfo {
     pub made: Option<String>,
 }
 
+impl FileInfo {
+    /// An error if this is another product's backup. MySQL's and MariaDB's are not interchangeable.
+    pub fn fits(&self, engine: Engine, mariadb: bool) -> Result<(), String> {
+        if self.engine == engine && self.mariadb == mariadb {
+            return Ok(());
+        }
+        Err(format!("This is a {} backup, and the server is {}", self.engine.name(self.mariadb), engine.name(mariadb)))
+    }
+}
+
 fn major(version: &str) -> Option<u32> {
     let digits: String = version.trim_start().chars().take_while(char::is_ascii_digit).collect();
     digits.parse().ok()
