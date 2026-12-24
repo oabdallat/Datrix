@@ -23,6 +23,8 @@ pub(super) fn product(e: Engine) -> Option<Product> {
         Engine::MySql => Some(Product::MySql),
         Engine::Mongo => Some(Product::Mongo),
         Engine::Sqlite => None,
+        Engine::Oracle => Some(Product::Oracle),
+        Engine::Db2 => Some(Product::Db2),
     }
 }
 

@@ -96,7 +96,7 @@ impl Dialog {
         let Some(Ok(f)) = &self.found else { return out };
         if let Holds::Objects(n) = f.holds {
             let things = if n == 1 { "1 object" } else { &format!("{n} objects") };
-            let undo = if matches!(self.engine, Engine::MySql | Engine::Mongo) { " If this fails, the database is left incomplete." } else { "" };
+            let undo = if matches!(self.engine, Engine::MySql | Engine::Mongo | Engine::Oracle | Engine::Db2) { " If this fails, the database is left incomplete." } else { "" };
             out.push(format!("\"{}\" holds {things} (tables, views and so on). Everything in it will be replaced.{undo}", self.word()));
         }
         if let (Some(made), Some(v)) = (f.info.major, f.version)
@@ -115,6 +115,7 @@ fn suggested_name(engine: Engine, db: &str) -> String {
         Engine::Postgres => (word.as_str(), "dump"),
         Engine::MySql => (word.as_str(), "sql"),
         Engine::Mongo => (word.as_str(), "archive.gz"),
+        Engine::Oracle | Engine::Db2 => (word.as_str(), "zip"),
         Engine::Sqlite => word.rsplit_once('.').filter(|(s, _)| !s.is_empty()).unwrap_or((&word, "db")),
     };
     let stem = stem.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");

@@ -1164,10 +1164,15 @@ version = "0.1.2"
 dependencies = [
  "datrix-application",
  "datrix-core",
+ "datrix-jdbc",
  "datrix-mongodb",
  "datrix-mysql",
  "datrix-postgres",
  "flate2",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "zip",
 ]
 
 [[package]]

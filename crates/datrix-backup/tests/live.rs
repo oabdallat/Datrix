@@ -24,6 +24,7 @@ impl Live {
             Product::Postgres => ("DATRIX_TEST_PG", "postgres", "postgres", Box::new(datrix_postgres::PostgresDriver)),
             Product::MySql => ("DATRIX_TEST_MYSQL", "mysql", "root", Box::new(datrix_mysql::MysqlDriver)),
             Product::Mongo => ("DATRIX_TEST_MONGO", "mongodb", "", Box::new(datrix_mongodb::MongoDriver)),
+            Product::Oracle | Product::Db2 => unreachable!("see live_schema.rs"),
         };
         let hp = std::env::var(var).ok()?;
         let (h, p) = hp.rsplit_once(':').unwrap();
@@ -69,6 +70,7 @@ impl Live {
                 Product::Postgres => c.execute(&format!("DROP DATABASE IF EXISTS \"{}\" WITH (FORCE)", db.replace('"', "\"\"")), 1),
                 Product::MySql => c.execute(&format!("DROP DATABASE IF EXISTS `{}`", db.replace('`', "``")), 1),
                 Product::Mongo => c.execute(&format!(r#"{{"dropDatabase":1,"$db":"{db}"}}"#), 1),
+                Product::Oracle | Product::Db2 => unreachable!(),
             };
         }
     }

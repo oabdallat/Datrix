@@ -1,8 +1,74 @@
 //! Makes the database a restore writes into ready: creates a missing one, empties one that is to be replaced.
 
 use crate::Result;
-use crate::queries::backup_target::{Holds, Product, command};
+use crate::queries::backup_target::{self, Holds, ORACLE_OBJECTS, Product, command};
 use datrix_core::{Connection, Dialect, Value};
+
+/// Drops everything in an Oracle schema but the account itself, over and over until nothing more goes: an object may need
+/// another one gone first. A link can only be dropped by its owner; for others it stays.
+fn empty_oracle(schema: &str) -> String {
+    format!(
+        r#"DECLARE
+  s VARCHAR2(128) := {};
+  TYPE names IS TABLE OF VARCHAR2(400);
+  kinds names; objs names; o VARCHAR2(400); n PLS_INTEGER; before PLS_INTEGER := -1;
+BEGIN
+  LOOP
+    SELECT object_type, object_name BULK COLLECT INTO kinds, objs FROM all_objects
+      WHERE owner = s AND {ORACLE_OBJECTS} AND (object_type <> 'DATABASE LINK' OR s = USER)
+      ORDER BY CASE object_type WHEN 'JOB' THEN 1 WHEN 'MATERIALIZED VIEW' THEN 2 WHEN 'TABLE' THEN 3 ELSE 4 END;
+    n := kinds.COUNT;
+    EXIT WHEN n = 0 OR n = before;
+    before := n;
+    FOR i IN 1 .. n LOOP
+      o := '"' || s || '"."' || objs(i) || '"';
+      BEGIN
+        CASE kinds(i)
+          WHEN 'JOB' THEN DBMS_SCHEDULER.DROP_JOB(o, TRUE);
+          WHEN 'PROGRAM' THEN DBMS_SCHEDULER.DROP_PROGRAM(o, TRUE);
+          WHEN 'SCHEDULE' THEN DBMS_SCHEDULER.DROP_SCHEDULE(o, TRUE);
+          WHEN 'CHAIN' THEN DBMS_SCHEDULER.DROP_CHAIN(o, TRUE);
+          WHEN 'TABLE' THEN EXECUTE IMMEDIATE 'DROP TABLE ' || o || ' CASCADE CONSTRAINTS PURGE';
+          WHEN 'TYPE' THEN EXECUTE IMMEDIATE 'DROP TYPE ' || o || ' FORCE';
+          WHEN 'DATABASE LINK' THEN EXECUTE IMMEDIATE 'DROP DATABASE LINK "' || objs(i) || '"';
+          ELSE EXECUTE IMMEDIATE 'DROP ' || kinds(i) || ' ' || o;
+        END CASE;
+      EXCEPTION WHEN OTHERS THEN NULL; -- gone with another one, or tried again: what stays is counted afterwards
+      END;
+    END LOOP;
+  END LOOP;
+END;"#,
+        Dialect::Fetch.quote_str(schema)
+    )
+}
+
+/// Oracle and Db2: takes everything out of a schema.
+fn empty_schema(c: &mut dyn Connection, p: Product, db: &str) -> Result<()> {
+    if p == Product::Oracle {
+        c.execute(&empty_oracle(db), 1)?;
+    } else {
+        let name = Dialect::Fetch.quote_str(db);
+        let rs = c.execute(&format!("SELECT owner FROM SYSCAT.SCHEMATA WHERE schemaname = {name}"), 1)?;
+        let owner = rs.rows.first().and_then(|r| r.first()).ok_or("the server did not say whose schema it is")?.to_string();
+        let _ = c.execute("DROP TABLE SYSTOOLS.DATRIX_DROP_ERRORS", 1); // of an earlier try; the procedure would not start
+        c.execute(&format!("BEGIN DECLARE s, t VARCHAR(128); SET s = 'SYSTOOLS'; SET t = 'DATRIX_DROP_ERRORS'; CALL SYSPROC.ADMIN_DROP_SCHEMA({name}, NULL, s, t); END"), 1)?;
+        // If the schema is still there, so is something in it, which is found below.
+        let made = c.execute(&format!("CREATE SCHEMA {} AUTHORIZATION {}", Dialect::Fetch.quote_ident(db), Dialect::Fetch.quote_ident(owner.trim_end())), 1);
+        if let Err(e) = made
+            && backup_target::objects(c, p, db)? == 0
+        {
+            return Err(e.into());
+        }
+    }
+    let left = backup_target::objects(c, p, db)?;
+    // (An Oracle database link of another account.)
+    let links = if p == Product::Oracle && left > 0 { backup_target::links(c, db)? } else { 0 };
+    match left - links.min(left) {
+        0 => Ok(()),
+        1 => Err(format!("1 object in {db} could not be dropped").into()),
+        n => Err(format!("{n} objects in {db} could not be dropped").into()),
+    }
+}
 
 /// `holds` is what the user was shown and agreed to replace.
 pub fn execute(c: &mut dyn Connection, p: Product, db: &str, holds: Holds) -> Result<()> {
@@ -28,6 +94,10 @@ pub fn execute(c: &mut dyn Connection, p: Product, db: &str, holds: Holds) -> Re
         (Product::Mongo, Holds::Objects(_)) => {
             c.execute(&command("dropDatabase", db, ""), 1)?;
         }
+        // The account or schema belongs to the target's administrator: its password and rights are not in a backup.
+        (Product::Oracle, Holds::Missing) => return Err(format!("There is no schema {db} on this server. Create it first: CREATE USER {} IDENTIFIED BY ...", Dialect::Fetch.quote_ident(db)).into()),
+        (Product::Db2, Holds::Missing) => return Err(format!("There is no schema {db} in this database. Create it first: CREATE SCHEMA {}", Dialect::Fetch.quote_ident(db)).into()),
+        (Product::Oracle | Product::Db2, Holds::Objects(_)) => empty_schema(c, p, db)?,
     }
     Ok(())
 }
@@ -83,8 +153,39 @@ mod tests {
     }
 
     #[test]
+    fn a_schema_has_to_be_there() {
+        for (p, statement) in [(Product::Oracle, "CREATE USER \"a`b\"\"c\""), (Product::Db2, "CREATE SCHEMA \"a`b\"\"c\"")] {
+            let mut f = Fake::new(vec![]);
+            let e = execute(&mut f, p, "a`b\"c", Holds::Missing).unwrap_err().to_string();
+            assert!(e.contains(statement) && f.asked.is_empty(), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_db2_schema_is_made_again_with_its_owner() {
+        let one = |t: &str| vec![vec![text(t)]];
+        let mut f = Fake::new(vec![one("BOB  "), vec![], vec![], vec![], one("0")]);
+        execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap();
+        assert!(f.asked[0].contains("SELECT owner") && f.asked[2].contains("ADMIN_DROP_SCHEMA('S'"), "{:?}", f.asked);
+        assert_eq!(f.asked[3], "CREATE SCHEMA \"S\" AUTHORIZATION \"BOB\"");
+        let mut f = Fake::new(vec![vec![]]);
+        assert!(execute(&mut f, Product::Db2, "S", Holds::Objects(3)).is_err() && f.asked.len() == 1, "not dropped before it can be made again");
+        let mut f = Fake::new(vec![one("BOB"), vec![], vec![], vec![], one("2")]);
+        assert!(execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap_err().to_string().contains("2 objects"), "something is left");
+    }
+
+    #[test]
+    fn an_oracle_schema_is_emptied_and_the_account_stays() {
+        let mut f = Fake::new(vec![vec![], vec![vec![text("0")]]]);
+        execute(&mut f, Product::Oracle, "a'b\"c", Holds::Objects(3)).unwrap();
+        assert!(f.asked[0].contains("'a''b\"c'") && !f.asked[0].contains("DROP USER"));
+        let mut f = Fake::new(vec![vec![], vec![vec![text("1")]], vec![vec![text("0")]]]);
+        assert!(execute(&mut f, Product::Oracle, "S", Holds::Objects(3)).unwrap_err().to_string().contains("1 object"));
+    }
+
+    #[test]
     fn an_empty_database_is_left_alone() {
-        for p in [Product::Postgres, Product::MySql, Product::Mongo] {
+        for p in [Product::Postgres, Product::MySql, Product::Mongo, Product::Oracle, Product::Db2] {
             assert!(asked(p, Holds::Empty, vec![]).is_empty());
         }
     }
