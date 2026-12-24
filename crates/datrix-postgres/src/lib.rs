@@ -108,8 +108,9 @@ fn convert(ty: Option<&Type>, s: Option<&str>) -> Value {
 
 impl PgConn {
     /// Streams a SELECT through a server-side cursor, `FETCH`ing one batch at a time, so memory use
-    /// is bounded by a batch and the consumer can stop at any point. `None` = not cursor-able; `why` has the error, if one said so.
-    fn select_stream(&mut self, sql: &str, limit: usize, sink: Sink, why: &mut Option<Error>) -> Result<Option<StreamEnd>> {
+    /// is bounded by a batch and the consumer can stop at any point. `None` = not cursor-able; `why` has the error, if one said so;
+    /// `refused`: because it writes.
+    fn select_stream(&mut self, sql: &str, limit: usize, sink: Sink, why: &mut Option<Error>, refused: &mut bool) -> Result<Option<StreamEnd>> {
         let start = Instant::now();
         let stmt = match self.0.prepare(sql) {
             Ok(s) => s,
@@ -152,6 +153,7 @@ impl PgConn {
                     // the first FETCH is what refuses. Nothing was sent yet, so retry without the cursor.
                     Err(e) if header.is_some() && e.code() == Some(&SqlState::READ_ONLY_SQL_TRANSACTION) => {
                         *why = Some(q(e));
+                        *refused = true;
                         return Ok(None);
                     }
                     Err(e) => return Err(q(e)),
@@ -181,12 +183,16 @@ impl PgConn {
                 }
             }
         })();
+        let mut affected = None;
         let result = if in_tx {
             let _ = self.0.simple_query("CLOSE datrix_c");
             result
         } else {
             let result = result.and_then(|cut| match cut {
-                Some(over) if finished => self.commit_select(over).map(|()| cut),
+                Some(over) if finished => self.commit_select(over).map(|moved| {
+                    affected = moved.map(|n| n + limit as u64 + 1);
+                    cut
+                }),
                 _ => Ok(cut),
             });
             if !finished || result.is_err() {
@@ -194,7 +200,7 @@ impl PgConn {
             }
             result
         };
-        Ok(result?.map(|truncated| StreamEnd { affected: None, elapsed_ms: start.elapsed().as_millis(), truncated }))
+        Ok(result?.map(|truncated| StreamEnd { affected, elapsed_ms: start.elapsed().as_millis(), truncated }))
     }
 
     /// Ends the cursor's transaction and keeps what the SELECT did: read-only still allows `set_config`, `pg_notify`,
@@ -202,18 +208,22 @@ impl PgConn {
     ///
     /// shortcut: cut at the row limit, a SELECT is run to its end only if it wrote (has a transaction id), so
     /// `pg_notify` and `set_config` stop at the limit; skip the cursor for them if someone needs more.
-    fn commit_select(&mut self, cut: bool) -> Result<()> {
+    ///
+    /// Returns how many rows were left when it had to run on.
+    fn commit_select(&mut self, cut: bool) -> Result<Option<u64>> {
         // Servers without this function (before 10) answer with an error, which undoes the transaction as a stop does.
         let wrote = cut
             && self.0.simple_query("SELECT txid_current_if_assigned()").is_ok_and(|m| m.iter().any(|m| matches!(m, SimpleQueryMessage::Row(r) if r.get(0).is_some())));
+        let mut left = None;
         if wrote {
-            self.0.simple_query("MOVE FORWARD ALL FROM datrix_c").map_err(q)?;
+            let moved = self.0.simple_query("MOVE FORWARD ALL FROM datrix_c").map_err(q)?;
+            left = moved.iter().find_map(|m| if let SimpleQueryMessage::CommandComplete(n) = m { Some(*n) } else { None });
         }
-        self.0.simple_query("COMMIT").map(drop).map_err(q)
+        self.0.simple_query("COMMIT").map(|_| left).map_err(q)
     }
 
-    /// Everything that is not a plain SELECT (DDL, DML, multi-statement): buffered.
-    fn run_simple(&mut self, sql: &str, limit: usize) -> std::result::Result<ResultSet, postgres::Error> {
+    /// Everything that is not a plain SELECT (DDL, DML, multi-statement): buffered. `writes`: it is a SELECT that does.
+    fn run_simple(&mut self, sql: &str, limit: usize, writes: bool) -> std::result::Result<ResultSet, postgres::Error> {
         let start = Instant::now();
         let mut rs = ResultSet::default();
         for m in self.0.simple_query(sql)? {
@@ -228,7 +238,7 @@ impl PgConn {
                         rs.truncated = true;
                     }
                 }
-                SimpleQueryMessage::CommandComplete(n) if rs.columns.is_empty() => {
+                SimpleQueryMessage::CommandComplete(n) if rs.columns.is_empty() || (writes && rs.truncated) => {
                     rs.affected = Some(n);
                 }
                 _ => {}
@@ -245,13 +255,13 @@ impl Connection for PgConn {
     }
 
     fn stream(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
-        let mut why = None;
+        let (mut why, mut refused) = (None, false);
         if is_select(sql) {
-            if let Some(end) = self.select_stream(sql, limit, sink, &mut why)? {
+            if let Some(end) = self.select_stream(sql, limit, sink, &mut why, &mut refused)? {
                 return Ok(end);
             }
         }
-        let rs = self.run_simple(sql, limit).map_err(|e| match why {
+        let rs = self.run_simple(sql, limit, refused).map_err(|e| match why {
             // The failed attempt above ended the open transaction, and its error is the one that says why.
             Some(first) if matches!(first, Error::Connect(_)) || e.code() == Some(&SqlState::IN_FAILED_SQL_TRANSACTION) => first,
             _ => q(e),
@@ -457,6 +467,17 @@ mod tests {
         let rs = c.execute("SELECT lo_create(424200 + g) FROM generate_series(1, 50) g", 10).unwrap();
         assert!(rs.truncated && rs.rows.len() == 10);
         assert_eq!(one(&mut c, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid BETWEEN 424200 AND 424299"), "50", "past the limit");
+        // Such a result says that it changed something: running it again for more rows would do it all once more.
+        let cut = |c: &mut Box<dyn Connection>, sql: &str| c.execute(sql, 10).map(|r| (r.truncated, r.affected)).unwrap();
+        c.execute(clean, 10).unwrap();
+        assert_eq!(cut(&mut c, "SELECT lo_create(424200 + g) FROM generate_series(1, 50) g"), (true, Some(50)));
+        assert_eq!(cut(&mut c, "SELECT pg_temp.keep(9) FROM generate_series(1, 50) g"), (true, Some(50)));
+        c.execute("DELETE FROM kept WHERE i = 9", 10).unwrap();
+        c.execute("DROP SEQUENCE IF EXISTS s_kept", 10).unwrap();
+        c.execute("CREATE SEQUENCE s_kept", 10).unwrap();
+        assert_eq!(cut(&mut c, "SELECT nextval('s_kept') FROM generate_series(1, 50) g"), (true, Some(50)), "refused by the cursor");
+        c.execute("DROP SEQUENCE s_kept", 10).unwrap();
+        assert_eq!(cut(&mut c, "SELECT g FROM generate_series(1, 50) g"), (true, None), "a plain read");
         // A failure past the limit undoes the statement, so it must not look like a success.
         c.execute(clean, 10).unwrap();
         assert!(c.execute("SELECT lo_create(424200 + g), 1 / (30 - g) FROM generate_series(1, 50) g", 10).is_err());
