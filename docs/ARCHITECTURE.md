@@ -120,8 +120,9 @@ UI thread            worker thread (one per run)           database
 * One run is several requests, so the app repeats the cancel until the run gives the connection back (`sessions::Stop`),
   and never after. Whether the manual transaction survived is asked of the connection, not assumed (`sessions::Held`):
   without the BEGIN it needs, a statement would be committed at once, so it is refused instead.
-* Postgres reads SELECTs through a server-side cursor (`FETCH FORWARD n`), MySQL and SQLite iterate
-  lazily. ODBC fetches `BATCH_ROWS` at a time through a bound text buffer and cancels with `SQLCancel` on the
+* Postgres reads SELECTs through a server-side cursor (`FETCH FORWARD n`) in a read-only transaction that is
+  committed at the end (what the server allows there, such as `set_config`, must take effect) and rolled back on a
+  stop. MySQL and SQLite iterate lazily. ODBC fetches `BATCH_ROWS` at a time through a bound text buffer and cancels with `SQLCancel` on the
   running statement handle (the one ODBC call that is legal from another thread). JDBC's Java sidecar
   sends rows as it reads them and keeps a reader thread, so `CANCEL` calls `Statement.cancel()`; an
   early stop sends `CANCEL` and drains the reply.
