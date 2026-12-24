@@ -2,6 +2,9 @@
 //!
 //! Files stay in the vendor's format, so they work without Datrix. SQLite needs no tool: `datrix-sqlite` copies its files.
 
+mod command;
+mod tools;
+
 use datrix_core::{ConnectionConfig, parse_port};
 
 /// A database product whose backups Datrix can make and restore.
@@ -111,7 +114,7 @@ impl Server {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn cfg(driver: &str, options: &[(&str, &str)]) -> ConnectionConfig {
