@@ -122,7 +122,9 @@ UI thread            worker thread (one per run)           database
   without the BEGIN it needs, a statement would be committed at once, so it is refused instead.
 * Postgres reads SELECTs through a server-side cursor (`FETCH FORWARD n`), MySQL and SQLite iterate
   lazily. ODBC fetches `BATCH_ROWS` at a time through a bound text buffer and cancels with `SQLCancel` on the
-  running statement handle (the one ODBC call that is legal from another thread). JDBC's Java sidecar
+  running statement handle (the one ODBC call that is legal from another thread). The buffer (`datrix-odbc/src/text.rs`)
+  also reads drivers that write 32-bit lengths on 64-bit systems: IBM's `libdb2.so`, the only library in IBM's
+  standalone ODBC package (`clidriver`). Db2's `libdb2o.so` writes 64-bit ones; both work. JDBC's Java sidecar
   sends rows as it reads them and keeps a reader thread, so `CANCEL` calls `Statement.cancel()`; an
   early stop sends `CANCEL` and drains the reply.
 * The grid appends batches as they arrive; a run id drops late batches of an older run.

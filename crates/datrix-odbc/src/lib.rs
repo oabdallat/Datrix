@@ -4,9 +4,11 @@
 use datrix_core::*;
 use odbc_api::handles::{AnyHandle, AsStatementRef, SqlResult, Statement, StatementRef};
 use odbc_api::sys::{FreeStmtOption, HStmt, Handle, HandleType, SQLFreeStmt};
-use odbc_api::{buffers::TextRowSet, environment, Connection as OdbcConn, ConnectionOptions, Cursor, Preallocated, ResultSetMetadata};
+use odbc_api::{environment, ColumnDescription, Connection as OdbcConn, ConnectionOptions, Cursor, DataType, Preallocated, ResultSetMetadata};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+mod text;
 
 pub struct OdbcDriver;
 
@@ -54,6 +56,8 @@ struct Odbc {
 
 /// Bytes reserved per cell when fetching rows.
 const MAX_CELL: usize = 8192;
+/// The same for the names in the driver's lists of tables and columns.
+const MAX_NAME: usize = 1024;
 
 fn q(e: odbc_api::Error) -> Error {
     // SQLSTATE class 08: connection exception.
@@ -107,32 +111,39 @@ impl Odbc {
         let Some(mut cursor) = run.into_cursor(sql, ()).map_err(q)? else {
             // Statement without a result set. A count the driver can't give stays unknown (`None`):
             // reporting 0 would make a successful single-row write look like it changed nothing.
-            let affected = stmt.row_count().ok().flatten().map(|n| n as _);
+            // -1 is "unknown" too, and comes as `u32::MAX` from a driver that writes 32 bits of it (IBM's libdb2.so).
+            let affected = stmt.row_count().ok().flatten().filter(|n| *n != u32::MAX as usize).map(|n| n as _);
             let _ = sink(Batch::default());
             return Ok(end(false, affected));
         };
         let columns = cursor.column_names().map_err(q)?.collect::<std::result::Result<Vec<_>, _>>().map_err(q)?;
-        let mut buf = TextRowSet::for_cursor(BATCH_ROWS.min(limit.max(1)), &mut cursor, Some(MAX_CELL)).map_err(q)?;
+        let mut widths = Vec::with_capacity(columns.len());
+        let mut desc = ColumnDescription::default();
+        for n in 1..=columns.len() as u16 {
+            // Not `col_data_type`: that reads the type as an SQLLEN, and panics on a negative one of 32 bits (Db2's BLOB).
+            cursor.describe_col(n, &mut desc).map_err(q)?;
+            let width = match (desc.data_type.column_size(), desc.data_type) {
+                // Also a negative size, as unsigned: `utf8_len` would overflow.
+                (Some(size), _) if size.get() > MAX_CELL => None,
+                (_, DataType::Unknown | DataType::Other { .. }) => cursor.col_display_size(n).map_err(q)?,
+                (_, t) => t.utf8_len(),
+            };
+            widths.push((n, width.map_or(MAX_CELL, |w| w.get().min(MAX_CELL))));
+        }
+        let mut buf = text::buffer(BATCH_ROWS.min(limit.max(1)), widths);
         let mut rows_cursor = cursor.bind_buffer(&mut buf).map_err(q)?;
         let mut first = Some(columns);
         let (mut sent, mut truncated) = (0usize, false);
-        // Fail on a value that does not fit instead of silently handing back its first bytes.
-        let fetch_err = |e: odbc_api::Error| match e {
-            odbc_api::Error::TooLargeValueForBuffer { .. } => {
-                Error::Query(format!("a value is longer than {MAX_CELL} bytes and would be cut off; select SUBSTRING(<column>, 1, n) of it instead"))
-            }
-            e => q(e),
-        };
-        while let Some(b) = rows_cursor.fetch_with_truncation_check(true).map_err(fetch_err)? {
+        while let Some(b) = rows_cursor.fetch().map_err(q)? {
             if sent >= limit {
                 truncated = true; // a row exists past the limit
                 break;
             }
             let take = b.num_rows().min(limit - sent);
             truncated = take < b.num_rows();
-            let rows: Vec<Vec<Value>> = (0..take)
-                .map(|r| (0..b.num_cols()).map(|c| b.at(c, r).map_or(Value::Null, |v| Value::Text(String::from_utf8_lossy(v).into_owned()))).collect())
-                .collect();
+            let rows = (0..take)
+                .map(|r| (0..b.num_cols()).map(|c| Ok(b.column(c).str(r)?.map_or(Value::Null, Value::Text))).collect())
+                .collect::<Result<Vec<Vec<Value>>>>()?;
             sent += take;
             let cut = sink(Batch { columns: first.take().unwrap_or_default(), rows }).is_break();
             if cut || truncated {
@@ -217,13 +228,16 @@ impl Connection for Odbc {
         // A name without a schema matches in any.
         let (schema, table) = (table.schema.as_deref().unwrap_or(""), table.name.as_str());
         let mut v = Vec::new();
-        for row in self.conn.columns("", schema, table, "").map_err(q)? {
-            let row = row.map_err(q)?;
-            if let Some(name) = row.column_name.as_str().ok().flatten() {
+        let cursor = self.conn.preallocate().map_err(q)?.into_columns_cursor("", schema, table, "").map_err(q)?;
+        // COLUMN_NAME, TYPE_NAME, NULLABLE
+        let mut rows = cursor.bind_buffer(text::buffer(BATCH_ROWS, [(4, MAX_NAME), (6, MAX_NAME), (11, 11)])).map_err(q)?;
+        while let Some(b) = rows.fetch().map_err(q)? {
+            for r in 0..b.num_rows() {
+                let Some(name) = b.column(0).str(r)? else { continue };
                 v.push(ColumnInfo {
-                    name: name.to_string(),
-                    data_type: row.type_name.as_str().ok().flatten().unwrap_or("").to_string(),
-                    nullable: row.nullable != 0, // SQL_NO_NULLS = 0
+                    name,
+                    data_type: b.column(1).str(r)?.unwrap_or_default(),
+                    nullable: b.column(2).get(r)? != Some(b"0"), // SQL_NO_NULLS = 0
                     primary_key: false,
                 });
             }
@@ -236,13 +250,14 @@ impl Odbc {
     /// (schema, table, is_view) of every table and view; the sidebar hides the server's own schemas.
     fn listing(&mut self) -> Result<Vec<(String, String, bool)>> {
         let mut v = Vec::new();
-        for row in self.conn.tables("", "", "", "TABLE,VIEW,SYSTEM TABLE,SYSTEM VIEW").map_err(q)? {
-            let row = row.map_err(q)?;
-            let schema = row.schema.as_str().ok().flatten().unwrap_or("").to_string();
-            let name = row.table.as_str().ok().flatten();
-            if let Some(name) = name {
+        let cursor = self.conn.preallocate().map_err(q)?.into_tables_cursor("", "", "", "TABLE,VIEW,SYSTEM TABLE,SYSTEM VIEW").map_err(q)?;
+        // TABLE_SCHEM, TABLE_NAME, TABLE_TYPE
+        let mut rows = cursor.bind_buffer(text::buffer(BATCH_ROWS, [(2, MAX_NAME), (3, MAX_NAME), (4, MAX_NAME)])).map_err(q)?;
+        while let Some(b) = rows.fetch().map_err(q)? {
+            for r in 0..b.num_rows() {
                 // PostgreSQL's driver files pg_catalog under SYSTEM TABLE; the sidebar hides them unless asked.
-                v.push((schema, name.to_string(), row.table_type.as_str().ok().flatten().is_some_and(|t| t.ends_with("VIEW"))));
+                let Some(name) = b.column(1).str(r)? else { continue };
+                v.push((b.column(0).str(r)?.unwrap_or_default(), name, b.column(2).get(r)?.is_some_and(|t| t.ends_with(b"VIEW"))));
             }
         }
         Ok(v)
@@ -322,7 +337,8 @@ mod tests {
             "oracle" => ("SELECT level AS n FROM dual CONNECT BY level <= 1200", "SELECT COUNT(*) FROM all_objects a, all_objects b, all_objects c", "SELECT 1 FROM dual"),
             // clickhouse-odbc ignores SQLCancel (the query runs on until its HTTP timeout): no cancel step.
             "clickhouse" => ("SELECT number AS n FROM numbers(1200)", "", "SELECT 1"),
-            "db2" => ("WITH s(n) AS (SELECT 1 FROM sysibm.sysdummy1 UNION ALL SELECT n + 1 FROM s WHERE n < 1200) SELECT n FROM s", "CALL DBMS_ALERT.SLEEP(30)", "SELECT 1 FROM sysibm.sysdummy1"),
+            // A big join, not DBMS_ALERT.SLEEP: Db2 ends that call only when its time is over, cancelled or not.
+            "db2" => ("WITH s(n) AS (SELECT 1 FROM sysibm.sysdummy1 UNION ALL SELECT n + 1 FROM s WHERE n < 1200) SELECT n FROM s", "SELECT COUNT(*) FROM syscat.columns a, syscat.columns b, syscat.columns c", "SELECT 1 FROM sysibm.sysdummy1"),
             f => panic!("DBMS name maps to no flavor: {f:?}"),
         };
         let ddl = match flavor.as_str() {
@@ -343,6 +359,16 @@ mod tests {
         if flavor != "clickhouse" {
             // ClickHouse has no plain UPDATE (mutations are ALTER TABLE ... UPDATE, asynchronous).
             assert_eq!(c.execute("UPDATE dx_any SET name = 'z' WHERE id = 3", 1).unwrap().affected, Some(1), "affected rows");
+        }
+        if flavor == "db2" {
+            // Types with a negative number, lengths of 0, and a NULL in the last row: what a driver with 32-bit lengths gets wrong.
+            let sql = "SELECT id, BIGINT(-7), DECIMAL(1.50, 5, 2), CLOB('text'), BLOB('ab'), VARGRAPHIC('gr'), '', CASE WHEN id < 3 THEN 'x' END FROM dx_any ORDER BY id";
+            let rows: Vec<Vec<String>> = c.execute(sql, 100).unwrap().rows.iter().map(|r| r.iter().map(|v| v.to_string()).collect()).collect();
+            assert_eq!(rows.iter().map(|r| r[0].as_str()).collect::<Vec<_>>(), ["1", "2", "3"], "{rows:?}");
+            assert_eq!(rows[0][1..], ["-7", "1.50", "text", "6162", "gr", "", "x"], "{rows:?}");
+            assert_eq!((rows[2][1..7].to_vec(), &rows[2][7]), (rows[0][1..7].to_vec(), &Value::Null.to_string()), "{rows:?}");
+            // DDL changes no rows: the count is unknown or 0, not -1 read as four billion.
+            assert!(c.execute("COMMENT ON TABLE dx_any IS 'x'", 1).unwrap().affected.unwrap_or(0) == 0, "affected rows of DDL");
         }
         assert!(c.execute("SELEKT nonsense", 1).is_err(), "bad SQL must fail");
         assert_eq!(c.execute(one, 1).unwrap().rows.len(), 1, "usable after an error");
