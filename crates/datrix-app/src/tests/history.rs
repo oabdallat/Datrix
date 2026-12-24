@@ -268,6 +268,20 @@ fn a_change_that_beat_the_stop_button_is_no_failure() {
     assert_eq!((all[0].rows, all[0].error.as_deref()), (Some(500), None));
 }
 
+/// "Fetch more" runs the query again, and with it what it changed.
+#[test]
+fn a_cut_select_that_changed_something_offers_no_more_rows() {
+    for (affected, more) in [(None, true), (Some(500), false)] {
+        let mut k = Kept::new("cut", "SELECT f(a) FROM t");
+        drop(k.app.update(Msg::Editor(EditorMsg::Run)));
+        let (id, run) = (k.app.active, k.app.active_tab().run);
+        let end = datrix_core::StreamEnd { affected, elapsed_ms: 1, truncated: true };
+        send(&mut k.app, Msg::Editor(EditorMsg::Stream(id, run, StreamEvent::End(Ok(end), Default::default()))));
+        assert_eq!(k.app.active_tab().can_more, more, "{affected:?}: {}", k.app.status);
+        assert_eq!(k.app.status.contains("stopped at"), !more, "{}", k.app.status);
+    }
+}
+
 #[test]
 fn switching_off_holds_in_every_window() {
     let mut a = Kept::new("windows", "");

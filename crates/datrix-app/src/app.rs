@@ -3,6 +3,7 @@
 //! Each feature module owns its part of the state, its message enum, the handler for it and its view. This file only
 //! routes: [`App::update`] hands a message to its feature, [`App::view`] stacks the layers the features draw.
 
+use crate::backup::BackupMsg;
 use crate::connections::{ConnectionsMsg, Form};
 use crate::drivers::DriversMsg;
 use crate::drivers::install::build_registry;
@@ -24,7 +25,7 @@ use crate::tabs::strip::RevealTab;
 use crate::updates::UpdatesMsg;
 use crate::widgets::{El, READ_ONLY};
 use crate::window::WindowMsg;
-use crate::{drivers, editor, history, results, settings, sidebar, theme, updates, window};
+use crate::{backup, drivers, editor, history, results, settings, sidebar, theme, updates, window};
 use datrix_application::queries::data_tools::CopyFmt;
 use datrix_core::{ConnectionConfig, Registry};
 use datrix_plugins as plugins;
@@ -46,6 +47,7 @@ pub(crate) struct App {
     pub(crate) results: results::State,
     pub(crate) history: history::State,
     pub(crate) updates: updates::State,
+    pub(crate) backup: backup::State,
     pub(crate) menu: Option<Menu>,
     pub(crate) confirm: Option<Confirm>,
     /// The connection dialog, while it is open.
@@ -98,6 +100,7 @@ pub(crate) enum Msg {
     Er(ErMsg),
     History(HistoryMsg),
     Updates(UpdatesMsg),
+    Backup(BackupMsg),
 }
 
 impl App {
@@ -146,6 +149,7 @@ impl App {
             results: results::State::default(),
             history: history::State::default(),
             updates: updates::State::default(),
+            backup: backup::State::default(),
             menu: None,
             confirm: None,
             form: None,
@@ -244,6 +248,7 @@ impl App {
             Msg::Er(m) => self.update_er(m),
             Msg::History(m) => self.update_history(m),
             Msg::Updates(m) => self.update_updates(m),
+            Msg::Backup(m) => self.update_backup(m),
         }
     }
 
@@ -288,6 +293,9 @@ impl App {
         if let Some(f) = &self.form {
             layers.push(self.form_view(f));
         }
+        if let Some(d) = &self.backup.dialog {
+            layers.push(self.restore_view(d));
+        }
         if self.er.is_none() && !self.drivers.open && !self.home && self.form.is_none() {
             let t = self.active_tab();
             if let (Some(table), Some(vals)) = (&t.table, &t.inserting) {
@@ -310,7 +318,14 @@ impl App {
     pub(crate) fn subscription(&self) -> Subscription<Msg> {
         use iced::{event, mouse, window, Event};
         // A download's progress bar is read from a shared counter: any message draws it again.
-        let tick = if self.drivers.progress.is_some() || self.updates.progress.is_some() { iced::time::every(Duration::from_millis(150)).map(|_| Msg::Noop) } else { Subscription::none() };
+        let every = |ms| iced::time::every(Duration::from_millis(ms)).map(|_| Msg::Noop);
+        let tick = if self.drivers.progress.is_some() || self.updates.progress.is_some() {
+            every(150)
+        } else if self.backup.job.is_some() {
+            every(1000) // hours, perhaps, in which the user works on
+        } else {
+            Subscription::none()
+        };
         let events = event::listen_with(|e, status, _| match e {
             // Every move is recorded, but only a drag turns it into a message: each message rebuilds the whole
             // view (grid, tree, toolbar), which must not happen whenever the mouse merely passes over the window.

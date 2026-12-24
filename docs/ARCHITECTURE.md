@@ -15,6 +15,7 @@ Hexagonal (ports and adapters) in four layers, one crate per boundary. Arrows on
                   datrix-plugins + datrix-plugin-api                   out-of-process driver host
                   datrix-store                                         saved connections + OS keyring
                   datrix-tunnel                                        SSH tunnels
+                  datrix-backup                                        runs pg_dump, mysqldump, mongodump...
 ```
 
 Support crate: `datrix-contract` holds the driver contract suite and the layer-rule test.
@@ -43,7 +44,7 @@ Support crate: `datrix-contract` holds the driver contract suite and the layer-r
 ## Inside datrix-app
 
 One module per feature: `connections`, `drivers`, `sessions`, `sidebar`, `tabs`, `editor`, `results`, `menu`, `er`,
-`history`, `settings`, `updates`, `objects`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
+`history`, `settings`, `updates`, `objects`, `backup`, `window`. Each has its message enum, its handler `App::update_<feature>` and its view; most
 also have a `State`. `app.rs` ties them together: `App` holds the states, `Msg` wraps the feature messages
 (`Msg::Editor(EditorMsg::Run)`), `update` passes each to its feature. `shell.rs` and `workspace.rs` lay out the window,
 `widgets.rs`, `theme.rs` and `icons.rs` are shared, `platform.rs` holds what only one operating system needs.
@@ -120,8 +121,9 @@ UI thread            worker thread (one per run)           database
 * One run is several requests, so the app repeats the cancel until the run gives the connection back (`sessions::Stop`),
   and never after. Whether the manual transaction survived is asked of the connection, not assumed (`sessions::Held`):
   without the BEGIN it needs, a statement would be committed at once, so it is refused instead.
-* Postgres reads SELECTs through a server-side cursor (`FETCH FORWARD n`), MySQL and SQLite iterate
-  lazily. ODBC fetches `BATCH_ROWS` at a time through a bound text buffer and cancels with `SQLCancel` on the
+* Postgres reads SELECTs through a server-side cursor (`FETCH FORWARD n`) in a read-only transaction that is
+  committed at the end (what the server allows there, such as `set_config`, must take effect) and rolled back on a
+  stop. MySQL and SQLite iterate lazily. ODBC fetches `BATCH_ROWS` at a time through a bound text buffer and cancels with `SQLCancel` on the
   running statement handle (the one ODBC call that is legal from another thread). The buffer (`datrix-odbc/src/text.rs`)
   also reads drivers that write 32-bit lengths on 64-bit systems: IBM's `libdb2.so`, the only library in IBM's
   standalone ODBC package (`clidriver`). Db2's `libdb2o.so` writes 64-bit ones; both work. JDBC's Java sidecar

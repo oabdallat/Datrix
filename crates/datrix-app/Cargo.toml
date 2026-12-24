@@ -6,6 +6,7 @@ edition = "2024"
 
 [dependencies]
 datrix-application = { path = "../datrix-application" }
+datrix-backup = { path = "../datrix-backup" }
 datrix-core = { path = "../datrix-core" }
 datrix-tunnel = { path = "../datrix-tunnel" }
 datrix-plugins = { path = "../datrix-plugins" }

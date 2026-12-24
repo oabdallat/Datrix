@@ -1,5 +1,6 @@
 //! Tests that drive the whole app: messages in, the real view drawn in a window that is never shown.
 
+mod backup;
 mod browsing;
 mod dialogs;
 mod documents;

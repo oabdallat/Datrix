@@ -43,5 +43,6 @@ fn adapters_depend_only_on_the_domain_or_plugin_api() {
         only(c, &["datrix-core", "datrix-plugin-api"]);
     }
     only("datrix-tunnel", &[]);
+    only("datrix-backup", &["datrix-core"]);
     only("datrix-plugins", &["datrix-core", "datrix-plugin-api"]);
 }
