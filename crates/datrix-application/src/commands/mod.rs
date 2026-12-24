@@ -6,6 +6,7 @@ pub mod documents;
 pub mod edit_cell;
 pub mod import_csv;
 pub mod insert_row;
+pub mod prepare_target;
 pub mod transaction;
 
 use crate::Result;

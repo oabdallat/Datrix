@@ -2,6 +2,7 @@
 
 pub mod admin_sql;
 pub mod autocomplete;
+pub mod backup_target;
 pub mod browse_table;
 pub mod data_tools;
 pub mod export_result;
