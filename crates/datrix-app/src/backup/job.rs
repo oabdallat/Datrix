@@ -176,9 +176,18 @@ pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, folder: 
         let v = version(c.as_mut(), p)?;
         let mut touched = false;
         let mut prepare = |c: &mut dyn Connection| {
-            same(holds(reg, &full, c, p, db)?)?;
-            touched = true;
-            prepare_target::execute(c, p, db, shown).map_err(|e| e.to_string())
+            let mut tried = false;
+            // A Db2 schema is dropped and made again with its rights, which a cancel in between would lose.
+            // shortcut: so Stop waits there, for a lock too; let it end only the drop if someone needs that.
+            let cancel = if p == Product::Db2 { None } else { c.canceller() };
+            let r = ctl.interruptible(cancel, || {
+                same(holds(reg, &full, c, p, db)?)?;
+                tried = true;
+                prepare_target::execute(c, p, db, shown).map_err(|e| e.to_string())
+            });
+            // Refused or stopped, it may not have changed anything yet.
+            touched = tried && (r.is_ok() || holds(reg, &full, c, p, db).ok() != Some(shown));
+            r
         };
         let c = c.as_mut();
         let r = match p {

@@ -419,6 +419,31 @@ fn mysql_stop() {
     assert_eq!(l.restore("datrix_bk_half", &file, &l.stopping()).unwrap_err(), STOPPED);
 }
 
+/// Someone else reads a table in an open transaction: DROP DATABASE waits for them, for up to a year.
+#[test]
+fn stop_ends_the_wait_for_a_mysql_lock() {
+    let Some(l) = Live::new(Product::MySql, "lock", &["datrix_bk_lock"]) else { return };
+    let db = "datrix_bk_lock";
+    l.create(db, &["CREATE TABLE t(a int)", "INSERT INTO t VALUES (1)"]);
+    let mut other = l.open(db);
+    run(other.as_mut(), &["BEGIN", "SELECT * FROM t"]);
+    let ctl = Arc::new(Control::default());
+    let (stop, started) = (ctl.clone(), std::time::Instant::now());
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        stop.stop();
+    });
+    let mut c = l.open("");
+    // So that the test ends without the fix too.
+    run(c.as_mut(), &["SET SESSION lock_wait_timeout = 15"]);
+    let holds = l.holds(db);
+    let r = ctl.interruptible(c.canceller(), || prepare_target::execute(c.as_mut(), l.product, db, holds).map_err(|e| e.to_string()));
+    assert_eq!(r.unwrap_err(), STOPPED);
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    run(other.as_mut(), &["COMMIT"]);
+    assert_eq!(l.holds(db), Holds::Objects(1), "still there");
+}
+
 #[test]
 fn an_odd_password_reaches_the_server() {
     let password = "a\"b\\c#d'e f$%n=;\u{e9}";

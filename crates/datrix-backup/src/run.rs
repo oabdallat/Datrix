@@ -4,6 +4,7 @@ use crate::command::{self, Prepared};
 use crate::file::{self, Part};
 use crate::tools::{self, Tools};
 use crate::{Engine, STOPPED, Server, Version};
+use datrix_core::Canceller;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -36,6 +37,26 @@ impl Control {
     }
     pub fn stopped(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+    /// Runs `work`, which waits for the server on a connection that `cancel` interrupts. [`stop`](Self::stop) alone only
+    /// ends the tools.
+    pub fn interruptible<T>(&self, cancel: Option<Canceller>, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let (done, ended) = mpsc::channel::<()>();
+        let r = std::thread::scope(|s| {
+            if let Some(cancel) = cancel {
+                s.spawn(move || {
+                    // Again and again: a cancel between two statements has no effect.
+                    while let Err(mpsc::RecvTimeoutError::Timeout) = ended.recv_timeout(Duration::from_millis(200)) {
+                        if self.stopped() {
+                            cancel();
+                        }
+                    }
+                });
+            }
+            let _done = done; // dropped after a panic too, which ends the thread
+            work()
+        });
+        if r.is_err() && self.stopped() { Err(STOPPED.into()) } else { r }
     }
     /// Bytes copied so far.
     pub fn bytes(&self) -> u64 {

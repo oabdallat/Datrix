@@ -442,6 +442,8 @@ pub struct Batch {
 /// How a stream finished.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StreamEnd {
+    /// Also set for a SELECT that was cut short and changed something, with all the rows it ran over: it must not be run
+    /// again to see more of them.
     pub affected: Option<u64>,
     pub elapsed_ms: u128,
     /// More rows existed than were delivered (row limit hit, or the consumer stopped early).

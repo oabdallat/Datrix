@@ -172,8 +172,9 @@ impl App {
             let rs = Arc::make_mut(rs);
             (rs.affected, rs.elapsed_ms, rs.truncated) = (end.affected, end.elapsed_ms, truncated);
         }
+        // (A SELECT that changed something would do it again.)
         t.can_more = n < MAX_ROWS
-            && if t.table.is_some() { truncated || cancelled } else { truncated && !cancelled && lang == "SQL" && fetch_more::pageable(&t.sql) };
+            && if t.table.is_some() { truncated || cancelled } else { truncated && !cancelled && end.affected.is_none() && lang == "SQL" && fetch_more::pageable(&t.sql) };
         let more = match (truncated, t.can_more) {
             (false, _) => String::new(),
             _ if n >= MAX_ROWS => format!(" \u{b7} stopped at {MAX_ROWS} rows"),
@@ -181,7 +182,7 @@ impl App {
             (true, false) => format!(" \u{b7} stopped at {n} rows"),
         };
         let mut status = match end.affected {
-            Some(k) => format!("{} affected \u{b7} {} ms", count_of(k, "row"), end.elapsed_ms),
+            Some(k) => format!("{} affected \u{b7} {} ms{more}", count_of(k, "row"), end.elapsed_ms),
             None if cancelled => format!("Cancelled \u{b7} {} loaded", count_of(n as u64, "row")),
             None => format!("{} \u{b7} {} ms{more}", count_of(n as u64, "row"), end.elapsed_ms),
         };
