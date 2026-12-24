@@ -1,9 +1,9 @@
-use super::{BackupMsg, Dialog, Job};
+use super::{Ask, BackupMsg, Dialog, Job, folder_statements};
 use crate::app::{App, Msg};
 use crate::icons::{Ico, Tone, icon};
 use crate::theme as th;
 use crate::theme::txt as text;
-use crate::widgets::{El, btn, dbtn, dialog, dinput, dlg_title, mb, notice};
+use crate::widgets::{El, btn, dbtn, dialog, dinput, dlg_title, mb, notice, pick, switch};
 use datrix_application::queries::backup_target::Holds;
 use datrix_backup::Engine;
 use iced::widget::{Column, Space, column, container, row};
@@ -42,7 +42,53 @@ impl Job {
     }
 }
 
+/// The choice of a folder on an Oracle server, or how to get one.
+fn folder_field<'a>(folders: &[String], chosen: Option<&str>, user: &str) -> El<'a> {
+    const NONE: &str = "Choose...";
+    if folders.is_empty() {
+        let todo = folder_statements(user);
+        let copy = btn("Copy", Some(Msg::CopyText(todo.clone())), th::ghost).padding([2, 8]);
+        return column![
+            text("Oracle needs a folder on its own disk, and this account may use none. An administrator has to run this, with a path of your server, and then open this dialog again:").size(12.5),
+            text(todo).size(12).font(th::mono()).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            copy
+        ]
+        .spacing(8)
+        .into();
+    }
+    let mut all: Vec<String> = folders.to_vec();
+    if chosen.is_none() {
+        all.insert(0, NONE.into());
+    }
+    let list = pick(all, chosen.unwrap_or(NONE).to_string(), |f| if f == NONE { Msg::Noop } else { Msg::Backup(BackupMsg::Folder(f)) });
+    row![text("Folder on the server").size(12).style(th::t_dim), list].spacing(8).align_y(Center).into()
+}
+
 impl App {
+    /// The dialog before the backup of a schema.
+    pub(crate) fn ask_view<'a>(&'a self, a: &'a Ask) -> El<'a> {
+        let msg = Msg::Backup;
+        let mut body = Column::new().spacing(12);
+        if a.engine == Engine::Oracle {
+            body = match &a.folders {
+                None => body.push(text("Reading the folders on the server...").size(12).style(th::t_dim)),
+                Some(Err(e)) => body.push(notice(super::last_words(e), false)),
+                Some(Ok(f)) => {
+                    let field = body.push(folder_field(f, a.how.folder.as_deref(), &a.user));
+                    if f.is_empty() { field } else { field.push(warning("Oracle writes the backup there first, so it needs free space. Datrix then fetches it and deletes it there.".into())) }
+                }
+            };
+        } else {
+            let label = text("Block changes while copying. Nobody can write to these tables until the backup is done.").size(12.5).width(Fill);
+            body = body
+                .push(row![switch(a.how.block, msg(BackupMsg::Block(!a.how.block))), label].spacing(8).align_y(Center))
+                .push(warning("Without this, tables are read one after another. Changes made meanwhile may not fit together.".into()));
+        }
+        let go = dbtn("Choose file...", a.ready().then(|| msg(BackupMsg::Pick)), th::primary);
+        let foot = row![Space::new().width(Fill), dbtn("Cancel", Some(msg(BackupMsg::Cancel)), th::subtle), go].spacing(8).align_y(Center);
+        dialog(dlg_title(format!("Back up schema \"{}\"", a.schema), a.conn.as_str(), msg(BackupMsg::Cancel)), None, body, foot, 520.0, self.window.size.height, 52.0)
+    }
+
     pub(crate) fn restore_view<'a>(&'a self, d: &'a Dialog) -> El<'a> {
         let msg = Msg::Backup;
         let file = d.file.file_name().unwrap_or(d.file.as_os_str()).to_string_lossy();
@@ -51,7 +97,8 @@ impl App {
         if let Some(Ok(f)) = &d.found {
             let name = f.info.engine.name(f.info.mariadb);
             let mut about = vec![f.info.major.map_or_else(|| name.to_string(), |m| format!("{name} {m}"))];
-            about.extend(f.info.database.as_ref().map(|d| format!("database {d}")));
+            let what = if d.engine.by_schema() { "schema" } else { "database" };
+            about.extend(f.info.database.as_ref().map(|d| format!("{what} {d}")));
             about.extend(f.info.made.clone());
             of_file = of_file.push(text(about.join(", ")).size(12).style(th::t_dim));
         }
@@ -61,9 +108,9 @@ impl App {
         let name: El = if d.engine == Engine::Sqlite {
             text(d.db.as_str()).size(12.5).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into()
         } else {
-            dinput("name of the database", &d.db).on_input(move |t| msg(BackupMsg::Name(t))).on_submit(msg(BackupMsg::LookAgain)).into()
+            dinput(if d.engine.by_schema() { "name of the schema" } else { "name of the database" }, &d.db).on_input(move |t| msg(BackupMsg::Name(t))).on_submit(msg(BackupMsg::LookAgain)).into()
         };
-        body = body.push(line("Database", name));
+        body = body.push(line(if d.engine.by_schema() { "Schema" } else { "Database" }, name));
         for w in d.warnings() {
             body = body.push(warning(w));
         }
@@ -76,6 +123,9 @@ impl App {
                     Holds::Missing => body = body.push(text("It does not exist yet and will be created.").size(12).style(th::t_dim)),
                     Holds::Empty => body = body.push(text("It exists and is empty.").size(12).style(th::t_dim)),
                     Holds::Objects(_) => {}
+                }
+                if d.engine == Engine::Oracle {
+                    body = body.push(folder_field(&f.folders, d.folder.as_deref(), &d.user));
                 }
                 if d.asks() {
                     let typed = dinput("", &d.typed).on_input(move |t| msg(BackupMsg::Typed(t))).on_submit(msg(BackupMsg::Go));

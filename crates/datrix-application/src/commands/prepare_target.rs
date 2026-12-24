@@ -73,6 +73,12 @@ fn empty_schema(c: &mut dyn Connection, p: Product, db: &str) -> Result<()> {
     }
 }
 
+/// What to do about a schema that does not exist: Datrix does not create one.
+pub fn missing(p: Product, schema: &str) -> String {
+    let create = if p == Product::Oracle { ("USER", " IDENTIFIED BY ...") } else { ("SCHEMA", "") };
+    format!("There is no schema {schema} here. Create it first: CREATE {} {}{}", create.0, Dialect::Fetch.quote_ident(schema), create.1)
+}
+
 /// `holds` is what the user was shown and agreed to replace.
 pub fn execute(c: &mut dyn Connection, p: Product, db: &str, holds: Holds) -> Result<()> {
     tracing::info!(?p, %db, ?holds, "preparing a restore target");
@@ -98,8 +104,7 @@ pub fn execute(c: &mut dyn Connection, p: Product, db: &str, holds: Holds) -> Re
             c.execute(&command("dropDatabase", db, ""), 1)?;
         }
         // The account or schema belongs to the target's administrator: its password and rights are not in a backup.
-        (Product::Oracle, Holds::Missing) => return Err(format!("There is no schema {db} on this server. Create it first: CREATE USER {} IDENTIFIED BY ...", Dialect::Fetch.quote_ident(db)).into()),
-        (Product::Db2, Holds::Missing) => return Err(format!("There is no schema {db} in this database. Create it first: CREATE SCHEMA {}", Dialect::Fetch.quote_ident(db)).into()),
+        (Product::Oracle | Product::Db2, Holds::Missing) => return Err(missing(p, db).into()),
         (Product::Oracle | Product::Db2, Holds::Objects(_)) => empty_schema(c, p, db)?,
     }
     Ok(())

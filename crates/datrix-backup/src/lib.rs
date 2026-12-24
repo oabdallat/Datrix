@@ -86,6 +86,16 @@ pub fn engine_of(cfg: &ConnectionConfig) -> Result<Engine, Option<&'static str>>
     }
 }
 
+/// Whether a schema is what is backed up of this product, also where this connection cannot do it.
+pub fn by_schema(cfg: &ConnectionConfig) -> bool {
+    let product = match cfg.driver.as_str() {
+        "jdbc" => opt(cfg, "jdbc_driver"),
+        "odbc" => opt(cfg, "odbc_provider"),
+        _ => "",
+    };
+    matches!(product, "oracle" | "db2")
+}
+
 /// The database in a MongoDB connection string.
 fn uri_database(uri: &str) -> Option<&str> {
     let rest = uri.split_once("://")?.1;

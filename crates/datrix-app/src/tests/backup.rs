@@ -1,10 +1,13 @@
-//! Backup and restore, on SQLite files.
+//! Backup and restore, on SQLite files; the dialogs also for schemas of Oracle and Db2.
 
 use super::{Window, finish, send};
 use crate::app::{App, Msg};
 use crate::backup::BackupMsg::{self, *};
+use crate::backup::Found;
 use crate::menu::MenuMsg;
 use crate::window::WindowMsg;
+use datrix_application::queries::backup_target::Holds;
+use datrix_backup::{Engine, FileInfo, Version};
 use datrix_core::{Connection, ConnectionConfig, Driver, OPT_ENVIRONMENT, OPT_READ_ONLY};
 use std::path::{Path, PathBuf};
 
@@ -230,4 +233,111 @@ fn escape_closes_the_dialog() {
     assert!(app.dialog_open() && !app.grid_ready());
     send(&mut app, Msg::Window(WindowMsg::Escape));
     assert!(app.backup.dialog.is_none());
+}
+
+/// Connections `ora` and `db2`; nothing answers there.
+fn schemas(options: &[(&str, &str)]) -> App {
+    let mut app = App::with_store(Err(datrix_store::StoreError::Io("test".into())));
+    for (name, driver) in [("ora", "oracle"), ("db2", "db2")] {
+        let options = [("jdbc_driver", driver), ("user", "scott")].iter().chain(options).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        app.saved.push(ConnectionConfig { name: name.into(), driver: "jdbc".into(), options });
+    }
+    app.registry = std::sync::Arc::new(datrix_core::Registry::default());
+    app
+}
+
+fn drawn(app: &mut App) {
+    Window::open().frames(app, 0.0, vec![]);
+}
+
+#[test]
+fn oracle_asks_for_a_folder_on_the_server() {
+    let mut app = schemas(&[]);
+    let old = app.update(Msg::Backup(Backup("ora".into(), "SHOP".into())));
+    let n = app.backup.look;
+    let ready = |app: &App| app.backup.ask.as_ref().unwrap().ready();
+    assert!(app.dialog_open() && !app.grid_ready() && !ready(&app));
+    msg(&mut app, Folders(n, Ok(vec!["DATA_PUMP_DIR".into(), "DUMP".into()])));
+    drawn(&mut app);
+    assert!(!ready(&app), "none is chosen");
+    msg(&mut app, Folder("DUMP".into()));
+    drawn(&mut app);
+    assert!(ready(&app));
+    // Nothing is lost if no file is picked.
+    msg(&mut app, BackupTo("ora".into(), "SHOP".into(), None));
+    assert!(ready(&app));
+    // An answer to a dialog that was closed.
+    msg(&mut app, Cancel);
+    assert!(!app.dialog_open());
+    msg(&mut app, Backup("ora".into(), "SHOP".into()));
+    finish(&mut app, old);
+    msg(&mut app, Folders(n, Ok(vec!["DUMP".into()])));
+    assert!(!matches!(app.backup.ask.as_ref().unwrap().folders, Some(Ok(_))));
+    // No folder: what an administrator has to do.
+    let n = app.backup.look;
+    msg(&mut app, Folders(n, Ok(vec![])));
+    drawn(&mut app);
+    assert!(!ready(&app));
+    let todo = crate::backup::folder_statements("scott");
+    assert!(todo.contains("CREATE DIRECTORY datrix_dump AS") && todo.contains("GRANT READ, WRITE ON DIRECTORY datrix_dump TO scott"), "{todo}");
+    send(&mut app, Msg::Window(WindowMsg::Escape));
+    assert!(!app.dialog_open());
+}
+
+#[test]
+fn db2_blocks_changes_only_if_asked_to() {
+    let mut app = schemas(&[]);
+    msg(&mut app, Backup("db2".into(), "SHOP".into()));
+    let ask = app.backup.ask.as_ref().unwrap();
+    assert!(ask.ready() && !ask.how.block);
+    msg(&mut app, Block(true));
+    drawn(&mut app);
+    assert!(app.backup.ask.as_ref().unwrap().how.block);
+    let d = Dir::new("db2-ask");
+    let _job = app.update(Msg::Backup(BackupTo("db2".into(), "SHOP".into(), Some(d.0.join("s.zip")))));
+    assert!(app.backup.ask.is_none() && app.backup.job.as_ref().unwrap().what == "Backing up SHOP");
+}
+
+fn found(engine: Engine, holds: Holds, folders: &[&str]) -> Found {
+    let info = FileInfo { engine, mariadb: false, major: Some(23), database: Some("SHOP".into()), made: None };
+    Found { info, version: Some(Version { major: 23, mariadb: false }), holds, folders: folders.iter().map(|f| f.to_string()).collect() }
+}
+
+#[test]
+fn a_schema_is_replaced_after_its_name_is_typed() {
+    let mut app = schemas(&[]);
+    let start = |app: &mut App, conn: &str, f: Found| {
+        msg(app, RestoreFrom(conn.into(), "SHOP".into(), Some("s.zip".into())));
+        let n = app.backup.look;
+        msg(app, Looked(n, Ok(f)));
+        drawn(app);
+        msg(app, Go);
+        assert!(app.backup.dialog.is_some(), "nothing is typed");
+    };
+    start(&mut app, "ora", found(Engine::Oracle, Holds::Objects(3), &["DUMP"]));
+    assert!(app.backup.dialog.as_ref().unwrap().warnings()[0].contains("the schema is left incomplete"));
+    msg(&mut app, Typed("SHOP".into()));
+    msg(&mut app, Go);
+    assert!(app.backup.dialog.is_some(), "no folder is chosen");
+    msg(&mut app, Folder("DUMP".into()));
+    drawn(&mut app);
+    let _job = app.update(Msg::Backup(Go));
+    assert_eq!(app.backup.job.take().unwrap().what, "Restoring SHOP");
+    start(&mut app, "db2", found(Engine::Db2, Holds::Objects(3), &[]));
+    msg(&mut app, Typed("SHOP".into()));
+    let _job = app.update(Msg::Backup(Go));
+    assert!(app.backup.job.take().is_some());
+    // Without folders.
+    start(&mut app, "ora", found(Engine::Oracle, Holds::Empty, &[]));
+}
+
+#[test]
+fn limits_of_a_restore_are_called_that() {
+    let mut app = schemas(&[]);
+    msg(&mut app, RestoreFrom("db2".into(), "SHOP".into(), Some("s.zip".into())));
+    let n = app.backup.look;
+    msg(&mut app, Looked(n, Ok(found(Engine::Db2, Holds::Empty, &[]))));
+    let _job = app.update(Msg::Backup(Go));
+    msg(&mut app, Done(Ok("Restored s.zip into SHOP\n\nleft out: x".into())));
+    assert!(said(&app).contains("left out: x") && app.confirm.as_ref().unwrap().title == "The restore has limits");
 }

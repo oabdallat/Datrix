@@ -3,7 +3,7 @@
 use crate::sessions::connect::open_fresh;
 use datrix_application::commands::prepare_target;
 use datrix_application::queries::backup_target::{self, Holds, Product};
-use datrix_backup::{Control, Engine, FileInfo, Server, Version, engine_of};
+use datrix_backup::{Control, Engine, FileInfo, Server, Version, db2, engine_of, oracle};
 use datrix_core::{Connection, ConnectionConfig, Registry};
 use std::path::Path;
 
@@ -14,6 +14,17 @@ pub(crate) struct Found {
     /// Of the target's server; None for SQLite.
     pub(crate) version: Option<Version>,
     pub(crate) holds: Holds,
+    /// Oracle: folders on the server that this account may use.
+    pub(crate) folders: Vec<String>,
+}
+
+/// What the user chose for the backup of a schema.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct How {
+    /// Oracle: the folder on the server.
+    pub(crate) folder: Option<String>,
+    /// Db2: nobody writes to the tables while they are copied.
+    pub(crate) block: bool,
 }
 
 /// None for SQLite, which has no server.
@@ -62,13 +73,29 @@ pub(super) fn look(reg: &Registry, full: &ConnectionConfig, file: &Path, db: &st
     let e = engine(full)?;
     let Some(p) = product(e) else {
         info.fits(e, false)?;
-        return Ok(Found { info, version: None, holds: sqlite_holds(db)? });
+        return Ok(Found { info, version: None, holds: sqlite_holds(db)?, folders: vec![] });
     };
     let (mut c, _, _hold) = open_fresh(reg, full.clone())?;
     let v = version(c.as_mut(), p)?;
     info.fits(e, v.mariadb)?;
     let holds = holds(reg, full, c.as_mut(), p, db)?;
-    Ok(Found { info, version: Some(v), holds })
+    if e.by_schema() && holds == Holds::Missing {
+        return Err(prepare_target::missing(p, db));
+    }
+    let folders = if p == Product::Oracle { backup_target::folders(c.as_mut()).map_err(|e| e.to_string())? } else { vec![] };
+    Ok(Found { info, version: Some(v), holds, folders })
+}
+
+pub(super) fn folders(reg: &Registry, full: ConnectionConfig) -> Result<Vec<String>, String> {
+    let (mut c, _, _hold) = open_fresh(reg, full)?;
+    backup_target::folders(c.as_mut()).map_err(|e| e.to_string())
+}
+
+const NO_FOLDER: &str = "no folder on the server was chosen";
+
+/// Limits as the part of a result that gets a dialog: after an empty line.
+fn told(limits: Vec<String>) -> String {
+    limits.iter().map(|l| format!("\n\n{l}")).collect()
 }
 
 /// Counts for the status bar what SQLite reports as a total.
@@ -108,8 +135,8 @@ fn mysql_limits(c: &mut dyn Connection, db: &str) -> datrix_application::Result<
     Ok(out)
 }
 
-/// `full` names the database `db`.
-pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, to: &Path, ctl: &Control) -> Result<String, String> {
+/// `full` names the database `db`, unless that is a schema.
+pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, how: &How, to: &Path, ctl: &Control) -> Result<String, String> {
     let mut note = String::new();
     let e = engine(&full)?;
     if let Some(p) = product(e) {
@@ -121,8 +148,14 @@ pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, to: &Path
         if p == Product::Mongo {
             note = " \u{b7} what was written meanwhile may be in it only in part".into();
         }
-        drop(c);
-        datrix_backup::backup(&Server::new(&cfg)?, v, db, to, ctl)?;
+        match p {
+            Product::Oracle => note = told(oracle::backup(c.as_mut(), v.major, db, how.folder.as_deref().ok_or(NO_FOLDER)?, to, ctl)?),
+            Product::Db2 => note = told(db2::backup(c.as_mut(), v.major, db, how.block, to, ctl)?),
+            _ => {
+                drop(c);
+                datrix_backup::backup(&Server::new(&cfg)?, v, db, to, ctl)?;
+            }
+        }
     } else {
         sqlite(ctl, |step| datrix_sqlite::copy::backup(Path::new(db), to, step))?;
     }
@@ -130,27 +163,34 @@ pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, to: &Path
     Ok(format!("Backed up {} to {} ({}){note}", file_name(Path::new(db)), file_name(to), super::view::size(size)))
 }
 
-/// `shown`: what the user was told is in `db`, and agreed to replace.
-pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, from: &Path, shown: Holds, ctl: &Control) -> Result<String, String> {
+/// `folder`: on an Oracle server. `shown`: what the user was told is in `db`, and agreed to replace.
+pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, folder: Option<&str>, from: &Path, shown: Holds, ctl: &Control) -> Result<String, String> {
     if full.read_only() {
         return Err(crate::widgets::READ_ONLY.into());
     }
     let same = |now: Holds| if now == shown { Ok(()) } else { Err(format!("{db} has changed since you looked. Nothing was restored: open the backup again to see what is in it now.")) };
     let e = engine(&full)?;
+    let mut limits = vec![];
     if let Some(p) = product(e) {
         let (mut c, cfg, _hold) = open_fresh(reg, full.clone())?;
         let v = version(c.as_mut(), p)?;
         let mut touched = false;
-        let r = datrix_backup::restore(&Server::new(&cfg)?, v, db, from, ctl, &mut || {
-            same(holds(reg, &full, c.as_mut(), p, db)?)?;
+        let mut prepare = |c: &mut dyn Connection| {
+            same(holds(reg, &full, c, p, db)?)?;
             touched = true;
-            prepare_target::execute(c.as_mut(), p, db, shown).map_err(|e| e.to_string())
-        });
+            prepare_target::execute(c, p, db, shown).map_err(|e| e.to_string())
+        };
+        let c = c.as_mut();
+        let r = match p {
+            Product::Oracle => oracle::restore(c, v.major, db, folder.ok_or(NO_FOLDER)?, from, ctl, &mut prepare),
+            Product::Db2 => db2::restore(c, v.major, db, from, ctl, &mut prepare),
+            _ => datrix_backup::restore(&Server::new(&cfg)?, v, db, from, ctl, &mut || prepare(c)).map(|()| vec![]),
+        };
         // (PostgreSQL undoes everything.)
-        r.map_err(|e| if touched && p != Product::Postgres { format!("{e}\n\n{db} is incomplete now: restore it again.") } else { e })?;
+        limits = r.map_err(|e| if touched && p != Product::Postgres { format!("{e}\n\n{db} is incomplete now: restore it again.") } else { e })?;
     } else {
         same(sqlite_holds(db)?)?;
         sqlite(ctl, |step| datrix_sqlite::copy::restore(from, Path::new(db), step))?;
     }
-    Ok(format!("Restored {} into {}", file_name(from), file_name(Path::new(db))))
+    Ok(format!("Restored {} into {}{}", file_name(from), file_name(Path::new(db)), told(limits)))
 }

@@ -122,7 +122,7 @@ impl App {
                 let o = DbObject::new("schema", "", name, "", "");
                 groups(vec![
                     self.work_items(s).into_iter().take(1).chain(self.create_menu(s, name, admin_sql::create_in_schema(self.flavor(s)))).collect(),
-                    vec![item(Ico::Copy, "Copy name", Msg::CopyText(name.clone())), self.refresh_item(s)],
+                    vec![item(Ico::Copy, "Copy name", Msg::CopyText(name.clone())), self.refresh_item(s)].into_iter().chain(self.schema_backup_items(s, name)).collect(),
                     self.change_items(s, &o),
                 ])
             }
@@ -281,7 +281,7 @@ impl App {
     /// Backup and restore of `db`, or of the database session `s` is in.
     pub(super) fn backup_items(&self, s: &str, db: Option<&str>) -> Vec<Mi> {
         const LABELS: [(Ico, &str); 2] = [(Ico::Export, "Back up database..."), (Ico::Upload, "Restore database...")];
-        let Some(cfg) = self.saved_of(s) else { return vec![] };
+        let Some(cfg) = self.saved_of(s).filter(|c| !datrix_backup::by_schema(c)) else { return vec![] };
         if let Err(why) = datrix_backup::engine_of(cfg) {
             return why.map_or(vec![], |why| LABELS.map(|(i, l)| Mi::Off(i, l, why)).into());
         }
@@ -289,6 +289,18 @@ impl App {
         let Some(db) = db.or(own).map(String::from).or_else(|| datrix_backup::default_database(cfg)) else { return vec![] };
         let [(i, back_up), (j, restore)] = LABELS;
         vec![item(i, back_up, Msg::Backup(BackupMsg::Backup(cfg.name.clone(), db.clone()))), item(j, restore, Msg::Backup(BackupMsg::Restore(cfg.name.clone(), db)))]
+    }
+
+    /// Backup and restore of a schema, for products where that is what an application owns.
+    fn schema_backup_items(&self, s: &str, schema: &str) -> Vec<Mi> {
+        const LABELS: [(Ico, &str); 2] = [(Ico::Export, "Back up schema..."), (Ico::Upload, "Restore schema...")];
+        let system = self.session(s).is_some_and(|x| tree::flagged(&x.objects).contains(&schema.to_ascii_lowercase())) || tree::is_system_schema(schema);
+        let Some(cfg) = self.saved_of(s).filter(|c| datrix_backup::by_schema(c) && !system) else { return vec![] };
+        if let Err(why) = datrix_backup::engine_of(cfg) {
+            return why.map_or(vec![], |why| LABELS.map(|(i, l)| Mi::Off(i, l, why)).into());
+        }
+        let [(i, back_up), (j, restore)] = LABELS;
+        vec![item(i, back_up, Msg::Backup(BackupMsg::Backup(cfg.name.clone(), schema.into()))), item(j, restore, Msg::Backup(BackupMsg::Restore(cfg.name.clone(), schema.into())))]
     }
 
     pub(super) fn work_items(&self, s: &str) -> Vec<Mi> {

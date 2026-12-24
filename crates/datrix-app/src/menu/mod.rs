@@ -361,6 +361,26 @@ mod tests {
     }
 
     #[test]
+    fn schemas_of_oracle_and_db2_can_be_backed_up() {
+        let (mut app, _) = keys_app();
+        for (name, driver, options) in [("ora", "jdbc", [("jdbc_driver", "oracle")]), ("db2", "jdbc", [("jdbc_driver", "db2")]), ("odbc", "odbc", [("odbc_provider", "oracle")]), ("pg", "postgres", [("database", "shop")])] {
+            app.saved.push(datrix_core::ConnectionConfig { name: name.into(), driver: driver.into(), options: options.map(|(k, v)| (k.to_string(), v.to_string())).into() });
+        }
+        let backup = |l: Vec<String>| l.into_iter().filter(|l| l.starts_with("Back up") || l.starts_with("Restore")).collect::<Vec<_>>();
+        let schema = |s: &str, name: &str| backup(labels(&app, Target::Schema(s.into(), name.into())));
+        let both = ["Back up schema...", "Restore schema..."];
+        for s in ["ora", "db2"] {
+            assert_eq!(schema(s, "SHOP"), both);
+            assert!(backup(labels(&app, Target::Conn(s.into()))).is_empty(), "{s}: only a schema");
+            assert!(backup(app.database_menu(s, &DbObject::new("database", "", "D", "", ""), 0).into_iter().filter_map(|m| if let Mi::Item(_, l, ..) = m { Some(l) } else { None }).collect()).is_empty());
+        }
+        assert_eq!(schema("odbc", "SHOP"), both.map(|l| format!("{l} (needs a JDBC connection)")));
+        assert!(backup(labels(&app, Target::Conn("odbc".into()))).is_empty());
+        assert!(schema("pg", "public").is_empty());
+        assert!(schema("ora", "SYS").is_empty() && schema("db2", "SYSCAT").is_empty(), "the server's own");
+    }
+
+    #[test]
     fn a_long_line_is_cut_to_the_menu() {
         assert_eq!(fit("short", 100.0, 7.0), "short");
         assert_eq!(fit("0123456789", 50.0, 10.0), "0123\u{2026}");

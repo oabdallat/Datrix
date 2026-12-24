@@ -296,6 +296,9 @@ impl App {
         if let Some(d) = &self.backup.dialog {
             layers.push(self.restore_view(d));
         }
+        if let Some(a) = &self.backup.ask {
+            layers.push(self.ask_view(a));
+        }
         if self.er.is_none() && !self.drivers.open && !self.home && self.form.is_none() {
             let t = self.active_tab();
             if let (Some(table), Some(vals)) = (&t.table, &t.inserting) {
