@@ -192,6 +192,16 @@ and server tools. The app's console (`lang` "JSON") runs the document under the 
 read-only allows only known read commands, and an aggregation with `$out` / `$merge` counts as a write. It asks before
 `drop`, `dropDatabase` and a `delete` with an empty filter.
 
+Documents are edited from the results of one `find` (`application::commands::documents`), never cell by cell: the grid
+shows typed values as text, and writing that text back would turn a date or an ObjectId into a string. Every write
+names its document by `_id`; the grid shows an ObjectId as `ObjectId('...')`, as mongosh does, so a row's `_id` keeps its
+type. Edit document reads the document again with `"$datrix": "json"` (a key the driver takes out before it sends the
+command: the documents come back as `_id` and `document` columns, in Extended JSON that writes the same types back,
+64-bit integers as `$numberLong`) and opens it in a tab as an `update` that replaces it; New document opens an `insert`
+with the grid's fields. Both run like anything typed in the console, so read-only, the production question and the
+sidebar refresh apply. Delete runs one `delete` with a filter per selected `_id`, after a second click like rows, and
+fails if fewer documents went than were asked for.
+
 ## Read-only and production connections
 
 `environment` and `read_only` are saved in `ConnectionConfig::options`, not as fields: the struct is also sent to the

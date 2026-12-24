@@ -40,6 +40,9 @@ impl App {
         if !self.grid_ready() {
             return Task::none();
         }
+        if let Some((src, col)) = self.doc_source(self.active_tab()) {
+            return self.delete_documents(src, col);
+        }
         let id = self.active;
         let t = self.active_tab();
         let (Some(table), Some((r, _)), Some(Ok(rs)), Some(sess)) = (&t.table, t.selected, &t.result, &t.session) else {

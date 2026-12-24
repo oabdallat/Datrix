@@ -218,8 +218,10 @@ impl App {
         if t.table.is_some() {
             return self.load_table(tab_id, true);
         }
-        let sql = t.sql.clone();
-        if sqlsplit::replayable(&sql) {
+        let (sql, sess) = (t.sql.clone(), t.session.clone());
+        // A MongoDB find or aggregate (no $out / $merge) reads too.
+        let reads = |s: &str| self.lang(Some(s)) == "JSON" && datrix_application::read_only::reads(&sql, "JSON", self.dialect(s));
+        if sqlsplit::replayable(&sql) || sess.as_deref().is_some_and(reads) {
             self.run_in_tab(tab_id, sql)
         } else {
             self.status = "Not re-run: the last statement changes data. Run a SELECT to see the current rows.".into();

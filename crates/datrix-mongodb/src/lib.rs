@@ -3,6 +3,9 @@
 //! `{"find": "users", "filter": {"age": {"$gt": 30}}}`, `{"aggregate": "users", "pipeline": [...]}`,
 //! `{"insert": "users", "documents": [...]}`. A command runs in the connection's database, or in the one its `"$db"`
 //! names. `//` and `#` lines are comments. The sidebar lists databases and the current one's collections. No tables.
+//!
+//! `"$datrix": "json"` on a cursor command (Datrix's own, never sent to the server) returns each document as two
+//! columns, `_id` and `document`, in Extended JSON that writes the same types back: the app edits documents with it.
 
 use datrix_core::*;
 use mongodb::bson::{doc, Bson, Document};
@@ -116,11 +119,36 @@ fn cell(b: &Bson) -> Value {
         Bson::Double(f) => Value::Float(*f),
         Bson::String(s) | Bson::Symbol(s) => Value::Text(s.clone()),
         Bson::Boolean(v) => Value::Text(v.to_string()),
-        Bson::ObjectId(id) => Value::Text(id.to_hex()),
+        // As mongosh shows it, so a grid row's `_id` names its document (see `datrix_application::commands::documents`).
+        Bson::ObjectId(id) => Value::Text(format!("ObjectId('{}')", id.to_hex())),
         Bson::DateTime(d) => Value::Text(d.try_to_rfc3339_string().unwrap_or_else(|_| d.to_string())),
         Bson::Decimal128(d) => Value::Text(d.to_string()),
         other => Value::Text(other.clone().into_relaxed_extjson().to_string()),
     }
+}
+
+/// Extended JSON that writes back the types it shows: relaxed, except that a 64-bit integer stays `$numberLong` (relaxed
+/// JSON prints it as a plain number, which comes back as a 32-bit one when it is small).
+fn ejson(b: Bson) -> J {
+    match b {
+        Bson::Int64(i) => serde_json::json!({ "$numberLong": i.to_string() }),
+        Bson::Document(d) => J::Object(d.into_iter().map(|(k, v)| (k, ejson(v))).collect()),
+        Bson::Array(a) => J::Array(a.into_iter().map(ejson).collect()),
+        other => other.into_relaxed_extjson(),
+    }
+}
+
+/// Documents for editing (`"$datrix": "json"`): the `_id` on one line, the other fields pretty-printed.
+fn json_grid(docs: Vec<Document>) -> ResultSet {
+    let rows = docs
+        .into_iter()
+        .map(|mut d| {
+            let id = d.remove("_id").map_or(Value::Null, |i| Value::Text(ejson(i).to_string()));
+            let body = serde_json::to_string_pretty(&ejson(Bson::Document(d))).unwrap_or_default();
+            vec![id, Value::Text(body)]
+        })
+        .collect();
+    ResultSet { columns: vec!["_id".into(), "document".into()], rows, ..Default::default() }
 }
 
 /// Documents as a grid: one column per top-level field, in the order they first appear.
@@ -178,6 +206,11 @@ impl MongoConn {
             Some(Bson::String(d)) => d,
             Some(_) => return Err(Error::Query("\"$db\" is a database name, like \"$db\": \"admin\"".into())),
         };
+        let json = match cmd.remove("$datrix") {
+            None => false,
+            Some(Bson::String(s)) if s == "json" => true,
+            Some(_) => return Err(Error::Query("\"$datrix\": \"json\" shows each document as Extended JSON; nothing else goes there".into())),
+        };
         let db = self.client.database(&db);
         let explain = cmd.get_bool("explain").unwrap_or(false);
         if !CURSORS.contains(&name.as_str()) || explain {
@@ -196,7 +229,7 @@ impl MongoConn {
         }
         let truncated = docs.len() > limit;
         docs.truncate(limit);
-        Ok(ResultSet { truncated, ..grid(&docs) })
+        Ok(ResultSet { truncated, ..if json { json_grid(docs) } else { grid(&docs) } })
     }
 }
 
@@ -286,6 +319,8 @@ mod tests {
         assert_eq!(rs.columns, ["_id", "name", "tags", "n", "sub"]);
         assert_eq!(rs.rows[1], vec![Value::Int(2), Value::Null, Value::Null, Value::Float(2.5), Value::Text(r#"{"k":true}"#.into())]);
         assert_eq!(rs.rows[0][2], Value::Text(r#"["x"]"#.into()));
+        let id = mongodb::bson::oid::ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        assert_eq!(grid(&[doc! { "_id": id }]).rows[0][0], Value::Text("ObjectId('65a1b2c3d4e5f60718293a4b')".into()));
         assert_eq!(reply_result("insert", &doc! { "n": 3, "ok": 1.0 }).affected, Some(3));
         assert_eq!(reply_result("update", &doc! { "n": 2, "nModified": 1, "upserted": [{ "index": 0 }], "ok": 1.0 }).affected, Some(2));
         let rs = reply_result("insert", &doc! { "n": 1, "writeErrors": [{ "index": 1, "code": 11000, "errmsg": "E11000 duplicate key" }], "ok": 1.0 });
@@ -293,6 +328,22 @@ mod tests {
         assert!(reply_result("delete", &doc! { "n": 1, "writeConcernError": { "code": 64 }, "ok": 1.0 }).affected.is_none());
         let rs = reply_result("dbStats", &doc! { "db": "x", "collections": 2, "ok": 1.0 });
         assert_eq!((rs.columns.len(), rs.rows[1].clone()), (2, vec![Value::Text("collections".into()), Value::Int(2)]));
+    }
+
+    #[test]
+    fn json_for_editing_writes_the_same_types_back() {
+        let id = mongodb::bson::oid::ObjectId::parse_str("65a1b2c3d4e5f60718293a4b").unwrap();
+        let when = mongodb::bson::DateTime::from_millis(1_700_000_000_000);
+        let d = doc! { "_id": id, "small": 5_i64, "n": 5, "x": 2.0, "when": when, "sub": { "big": 7_i64 }, "list": [1_i64] };
+        let rs = json_grid(vec![d.clone()]);
+        assert_eq!(rs.columns, ["_id", "document"]);
+        assert_eq!(rs.rows[0][0], Value::Text(r#"{"$oid":"65a1b2c3d4e5f60718293a4b"}"#.into()));
+        let Value::Text(body) = &rs.rows[0][1] else { panic!() };
+        assert!(body.starts_with("{\n  \"small\""), "pretty, in the document's order: {body}");
+        let back = Bson::try_from(serde_json::from_str::<J>(body).unwrap()).unwrap();
+        let mut want = d;
+        want.remove("_id");
+        assert_eq!(back, Bson::Document(want), "every type survives the round trip");
     }
 
     /// Needs a server: DATRIX_TEST_MONGO="host:port" (no auth, no TLS). Uses database `datrix_test` and drops it.
@@ -313,6 +364,10 @@ mod tests {
         let dup = c.execute(r#"{"insert": "people", "documents": [{"_id": 1}]}"#, 10).unwrap();
         assert_eq!(dup.columns[0], "failed write");
         assert_eq!(c.execute(r#"{"update": "people", "updates": [{"q": {"_id": 2}, "u": {"$set": {"age": 26}}}]}"#, 10).unwrap().affected, Some(1));
+        let rs = c.execute(r#"{"find": "people", "filter": {"_id": 2}, "$datrix": "json"}"#, 10).unwrap();
+        assert_eq!(rs.rows[0][0], Value::Text("2".into()));
+        assert!(matches!(&rs.rows[0][1], Value::Text(b) if b.contains("\"age\": 26") && !b.contains("_id")), "{:?}", rs.rows);
+        assert!(c.execute(r#"{"find": "people", "$datrix": true}"#, 10).is_err());
         let e = c.execute(r#"{"nosuchcommand": 1}"#, 10).unwrap_err().to_string();
         assert!(e.contains("CommandNotFound"), "{e}");
         // Another database by `$db`, and the server's admin commands.

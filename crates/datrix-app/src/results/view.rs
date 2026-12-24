@@ -169,6 +169,8 @@ impl App {
             edits_bar(editing_col, staged)
         } else if tab.table.is_some() && self.rows_page(tab) {
             rows_bar(tab, self.read_only(tab.session.as_deref()))
+        } else if let Some((_, id)) = self.doc_source(tab) {
+            docs_bar(tab, self.read_only(tab.session.as_deref()), id.is_some())
         } else {
             return Space::new().height(0).into();
         };
@@ -221,6 +223,26 @@ fn edits_bar<'a>(editing_col: Option<&str>, staged: usize) -> Row<'a, Msg> {
         bar = bar.push(sbtn(Ico::Check, Tone::OnAccent, "Save", Some(Msg::Edits(EditsMsg::SaveEdits)), th::primary));
         bar = bar.push(tip(sbtn(Ico::Script, Tone::Ink, "Preview SQL", Some(Msg::Edits(EditsMsg::PreviewEdits)), th::subtle), "Open the UPDATE statements these edits will run, without running them"));
         bar = bar.push(sbtn(Ico::Close, Tone::Ink, "Cancel", Some(Msg::Edits(EditsMsg::DiscardEdits)), th::subtle));
+    }
+    bar
+}
+
+/// A new document, and editing or deleting the selected ones, for the documents of a MongoDB `find`. `keyed`: the rows
+/// have their `_id`, which every write names its document by.
+fn docs_bar(tab: &Tab, locked: bool, keyed: bool) -> Row<'_, Msg> {
+    let on = |m: Msg| (!locked).then_some(m);
+    let why = |b: button::Button<'static, Msg>| -> El<'static> { if locked { tip(b, READ_ONLY) } else { b.into() } };
+    let mut bar = row![].spacing(8).align_y(Center);
+    bar = bar.push(why(sbtn(Ico::AddRow, Tone::Ink, "Document", on(Msg::Edits(EditsMsg::NewDocument)), th::subtle)));
+    if tab.selected.is_some() && keyed {
+        let n = tab.span().map_or(1, |(r0, _, r1, _)| r1 - r0 + 1);
+        if n == 1 {
+            bar = bar.push(why(sbtn(Ico::Edit, Tone::Ink, "Edit document", on(Msg::Edits(EditsMsg::EditDocument)), th::subtle)));
+        }
+        let what = if n > 1 { format!("{n} documents") } else { "document".to_string() };
+        bar = bar.push(why(sbtn(Ico::Trash, Tone::OnAccent, if tab.confirm_delete { format!("Click again to delete {what}") } else { format!("Delete {what}") }, on(Msg::Edits(EditsMsg::DeleteRow)), th::danger)));
+    } else if !keyed {
+        bar = bar.push(text("Without the _id column the documents cannot be edited").size(11.5).style(th::t_faint));
     }
     bar
 }
