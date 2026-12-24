@@ -537,4 +537,56 @@ mod tests {
         assert!(r.is_ok() && t0.elapsed().as_secs() < 10, "cancel took {:?}: {r:?}", t0.elapsed());
         assert_eq!(c.execute("SELECT 7 AS v", 1).unwrap().rows.len(), 1); // connection still usable
     }
+
+    /// DATRIX_TEST_DB2 / DATRIX_TEST_ORACLE (`host:port`) with the driver's jar in DATRIX_TEST_DB2_JAR / DATRIX_TEST_ORACLE_JAR.
+    fn fetch_servers() -> Vec<(&'static str, ConnectionConfig)> {
+        let one = |var: &str, id: &'static str, class: &str, user: &str, url: &dyn Fn(&str) -> String| {
+            let hp = std::env::var(var).ok()?;
+            let jar = std::env::var(format!("{var}_JAR")).unwrap_or_else(|_| panic!("{var}_JAR is not set"));
+            let options = [("url", url(&hp)), ("user", user.into()), ("password", "datrix".into()), ("jars", jar), ("driver_class", class.into()), ("java", "java".into())];
+            Some((id, ConnectionConfig { name: "t".into(), driver: "jdbc".into(), options: options.into_iter().map(|(k, v)| (k.to_string(), v)).collect() }))
+        };
+        [
+            one("DATRIX_TEST_DB2", "db2", "com.ibm.db2.jcc.DB2Driver", "db2inst1", &|hp| format!("jdbc:db2://{hp}/datrix")),
+            one("DATRIX_TEST_ORACLE", "oracle", "oracle.jdbc.OracleDriver", "system", &|hp| format!("jdbc:oracle:thin:@//{hp}/FREEPDB1")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+
+    #[test]
+    fn live_transaction() {
+        for (id, cfg) in fetch_servers() {
+            let (mut a, mut b) = (JdbcDriver.connect(&cfg).unwrap(), JdbcDriver.connect(&cfg).unwrap());
+            let _ = a.execute("DROP TABLE dx_tx", 1);
+            a.execute("CREATE TABLE dx_tx(i INT NOT NULL PRIMARY KEY)", 1).unwrap();
+            let mut count = || b.execute("SELECT COUNT(*) FROM dx_tx", 1).unwrap().rows[0][0].to_string();
+            for (end, want) in [("ROLLBACK", "0"), (" commit ", "1")] {
+                for sql in ["BEGIN", "INSERT INTO dx_tx VALUES (1)", end] {
+                    a.execute(sql, 1).unwrap_or_else(|e| panic!("{id} {sql}: {e}"));
+                }
+                assert_eq!(count(), want, "{id} after {end}");
+            }
+            a.execute("INSERT INTO dx_tx VALUES (2)", 1).unwrap();
+            assert_eq!(count(), "2", "{id}: outside a transaction each statement counts at once");
+            a.execute("COMMIT", 1).unwrap(); // without a transaction: nothing to do, no error
+            a.execute("DELETE FROM dx_tx", 1).unwrap();
+            // The second row fails: the first must go too.
+            let p = datrix_application::commands::import_csv::Parsed { columns: vec!["I".into()], rows: vec![vec!["7".into()]; 2], quoted_empty: Default::default() };
+            let t = a.tables().unwrap().into_iter().find(|t| t.name.name.eq_ignore_ascii_case("dx_tx")).unwrap().name;
+            let r = datrix_application::commands::import_csv::run(a.as_mut(), &t, &p, Dialect::Fetch, false);
+            assert!(r.is_err(), "{id}");
+            assert_eq!(count(), "0", "{id}: a failed import leaves nothing: {r:?}");
+            if id == "db2" {
+                b.execute("SET CURRENT LOCK TIMEOUT 2", 1).unwrap();
+                a.execute("BEGIN", 1).unwrap();
+                a.execute("LOCK TABLE dx_tx IN SHARE MODE", 1).unwrap();
+                assert!(b.execute("INSERT INTO dx_tx VALUES (3)", 1).is_err(), "the lock holds");
+                a.execute("ROLLBACK", 1).unwrap();
+                b.execute("INSERT INTO dx_tx VALUES (3)", 1).unwrap();
+            }
+            a.execute("DROP TABLE dx_tx", 1).unwrap();
+        }
+    }
 }

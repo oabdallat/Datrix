@@ -74,7 +74,26 @@ public class Sidecar {
         if (!a[3].isEmpty()) p.setProperty("password", a[3]);
         conn = d.connect(a[1], p);
         if (conn == null) throw new SQLException("driver rejected URL: " + a[1]);
+        String product = conn.getMetaData().getDatabaseProductName();
+        beginIsACall = product != null && (product.startsWith("Oracle") || product.startsWith("DB2"));
         send("OK");
+    }
+
+    /** Oracle and Db2 know no BEGIN: a transaction is what comes while auto-commit is off. */
+    static boolean beginIsACall;
+
+    /** Whether `sql` was BEGIN, or the COMMIT or ROLLBACK that ends it, and has been done. */
+    static boolean transaction(String sql) throws SQLException {
+        String word = sql.trim().toUpperCase(java.util.Locale.ROOT);
+        if (!beginIsACall) return false;
+        if (word.equals("BEGIN")) {
+            conn.setAutoCommit(false);
+            return true;
+        }
+        if (conn.getAutoCommit() || !(word.equals("COMMIT") || word.equals("ROLLBACK"))) return false;
+        if (word.equals("COMMIT")) conn.commit(); else conn.rollback();
+        conn.setAutoCommit(true);
+        return true;
     }
 
     /** The error ended the connection. */
@@ -93,6 +112,10 @@ public class Sidecar {
     static void exec(String[] a) throws Exception {
         // EXEC limit sql. Rows are sent as they are read; CANCEL ends the result early (END 1).
         int limit = Integer.parseInt(a[1]);
+        if (transaction(a[2])) {
+            send("AFFECTED", "0");
+            return;
+        }
         try (Statement st = conn.createStatement()) {
             current = st;
             try {
