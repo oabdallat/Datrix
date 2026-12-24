@@ -122,7 +122,7 @@ impl PgConn {
         let names: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
         let body = sql.trim().trim_end_matches(';');
         // Inside a transaction the user opened (BEGIN ...), the cursor joins it and is only closed
-        // afterwards: starting our own transaction would end theirs with the ROLLBACK below. In
+        // afterwards: starting our own transaction would end theirs with the COMMIT below. In
         // autocommit now() equals the statement's own timestamp; in an explicit transaction it is older.
         // A failed probe means an aborted transaction: let the plain path report the error.
         let in_tx = match self.0.simple_query("SELECT now() <> statement_timestamp()") {
@@ -139,6 +139,8 @@ impl PgConn {
         }
         // `Ok(None)` = the cursor path cannot run this statement; the plain path takes over.
         let mut header = Some(names);
+        // Read to its end or to the limit, not stopped by the consumer.
+        let mut finished = false;
         let result = (|| -> Result<Option<bool>> {
             let mut sent = 0;
             loop {
@@ -173,16 +175,41 @@ impl PgConn {
                 if !rows.is_empty() && sink(Batch { columns: vec![], rows }).is_break() {
                     return Ok(Some(true));
                 }
-                if over {
-                    return Ok(Some(true));
-                }
-                if got < want {
-                    return Ok(Some(false));
+                if over || got < want {
+                    finished = true;
+                    return Ok(Some(over));
                 }
             }
         })();
-        let _ = self.0.simple_query(if in_tx { "CLOSE datrix_c" } else { "ROLLBACK" });
+        let result = if in_tx {
+            let _ = self.0.simple_query("CLOSE datrix_c");
+            result
+        } else {
+            let result = result.and_then(|cut| match cut {
+                Some(over) if finished => self.commit_select(over).map(|()| cut),
+                _ => Ok(cut),
+            });
+            if !finished || result.is_err() {
+                let _ = self.0.simple_query("ROLLBACK");
+            }
+            result
+        };
         Ok(result?.map(|truncated| StreamEnd { affected: None, elapsed_ms: start.elapsed().as_millis(), truncated }))
+    }
+
+    /// Ends the cursor's transaction and keeps what the SELECT did: read-only still allows `set_config`, `pg_notify`,
+    /// writes to temporary tables and, before PostgreSQL 16, large objects.
+    ///
+    /// shortcut: cut at the row limit, a SELECT is run to its end only if it wrote (has a transaction id), so
+    /// `pg_notify` and `set_config` stop at the limit; skip the cursor for them if someone needs more.
+    fn commit_select(&mut self, cut: bool) -> Result<()> {
+        // Servers without this function (before 10) answer with an error, which undoes the transaction as a stop does.
+        let wrote = cut
+            && self.0.simple_query("SELECT txid_current_if_assigned()").is_ok_and(|m| m.iter().any(|m| matches!(m, SimpleQueryMessage::Row(r) if r.get(0).is_some())));
+        if wrote {
+            self.0.simple_query("MOVE FORWARD ALL FROM datrix_c").map_err(q)?;
+        }
+        self.0.simple_query("COMMIT").map(drop).map_err(q)
     }
 
     /// Everything that is not a plain SELECT (DDL, DML, multi-statement): buffered.
@@ -390,6 +417,56 @@ mod tests {
         assert_eq!((rs.columns.len(), rs.rows.len()), (1, 1));
         assert_eq!(rs.rows[0][0].to_string(), "1");
         c.execute("DROP SEQUENCE s_dx", 10).unwrap();
+    }
+
+    /// What a SELECT did must stay done, also where the server allows it in the read-only cursor transaction: large
+    /// objects before PostgreSQL 16, settings, notifications and temporary tables in every version.
+    #[test]
+    fn live_select_effects_are_kept() {
+        let Ok(hp) = std::env::var("DATRIX_TEST_PG") else { return };
+        let (h, p) = hp.split_once(':').unwrap();
+        let cfg = ConnectionConfig {
+            name: "t".into(),
+            driver: "postgres".into(),
+            options: [("host", h), ("port", p), ("database", "datrix"), ("user", "postgres"), ("password", "datrix"), ("tls", "off")]
+                .into_iter()
+                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .collect(),
+        };
+        let mut c = PostgresDriver.connect(&cfg).unwrap();
+        let one = |c: &mut Box<dyn Connection>, sql: &str| c.execute(sql, 10).unwrap().rows[0][0].to_string();
+        let clean = "DO $$ BEGIN PERFORM lo_unlink(oid) FROM pg_largeobject_metadata WHERE oid BETWEEN 424200 AND 424299; END $$";
+        c.execute(clean, 10).unwrap();
+
+        c.execute("SELECT lo_from_bytea(424200, 'x')", 10).unwrap();
+        assert_eq!(one(&mut c, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 424200"), "1", "lo_from_bytea");
+        c.execute("SELECT lo_put(424200, 0, 'yz')", 10).unwrap();
+        assert_eq!(one(&mut c, "SELECT convert_from(lo_get(424200), 'UTF8')"), "yz", "lo_put");
+        c.execute("SELECT lo_unlink(424200)", 10).unwrap();
+        assert_eq!(one(&mut c, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid = 424200"), "0", "lo_unlink");
+
+        c.execute("SELECT set_config('datrix.kept', 'yes', false)", 10).unwrap();
+        assert_eq!(one(&mut c, "SELECT current_setting('datrix.kept', true)"), "yes", "set_config");
+
+        c.execute("CREATE TEMP TABLE kept(i int)", 10).unwrap();
+        c.execute("CREATE FUNCTION pg_temp.keep(i int) RETURNS int LANGUAGE sql AS 'INSERT INTO kept VALUES (i) RETURNING i'", 10).unwrap();
+        c.execute("SELECT pg_temp.keep(1)", 10).unwrap();
+        assert_eq!(one(&mut c, "SELECT count(*) FROM kept"), "1", "temporary table");
+
+        // More rows than the limit: every row's effect counts, not only those of the rows shown.
+        let rs = c.execute("SELECT lo_create(424200 + g) FROM generate_series(1, 50) g", 10).unwrap();
+        assert!(rs.truncated && rs.rows.len() == 10);
+        assert_eq!(one(&mut c, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid BETWEEN 424200 AND 424299"), "50", "past the limit");
+        // A failure past the limit undoes the statement, so it must not look like a success.
+        c.execute(clean, 10).unwrap();
+        assert!(c.execute("SELECT lo_create(424200 + g), 1 / (30 - g) FROM generate_series(1, 50) g", 10).is_err());
+        assert_eq!(one(&mut c, "SELECT count(*) FROM pg_largeobject_metadata WHERE oid BETWEEN 424200 AND 424299"), "0", "failed past the limit");
+        // The error left no transaction open.
+        assert_eq!(one(&mut c, "SHOW transaction_read_only"), "off");
+        // Stopped by the consumer: undone, also with no transaction left open.
+        c.stream("SELECT pg_temp.keep(g) FROM generate_series(1, 2000) g", 5000, &mut |_| std::ops::ControlFlow::Break(())).unwrap();
+        assert_eq!(one(&mut c, "SHOW transaction_read_only"), "off");
+        assert_eq!(one(&mut c, "SELECT count(*) FROM kept"), "1", "stopped");
     }
 
     /// Every sidebar kind a PostgreSQL server can show appears, and table sizes use the table list's spelling.
