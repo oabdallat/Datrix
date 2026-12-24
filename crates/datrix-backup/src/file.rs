@@ -227,7 +227,7 @@ pub(crate) fn strip_definer(line: &[u8]) -> Cow<'_, [u8]> {
 /// A backup being written: `<name>.part`, which goes unless it is [kept](Self::keep).
 pub(crate) struct Part {
     pub(crate) file: File,
-    path: PathBuf,
+    pub(crate) path: PathBuf,
     target: PathBuf,
     kept: bool,
 }

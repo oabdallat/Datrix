@@ -4,10 +4,12 @@
 
 mod command;
 mod file;
+mod run;
 mod tools;
 
 use datrix_core::{ConnectionConfig, parse_port};
 pub use file::{FileInfo, inspect};
+pub use run::{Control, backup, restore};
 
 /// The error of work that the user stopped.
 pub const STOPPED: &str = "Stopped";
@@ -20,6 +22,18 @@ pub enum Engine {
     MySql,
     Mongo,
     Sqlite,
+}
+
+impl Engine {
+    pub fn name(self, mariadb: bool) -> &'static str {
+        match self {
+            Engine::Postgres => "PostgreSQL",
+            Engine::MySql if mariadb => "MariaDB",
+            Engine::MySql => "MySQL",
+            Engine::Mongo => "MongoDB",
+            Engine::Sqlite => "SQLite",
+        }
+    }
 }
 
 /// What a server says it is.
@@ -128,7 +142,8 @@ pub(crate) mod tests {
 
     #[test]
     fn engine_follows_the_driver_and_its_options() {
-        let cases: [(&str, Vec<(&str, &str)>, Engine); 6] = [
+        type Case = (&'static str, Vec<(&'static str, &'static str)>, Engine);
+        let cases: [Case; 6] = [
             ("postgres", vec![], Engine::Postgres),
             ("mysql", vec![], Engine::MySql),
             ("mongodb", vec![], Engine::Mongo),
