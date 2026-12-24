@@ -50,14 +50,17 @@ fn empty_schema(c: &mut dyn Connection, p: Product, db: &str) -> Result<()> {
         let name = Dialect::Fetch.quote_str(db);
         let rs = c.execute(&format!("SELECT owner FROM SYSCAT.SCHEMATA WHERE schemaname = {name}"), 1)?;
         let owner = rs.rows.first().and_then(|r| r.first()).ok_or("the server did not say whose schema it is")?.to_string();
-        let _ = c.execute("DROP TABLE SYSTOOLS.DATRIX_DROP_ERRORS", 1); // of an earlier try; the procedure would not start
-        c.execute(&format!("BEGIN DECLARE s, t VARCHAR(128); SET s = 'SYSTOOLS'; SET t = 'DATRIX_DROP_ERRORS'; CALL SYSPROC.ADMIN_DROP_SCHEMA({name}, NULL, s, t); END"), 1)?;
-        // If the schema is still there, so is something in it, which is found below.
-        let made = c.execute(&format!("CREATE SCHEMA {} AUTHORIZATION {}", Dialect::Fetch.quote_ident(db), Dialect::Fetch.quote_ident(owner.trim_end())), 1);
-        if let Err(e) = made
-            && backup_target::objects(c, p, db)? == 0
-        {
-            return Err(e.into());
+        // The procedure wants a table that does not exist, for its errors. What could not be dropped is found below.
+        c.execute(
+            &format!(
+                "BEGIN DECLARE s, t VARCHAR(128); SET s = 'SYSTOOLS'; SET t = 'DATRIX_DROP_' || HEX(GENERATE_UNIQUE()); CALL SYSPROC.ADMIN_DROP_SCHEMA({name}, NULL, s, t); \
+                 IF EXISTS (SELECT 1 FROM SYSCAT.TABLES WHERE tabschema = s AND tabname = t) THEN EXECUTE IMMEDIATE 'DROP TABLE SYSTOOLS.' || t; END IF; END"
+            ),
+            1,
+        )?;
+        // It stays, empty, if it is the session's own: the block above is then an object in it.
+        if !backup_target::exists(c, p, db)? {
+            c.execute(&format!("CREATE SCHEMA {} AUTHORIZATION {}", Dialect::Fetch.quote_ident(db), Dialect::Fetch.quote_ident(owner.trim_end())), 1)?;
         }
     }
     let left = backup_target::objects(c, p, db)?;
@@ -164,13 +167,16 @@ mod tests {
     #[test]
     fn a_db2_schema_is_made_again_with_its_owner() {
         let one = |t: &str| vec![vec![text(t)]];
-        let mut f = Fake::new(vec![one("BOB  "), vec![], vec![], vec![], one("0")]);
+        let mut f = Fake::new(vec![one("BOB  "), vec![], one("0"), vec![], one("0")]);
         execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap();
-        assert!(f.asked[0].contains("SELECT owner") && f.asked[2].contains("ADMIN_DROP_SCHEMA('S'"), "{:?}", f.asked);
+        assert!(f.asked[0].contains("SELECT owner") && f.asked[1].contains("ADMIN_DROP_SCHEMA('S'"), "{:?}", f.asked);
         assert_eq!(f.asked[3], "CREATE SCHEMA \"S\" AUTHORIZATION \"BOB\"");
         let mut f = Fake::new(vec![vec![]]);
         assert!(execute(&mut f, Product::Db2, "S", Holds::Objects(3)).is_err() && f.asked.len() == 1, "not dropped before it can be made again");
-        let mut f = Fake::new(vec![one("BOB"), vec![], vec![], vec![], one("2")]);
+        let mut f = Fake::new(vec![one("BOB"), vec![], one("1"), one("0")]);
+        execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap();
+        assert!(!f.asked.iter().any(|s| s.starts_with("CREATE")), "it is the session's own schema and stayed");
+        let mut f = Fake::new(vec![one("BOB"), vec![], one("1"), one("2")]);
         assert!(execute(&mut f, Product::Db2, "S", Holds::Objects(3)).unwrap_err().to_string().contains("2 objects"), "something is left");
     }
 

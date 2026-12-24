@@ -4,7 +4,7 @@
 
 use datrix_application::commands::prepare_target;
 use datrix_application::queries::backup_target::{self, Holds, Product};
-use datrix_backup::{Control, STOPPED, oracle};
+use datrix_backup::{Control, STOPPED, db2, oracle};
 use datrix_core::{Connection, ConnectionConfig, Driver};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -223,4 +223,206 @@ fn oracle_stops() {
     assert!(backup_target::folders(sys.as_mut()).unwrap().contains(&FOLDER.to_string()));
     assert_eq!(backup_target::holds(sys.as_mut(), Product::Oracle, "DATRIX_BK_D").unwrap(), Holds::Objects(1));
     run(sys.as_mut(), &["DROP USER DATRIX_BK_D CASCADE"]);
+}
+
+// ---- Db2
+
+const DB2: &str = "DATRIX_TEST_DB2";
+
+fn db2_connect(staging: bool) -> Option<Conn> {
+    Some(connect(DB2, staging, "db2inst1", "datrix")?.unwrap())
+}
+
+/// An empty schema of this name.
+fn db2_empty(c: &mut dyn Connection, schema: &str) {
+    if !backup_target::exists(c, Product::Db2, schema).unwrap() {
+        return run(c, &[&format!("CREATE SCHEMA {schema}")]);
+    }
+    let holds = backup_target::holds(c, Product::Db2, schema).unwrap();
+    prepare_target::execute(c, Product::Db2, schema, holds).unwrap();
+}
+
+/// Over a new connection, as a session's own schema cannot go.
+fn db2_drop(old: Conn, staging: bool, schema: &str) {
+    drop(old);
+    let mut c = db2_connect(staging).unwrap();
+    if backup_target::exists(c.as_mut(), Product::Db2, schema).unwrap() {
+        db2_empty(c.as_mut(), schema);
+        run(c.as_mut(), &[&format!("DROP SCHEMA {schema} RESTRICT")]);
+    }
+}
+
+fn db2_backup(c: &mut dyn Connection, schema: &str, block: bool, to: &Path, ctl: &Control) -> Result<Vec<String>, String> {
+    let major = backup_target::version(c, Product::Db2).unwrap().0;
+    db2::backup(c, major, schema, block, to, ctl)
+}
+
+fn db2_restore(c: &mut dyn Connection, schema: &str, from: &Path, ctl: &Control) -> Result<Vec<String>, String> {
+    let major = backup_target::version(c, Product::Db2).unwrap().0;
+    db2::restore(c, major, schema, from, ctl, &mut |c| {
+        let holds = backup_target::holds(c, Product::Db2, schema).map_err(|e| e.to_string())?;
+        prepare_target::execute(c, Product::Db2, schema, holds).map_err(|e| e.to_string())
+    })
+}
+
+fn db2_schema(c: &mut dyn Connection) {
+    run(
+        c,
+        &[
+            "SET CURRENT SCHEMA = DATRIX_BK_A",
+            "SET CURRENT PATH = SYSTEM PATH, DATRIX_BK_A",
+            "CREATE TABLE kinds(id INT NOT NULL PRIMARY KEY, si SMALLINT, bi BIGINT, de DECIMAL(31,10), r REAL, d DOUBLE, df DECFLOAT(34), df16 DECFLOAT(16), bo BOOLEAN, c CHAR(5), v VARCHAR(200), vb VARCHAR(20) FOR BIT DATA, \
+             cb CHAR(4) FOR BIT DATA, bn BINARY(4), vn VARBINARY(20), g VARGRAPHIC(20), dt DATE, ti TIME, ts TIMESTAMP(12), t0 TIMESTAMP(0), x XML)",
+            "INSERT INTO kinds VALUES (1, -32768, 9223372036854775807, 123456789012345678901.0123456789, 1.1E0, 1E0/3, DECFLOAT('1.00'), DECFLOAT('-Infinity'), TRUE, 'a', 'it''s' || CHR(10) || 'naïve 客 😀 ', X'00FF', X'00010203', BX'00FF00FF', BX'', \
+             '客', '9999-12-31', '24.00.00', '2026-12-24-10.00.00.123456789012', '2026-12-24-10.00.00', XMLPARSE(DOCUMENT '<a>  <b c=\"é\">&lt;</b> </a>' PRESERVE WHITESPACE))",
+            "INSERT INTO kinds(id, v, df, d, r) VALUES (2, '', DECFLOAT('NaN'), 1.7976931348623157E308, 1.1754944E-38)",
+            "INSERT INTO kinds(id) VALUES (3)",
+            "CREATE TABLE cust(id INT NOT NULL GENERATED ALWAYS AS IDENTITY, name VARCHAR(50) NOT NULL, n INT, dbl INT GENERATED ALWAYS AS (n * 2), CONSTRAINT pk PRIMARY KEY (id), CONSTRAINT ck CHECK (n >= 0))",
+            "INSERT INTO cust(name, n) WITH t(i) AS (VALUES 1 UNION ALL SELECT i + 1 FROM t WHERE i < 5000) SELECT 'name ' || i, i FROM t",
+            "DELETE FROM cust WHERE id = 7",
+            "CREATE TABLE \"Mixed Case\"(\"a b\" INT, CONSTRAINT fk FOREIGN KEY (\"a b\") REFERENCES cust(id))",
+            "INSERT INTO \"Mixed Case\" VALUES (5), (NULL)",
+            "CREATE TABLE lobs(id INT, c CLOB(10M), b BLOB(10M), x XML, vb VARCHAR(20000) FOR BIT DATA, v VARCHAR(30000))",
+            "INSERT INTO lobs VALUES (1, NULL, EMPTY_BLOB(), NULL, NULL, NULL), (2, EMPTY_CLOB(), NULL, NULL, X'00', 'short')",
+            // Longer than a piece, and not a multiple of one; characters of more than one byte.
+            "BEGIN DECLARE c CLOB(10M); DECLARE i INT DEFAULT 0; SET c = EMPTY_CLOB(); WHILE i < 21 DO SET c = c || REPEAT(CLOB('é😀x' || CHR(10)), 1000) || i; SET i = i + 1; END WHILE; \
+             INSERT INTO lobs VALUES (3, c, BLOB(c), XMLPARSE(DOCUMENT '<r>' || REPEAT(CLOB('<i> é</i>'), 3000) || '</r>' PRESERVE WHITESPACE), CAST(REPEAT(X'00FF', 9000) AS VARCHAR(20000) FOR BIT DATA), REPEAT('ab ', 9999)); END",
+            "CREATE TABLE part(i INT, t VARCHAR(9)) PARTITION BY RANGE (i) (STARTING 0 ENDING 9, STARTING 10 ENDING 99)",
+            "INSERT INTO part VALUES (1, 'x'), (50, 'x')",
+            "CREATE INDEX ix ON cust(name DESC)",
+            "CREATE SEQUENCE sq START WITH 100",
+            "CREATE FUNCTION f(a INT) RETURNS INT RETURN a * 2",
+            "CREATE VIEW a_view AS SELECT f(id) n FROM cust",
+            "CREATE VIEW above AS SELECT COUNT(*) n FROM a_view",
+            "CREATE TRIGGER tr BEFORE INSERT ON part REFERENCING NEW AS n FOR EACH ROW SET n.t = 'fired'",
+            "CREATE PROCEDURE p(OUT o INT) BEGIN SELECT COUNT(*) INTO o FROM cust; END",
+            "CREATE ALIAS al FOR cust",
+            "CREATE VARIABLE gv INT DEFAULT 5",
+            "CREATE TABLE mq AS (SELECT COUNT(*) n FROM cust) DATA INITIALLY DEFERRED REFRESH DEFERRED",
+            "REFRESH TABLE mq",
+            "COMMENT ON TABLE cust IS 'it''s'",
+        ],
+    );
+}
+
+/// What both sides have to agree on, value by value.
+fn db2_data(c: &mut dyn Connection) -> Vec<Vec<String>> {
+    run(c, &["SET CURRENT SCHEMA = DATRIX_BK_A", "SET CURRENT PATH = SYSTEM PATH, DATRIX_BK_A"]);
+    [
+        "SELECT id, si, bi, de, HEX(r), HEX(d), HEX(df), HEX(df16), bo, HEX(c), HEX(v), HEX(vb), HEX(cb), HEX(bn), HEX(vn), LENGTH(vn), HEX(g), HEX(dt), HEX(ti), HEX(ts), HEX(t0), XMLSERIALIZE(x AS CLOB(1M)) FROM kinds ORDER BY id",
+        "SELECT COUNT(*), SUM(BIGINT(id) * n), SUM(dbl), MIN(id), MAX(name) FROM cust",
+        "SELECT * FROM \"Mixed Case\" ORDER BY 1",
+        "SELECT id, LENGTH(c), LENGTH(b), c, XMLSERIALIZE(x AS CLOB(10M)), LENGTH(vb), HEX(CAST(SUBSTR(vb, 1, 1) AS VARCHAR(1) FOR BIT DATA)), v FROM lobs ORDER BY id",
+        "WITH k(k) AS (VALUES 0 UNION ALL SELECT k + 1 FROM k WHERE k < 20) SELECT k, HEX(VARBINARY(SUBSTR(b, k * 8000 + 1, 8000), 8000)) FROM lobs, k WHERE id = 3 ORDER BY k",
+        "WITH k(k) AS (VALUES 0 UNION ALL SELECT k + 1 FROM k WHERE k < 8) SELECT k, HEX(CAST(SUBSTR(vb, k * 2000 + 1, 2000) AS VARCHAR(2000) FOR BIT DATA)), HEX(SUBSTR(b, 168001, 32)) FROM lobs, k WHERE id = 3 ORDER BY k",
+        "SELECT i, t FROM part ORDER BY i",
+        "SELECT a.n, m.n, gv FROM above a, mq m",
+        "SELECT remarks FROM SYSCAT.TABLES WHERE tabschema = 'DATRIX_BK_A' AND tabname = 'CUST'",
+        "SELECT generated, identity FROM SYSCAT.COLUMNS WHERE tabschema = 'DATRIX_BK_A' AND colname IN ('ID', 'DBL') ORDER BY tabname, colno",
+    ]
+    .iter()
+    .map(|sql| rows(c, sql))
+    .collect()
+}
+
+#[test]
+fn db2_production_replaces_staging() {
+    let Some(mut from) = db2_connect(false) else { return };
+    let d = Dir::new("db2-replace");
+    db2_empty(from.as_mut(), "DATRIX_BK_A");
+    db2_schema(from.as_mut());
+    let file = d.0.join("a.zip");
+    let limits = db2_backup(from.as_mut(), "DATRIX_BK_A", true, &file, &Control::default()).unwrap();
+    assert_eq!(limits, Vec::<String>::new());
+    let data = db2_data(from.as_mut());
+    assert_eq!(rows(from.as_mut(), "SELECT COUNT(*) FROM SYSTOOLS.DB2LOOK_INFO WHERE obj_schema = 'DATRIX_BK_A'"), ["0"], "Db2's own notes are cleaned up");
+
+    let mut to = db2_connect(true).unwrap();
+    db2_empty(to.as_mut(), "DATRIX_BK_A");
+    run(to.as_mut(), &["CREATE TABLE DATRIX_BK_A.only_here(i INT)", "CREATE TABLE DATRIX_BK_A.cust(i INT)", "CREATE VIEW DATRIX_BK_A.old AS SELECT * FROM DATRIX_BK_A.cust", "SET CURRENT SCHEMA = DATRIX_BK_A"]);
+    assert_eq!(db2_restore(to.as_mut(), "DATRIX_BK_A", &file, &Control::default()), Ok(vec![]));
+    let got = db2_data(to.as_mut());
+    for (got, want) in got.iter().zip(&data) {
+        assert_eq!(got, want);
+    }
+    assert_eq!(rows(to.as_mut(), "SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = 'DATRIX_BK_A' AND (tabname IN ('ONLY_HERE', 'OLD') OR tabname LIKE 'DATRIX_PART%')"), Vec::<String>::new());
+    run(to.as_mut(), &["INSERT INTO cust(name, n) VALUES ('next', 1)", "INSERT INTO part VALUES (2, 'y')"]);
+    assert_eq!(rows(to.as_mut(), "SELECT id FROM cust WHERE name = 'next'"), ["5001"], "numbers go on");
+    assert_eq!(rows(to.as_mut(), "SELECT t FROM part WHERE i = 2"), ["fired"]);
+    assert!(to.execute("INSERT INTO cust(name, n) VALUES ('bad', -1)", 1).is_err(), "checks are back");
+    db2_drop(to, true, "DATRIX_BK_A");
+    db2_drop(from, false, "DATRIX_BK_A");
+}
+
+#[test]
+fn db2_refuses_what_it_would_lose() {
+    let Some(mut conn) = db2_connect(false) else { return };
+    let c = conn.as_mut();
+    let d = Dir::new("db2-refuse");
+    let to = d.0.join("b.zip");
+    db2_empty(c, "DATRIX_BK_B");
+    let cases: [(&[&str], &str); 5] = [
+        (&["CREATE MODULE DATRIX_BK_B.m"], "modules"),
+        (&["CREATE TYPE DATRIX_BK_B.dt AS INTEGER WITH COMPARISONS", "CREATE TABLE DATRIX_BK_B.t(i DATRIX_BK_B.dt)"], "type DT"),
+        (&["CREATE TABLE DATRIX_BK_B.t(i INT)", "ALTER TABLE DATRIX_BK_B.t ACTIVATE ROW ACCESS CONTROL"], "rules hide"),
+        (&["CREATE TABLE DATRIX_BK_B.t(v VARCHAR(9))", "INSERT INTO DATRIX_BK_B.t VALUES (CAST(X'00' AS VARCHAR(1)))"], "NUL"),
+        (&["CREATE TABLE DATRIX_BK_B.\"a\"\"b\"(i INT)"], "quote mark"),
+    ];
+    for (make, why) in cases {
+        run(c, make);
+        let e = db2_backup(c, "DATRIX_BK_B", false, &to, &Control::default()).unwrap_err();
+        assert!(e.contains(why), "{e}");
+        assert!(!to.exists() && !d.0.join("b.zip.part").exists());
+        db2_empty(c, "DATRIX_BK_B");
+    }
+    // Another name.
+    run(c, &["CREATE TABLE DATRIX_BK_B.t(i INT)"]);
+    db2_backup(c, "DATRIX_BK_B", false, &to, &Control::default()).unwrap();
+    assert!(db2_restore(c, "DATRIX_BK_X", &to, &Control::default()).unwrap_err().contains("only be restored as DATRIX_BK_B"));
+    db2_drop(conn, false, "DATRIX_BK_B");
+}
+
+#[test]
+fn db2_blocks_changes_and_stops() {
+    let Some(mut conn) = db2_connect(false) else { return };
+    let c = conn.as_mut();
+    let d = Dir::new("db2-block");
+    let to = d.0.join("c.zip");
+    db2_empty(c, "DATRIX_BK_C");
+    run(c, &["CREATE TABLE DATRIX_BK_C.t(i INT, v VARCHAR(200))", "INSERT INTO DATRIX_BK_C.t WITH t(i) AS (VALUES 1 UNION ALL SELECT i + 1 FROM t WHERE i < 100000) SELECT i, REPEAT('x', 200) FROM t"]);
+    // Someone writes to it: changes cannot be blocked, and that is said.
+    let mut other = db2_connect(false).unwrap();
+    run(other.as_mut(), &["BEGIN", "INSERT INTO DATRIX_BK_C.t VALUES (0, '')"]);
+    let e = db2_backup(c, "DATRIX_BK_C", true, &to, &Control::default()).unwrap_err();
+    assert!(e.contains("T is being written to"), "{e}");
+    run(other.as_mut(), &["ROLLBACK"]);
+    // Blocked while it is copied, free afterwards.
+    let ctl = Arc::new(Control::default());
+    let writer = {
+        let ctl = ctl.clone();
+        std::thread::spawn(move || {
+            while ctl.bytes() == 0 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            run(other.as_mut(), &["SET CURRENT LOCK TIMEOUT 0"]);
+            let refused = other.execute("INSERT INTO DATRIX_BK_C.t VALUES (0, '')", 1).is_err();
+            ctl.stop();
+            (refused, other)
+        })
+    };
+    assert_eq!(db2_backup(c, "DATRIX_BK_C", true, &to, &ctl), Err(STOPPED.into()));
+    let (refused, mut other) = writer.join().unwrap();
+    assert!(refused && !to.exists() && !d.0.join("c.zip.part").exists());
+    run(other.as_mut(), &["INSERT INTO DATRIX_BK_C.t VALUES (0, '')"]);
+    // A stopped restore says so.
+    db2_backup(c, "DATRIX_BK_C", true, &to, &Control::default()).unwrap();
+    let ctl = Arc::new(Control::default());
+    let stop = ctl.clone();
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        stop.stop();
+    });
+    assert_eq!(db2_restore(c, "DATRIX_BK_C", &to, &ctl), Err(STOPPED.into()));
+    t.join().unwrap();
+    db2_drop(conn, false, "DATRIX_BK_C");
 }

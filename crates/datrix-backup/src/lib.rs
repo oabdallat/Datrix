@@ -1,10 +1,11 @@
 //! Backup and restore of a whole database through the vendor's own tools (`pg_dump`, `mysqldump`, `mongodump`...).
 //!
 //! Files stay in the vendor's format, so they work without Datrix. SQLite needs no tool: `datrix-sqlite` copies its files.
-//! Of Oracle and Db2 one schema is backed up, over a connection and without a tool: [`oracle`].
+//! Of Oracle and Db2 one schema is backed up, over a connection and without a tool: [`oracle`], [`db2`].
 
 mod archive;
 mod command;
+pub mod db2;
 pub mod oracle;
 mod file;
 mod run;
