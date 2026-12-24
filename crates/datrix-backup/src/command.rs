@@ -8,14 +8,18 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Empties a PostgreSQL database, in the transaction that then restores it. Extensions go first: what belongs to one cannot
-/// be dropped by itself.
-const CLEAR: &str = "DO $$ DECLARE x text; BEGIN \
+/// Goes before what `unpack` writes for PostgreSQL: opens the transaction of the whole restore and empties the database in it.
+/// `unpack` ends that transaction, as its last act. `psql -1` would commit at the end of its input, also when that end is
+/// Datrix being killed. Extensions go first: what belongs to one cannot be dropped by itself. The new `public` gets the owner
+/// and rights it has in a new database. (The BEGIN that `unpack` writes too is only worth a warning: hidden.)
+pub(crate) const CLEAR: &str = "BEGIN; SET LOCAL client_min_messages = error; DO $$ DECLARE x text; BEGIN \
 FOR x IN SELECT extname FROM pg_extension WHERE extnamespace <> 'pg_catalog'::regnamespace LOOP EXECUTE format('DROP EXTENSION IF EXISTS %I CASCADE', x); END LOOP; \
 FOR x IN SELECT evtname FROM pg_event_trigger e WHERE NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_event_trigger'::regclass AND d.objid = e.oid AND d.deptype = 'e') LOOP EXECUTE format('DROP EVENT TRIGGER %I', x); END LOOP; \
 FOR x IN SELECT nspname FROM pg_namespace n WHERE nspname !~ '^pg_' AND nspname <> 'information_schema' AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_namespace'::regclass AND d.objid = n.oid AND d.deptype = 'e') LOOP EXECUTE format('DROP SCHEMA %I CASCADE', x); END LOOP; \
 PERFORM lo_unlink(oid) FROM pg_largeobject_metadata; \
-END $$; CREATE SCHEMA public;";
+CREATE SCHEMA public; GRANT USAGE ON SCHEMA public TO PUBLIC; \
+IF current_setting('server_version_num')::int >= 150000 THEN ALTER SCHEMA public OWNER TO pg_database_owner; ELSE GRANT CREATE ON SCHEMA public TO PUBLIC; END IF; \
+END $$;\n";
 
 /// Where Linux and macOS keep the certificates they trust, for tools that do not look there themselves.
 const CA_FILES: [&str; 3] = ["/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem"];
@@ -86,7 +90,7 @@ pub(crate) fn load(t: &Tools, s: &Server, db: &str) -> Result<Prepared, String> 
     let mut p = connect(t, t.names.load, s, ca_file())?;
     match s.engine {
         Engine::Postgres => {
-            p.cmd.args(["-X", "-q", "-1", "-v", "ON_ERROR_STOP=1", "-c", CLEAR, "-f", "-"]).env("PGDATABASE", db);
+            p.cmd.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-f", "-"]).env("PGDATABASE", db);
         }
         Engine::MySql => {
             // Such a file can hold client commands, and one of those runs programs on this computer.
@@ -95,7 +99,8 @@ pub(crate) fn load(t: &Tools, s: &Server, db: &str) -> Result<Prepared, String> 
                     p.cmd.arg(arg);
                 }
             }
-            p.cmd.arg(format!("--database={db}"));
+            // Without these it changes line ends and drops comments in routines, and obeys commands such as \\u.
+            p.cmd.args(["--binary-mode", "--comments"]).arg(format!("--database={db}"));
         }
         Engine::Mongo => {
             p.cmd.args(["--archive", "--gzip", "--stopOnError", "--nsFrom=$db$.$c$", &format!("--nsTo={}.$c$", mongo_name(db)?)]);
@@ -105,10 +110,20 @@ pub(crate) fn load(t: &Tools, s: &Server, db: &str) -> Result<Prepared, String> 
     Ok(p)
 }
 
-/// PostgreSQL: writes the backup in `file` as SQL to its standard output.
+/// Logs in and changes nothing. For the databases that are dropped before the restore: the tool may be refused where the
+/// driver was not.
+pub(crate) fn probe(t: &Tools, s: &Server) -> Result<Prepared, String> {
+    let mongo = s.engine == Engine::Mongo;
+    let mut p = connect(t, if mongo { t.names.dump } else { t.names.load }, s, ca_file())?;
+    p.cmd.args(if mongo { &["--db=datrix_probe", "--collection=datrix_probe", "--archive"][..] } else { &["-e", "SELECT 1"] });
+    Ok(p)
+}
+
+/// PostgreSQL: writes the backup in `file` as SQL to its standard output. Without `-1` it wraps large objects in a transaction
+/// of their own, whose COMMIT would end ours halfway.
 pub(crate) fn unpack(t: &Tools, file: &Path) -> Command {
     let mut c = t.command("pg_restore");
-    c.args(["--no-owner", "--no-acl", "--no-publications", "--no-subscriptions", "-f", "-"]).arg(file);
+    c.args(["--no-owner", "--no-acl", "--no-publications", "--no-subscriptions", "--no-tablespaces", "-1", "-f", "-"]).arg(file);
     c
 }
 
@@ -307,6 +322,23 @@ mod tests {
         assert!(args(&load(&tools(Engine::MySql, 8, false, "  --system-command    Enable"), s, "d").unwrap()).contains(&"--system-command=OFF".into()));
         assert!(args(&load(&tools(Engine::MySql, 12, true, "  --sandbox   Disallow"), s, "d").unwrap()).contains(&"--sandbox".into()));
         assert!(!args(&load(&tools(Engine::MySql, 5, false, ""), s, "d").unwrap()).iter().any(|a| a.starts_with("--system-command")));
+    }
+
+    #[test]
+    fn a_restore_leaves_the_text_of_routines_alone() {
+        for (t, s) in &every()[1..3] {
+            let a = args(&load(t, s, "d").unwrap());
+            assert!(a.contains(&"--binary-mode".into()) && a.contains(&"--comments".into()), "{a:?}");
+        }
+    }
+
+    #[test]
+    fn a_postgres_restore_does_not_commit_by_itself_or_need_tablespaces() {
+        let (t, s) = &every()[0];
+        assert!(!args(&load(t, s, "d").unwrap()).contains(&"-1".into()));
+        for wanted in ["--no-tablespaces", "-1"] {
+            assert!(unpack(t, Path::new("f")).get_args().any(|a| a == wanted));
+        }
     }
 
     #[test]

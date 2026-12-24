@@ -173,7 +173,7 @@ const PG: &[&str] = &[
     "ALTER TABLE parent ENABLE ROW LEVEL SECURITY",
     "CREATE POLICY pol ON parent USING (id > 0)",
     "COMMENT ON TABLE t IS 'it''s a table'",
-    "SELECT lo_from_bytea(4242, '\\x0102ff')",
+    "DO $$ BEGIN PERFORM lo_from_bytea(4242, '\\x0102ff'); END $$",
 ];
 
 const PG_PRINT: &[&str] = &[
@@ -188,6 +188,7 @@ const PG_PRINT: &[&str] = &[
     "SELECT viewname, definition FROM pg_views WHERE schemaname = 'public'",
     "SELECT typname, typtype FROM pg_type WHERE typname IN ('mood', 'positive', 'pair') ORDER BY 1",
     "SELECT extname FROM pg_extension ORDER BY 1",
+    "SELECT nspowner::regrole::text, nspacl::text FROM pg_namespace WHERE nspname = 'public' AND nspacl IS NOT NULL",
     "SELECT sequencename, last_value FROM pg_sequences ORDER BY 1",
     "SELECT oid, encode(lo_get(oid), 'hex') FROM pg_largeobject_metadata",
     "SELECT t::text FROM t ORDER BY id",
@@ -208,9 +209,19 @@ fn postgres_round_trip() {
     run(server.as_mut(), &["CREATE ROLE datrix_bk_owner"]);
     l.create("datrix_bk_pg", PG);
     run(l.open("datrix_bk_pg").as_mut(), &["ALTER TABLE parent OWNER TO datrix_bk_owner", "GRANT SELECT ON t TO datrix_bk_owner"]);
+    // Nor does the place its owner kept a table in.
+    let place = l.version.major >= 15;
+    if place {
+        let _ = server.execute("DROP TABLESPACE IF EXISTS datrix_bk_space", 1);
+        run(server.as_mut(), &["SET allow_in_place_tablespaces = on", "CREATE TABLESPACE datrix_bk_space LOCATION ''"]);
+        run(l.open("datrix_bk_pg").as_mut(), &["ALTER TABLE part_1 SET TABLESPACE datrix_bk_space"]);
+    }
     let want = print(l.open("datrix_bk_pg").as_mut(), PG_PRINT);
     let file = l.backup("datrix_bk_pg", "a.dump");
     run(server.as_mut(), &["DROP DATABASE datrix_bk_pg", "DROP ROLE datrix_bk_owner"]);
+    if place {
+        run(server.as_mut(), &["DROP TABLESPACE datrix_bk_space"]);
+    }
     let info = datrix_backup::inspect(&file).unwrap();
     assert_eq!((info.major, info.database.as_deref()), (Some(l.version.major), Some("datrix_bk_pg")), "{info:?}");
     assert!(info.made.is_some());
@@ -222,7 +233,7 @@ fn postgres_round_trip() {
     assert!(print(l.open(new).as_mut(), &["SELECT id, n FROM parent WHERE id = 3"])[0].contains('C'), "the identity goes on and the trigger works");
 
     // Over a copy that has everything already, and more.
-    run(l.open(new).as_mut(), &["CREATE TABLE only_old(a int)", "CREATE SCHEMA old_too", "SELECT lo_from_bytea(77, 'x')"]);
+    run(l.open(new).as_mut(), &["CREATE TABLE only_old(a int)", "CREATE SCHEMA old_too", "DO $$ BEGIN PERFORM lo_from_bytea(77, 'x'); END $$"]);
     assert!(matches!(l.holds(new), Holds::Objects(n) if n > 10));
     l.restore(new, &file, &Control::default()).unwrap();
     same(&want, &print(l.open(new).as_mut(), PG_PRINT));
@@ -239,7 +250,7 @@ fn postgres_failure_and_stop_keep_the_old_copy() {
     let mut server = l.open("");
     let _ = server.execute("DROP ROLE IF EXISTS datrix_bk_gone", 1);
     run(server.as_mut(), &["CREATE ROLE datrix_bk_gone"]);
-    l.create("datrix_bk_fail", &["CREATE TABLE big AS SELECT i, md5(i::text) AS t FROM generate_series(1, 400000) i"]);
+    l.create("datrix_bk_fail", &["CREATE TABLE big AS SELECT i, md5(i::text) AS t FROM generate_series(1, 400000) i", "DO $$ BEGIN PERFORM lo_from_bytea(4242, 'x'); END $$"]);
     l.stop_a_backup("datrix_bk_fail");
     let good = l.backup("datrix_bk_fail", "good");
     run(l.open("datrix_bk_fail").as_mut(), &["ALTER TABLE big ENABLE ROW LEVEL SECURITY", "CREATE POLICY p ON big TO datrix_bk_gone"]);
@@ -274,7 +285,7 @@ const MY: &[&str] = &[
     "CREATE TABLE old_engine(a INT) ENGINE = MyISAM",
     "CREATE DEFINER = 'datrix_bk_gone'@'%' VIEW v AS SELECT id, t FROM t",
     "CREATE DEFINER = 'datrix_bk_gone'@'%' TRIGGER up BEFORE INSERT ON parent FOR EACH ROW SET NEW.n = upper(NEW.n)",
-    "CREATE DEFINER = 'datrix_bk_gone'@'%' PROCEDURE pr(IN a INT) BEGIN SELECT a; SELECT 'two'; END",
+    "CREATE DEFINER = 'datrix_bk_gone'@'%' PROCEDURE pr(IN a INT) BEGIN\n-- a note\n/* another */ SELECT a; SELECT 'two\r\nlines\nCREATE DEFINER=`a`@`b` x'; END",
     "CREATE DEFINER = 'datrix_bk_gone'@'%' FUNCTION twice(i INT) RETURNS INT DETERMINISTIC RETURN i * 2",
     "CREATE DEFINER = 'datrix_bk_gone'@'%' EVENT ev ON SCHEDULE EVERY 1 YEAR DISABLE DO DELETE FROM old_engine",
 ];
@@ -284,7 +295,7 @@ const MY_PRINT: &[&str] = &[
     "SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, GENERATION_EXPRESSION, CHARACTER_SET_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY 1, ORDINAL_POSITION",
     "SELECT TABLE_NAME, INDEX_NAME, SEQ_IN_INDEX, COLUMN_NAME, SUB_PART FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() ORDER BY 1, 2, 3",
     "SELECT CONSTRAINT_NAME, TABLE_NAME, REFERENCED_TABLE_NAME, DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS WHERE CONSTRAINT_SCHEMA = DATABASE()",
-    "SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY 1",
+    "SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION, HEX(ROUTINE_DEFINITION) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE() ORDER BY 1",
     "SELECT TRIGGER_NAME, ACTION_STATEMENT FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()",
     "SELECT EVENT_NAME, EVENT_DEFINITION, INTERVAL_VALUE, STATUS FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE()",
     "SELECT PARTITION_NAME, PARTITION_DESCRIPTION FROM information_schema.PARTITIONS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'part' ORDER BY 1",
@@ -336,6 +347,61 @@ fn mysql_round_trip() {
     assert_eq!(l.holds(dash), Holds::Empty);
     l.restore(dash, &file, &Control::default()).unwrap();
     same(&want, &print(l.open(dash).as_mut(), MY_PRINT));
+}
+
+/// The end of Datrix itself, halfway: psql sees its input end, as at the end of a good restore.
+#[test]
+fn postgres_keeps_the_old_copy_when_datrix_is_killed() {
+    const CHILD: &str = "DATRIX_BK_CHILD";
+    let child = std::env::var(CHILD).ok();
+    let Some(l) = Live::new(Product::Postgres, "kill", if child.is_some() { &[] } else { &["datrix_bk_kill", "datrix_bk_kept"] }) else { return };
+    if let Some(file) = child {
+        let _ = l.restore("datrix_bk_kept", std::path::Path::new(&file), &Control::default());
+        return;
+    }
+    l.create("datrix_bk_kill", &["CREATE TABLE big AS SELECT i, repeat(md5(i::text), 8) AS t FROM generate_series(1, 1500000) i", "DO $$ BEGIN PERFORM lo_from_bytea(4242, 'x'); END $$"]);
+    let file = l.backup("datrix_bk_kill", "f");
+    l.create("datrix_bk_kept", &["CREATE TABLE old(a int)"]);
+    let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut c = c.args(["--exact", "postgres_keeps_the_old_copy_when_datrix_is_killed"]).env(CHILD, &file).spawn().unwrap();
+    let mut server = l.open("");
+    let busy = |s: &mut dyn Connection, what: &str| !s.execute(&format!("SELECT 1 FROM pg_stat_activity WHERE datname = 'datrix_bk_kept' AND application_name = 'psql' AND query LIKE '{what}%'"), 1).unwrap().rows.is_empty();
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !busy(server.as_mut(), "COPY") {
+        assert!(std::time::Instant::now() < end && c.try_wait().unwrap().is_none(), "the restore was not seen at work");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    c.kill().unwrap();
+    c.wait().unwrap();
+    let _ = std::fs::remove_dir_all(l.dir.with_file_name(format!("datrix-live-postgres-kill-{}", c.id())));
+    while busy(server.as_mut(), "") {
+        assert!(std::time::Instant::now() < end, "psql did not end");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(l.holds("datrix_bk_kept"), Holds::Objects(1));
+    run(l.open("datrix_bk_kept").as_mut(), &["SELECT a FROM old"]);
+}
+
+#[test]
+fn mysql_limits_are_known() {
+    let Some(mut l) = Live::new(Product::MySql, "limits", &["datrix_bk_limits"]) else { return };
+    let mut server = l.open("");
+    let float = ["CREATE TABLE t(a INT, f FLOAT, d DOUBLE)", "CREATE PROCEDURE p() SELECT 1", "CREATE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1"];
+    l.create("datrix_bk_limits", &float);
+    assert_eq!(backup_target::float_columns(server.as_mut(), "datrix_bk_limits").unwrap(), ["t.f"]);
+    assert!(backup_target::hidden(server.as_mut(), "datrix_bk_limits").unwrap().is_empty());
+    let grant = |what: &str| format!("GRANT {what} ON `datrix\\_bk\\_limits`.* TO 'datrix_bk_ro'@'%'");
+    run(server.as_mut(), &["DROP USER IF EXISTS 'datrix_bk_ro'@'%'", "CREATE USER 'datrix_bk_ro'@'%' IDENTIFIED BY 'x'", "GRANT PROCESS ON *.* TO 'datrix_bk_ro'@'%'", &grant("SELECT, SHOW VIEW, LOCK TABLES, EVENT")]);
+    let admin = l.cfg.clone();
+    l.cfg.options.extend([("user".to_string(), "datrix_bk_ro".to_string()), ("password".to_string(), "x".to_string())]);
+    assert_eq!(backup_target::hidden(l.open("datrix_bk_limits").as_mut(), "datrix_bk_limits").unwrap(), ["triggers", "routines"]);
+    // It sees that there is a routine, and not what is in it: the tool says so itself.
+    run(server.as_mut(), &[&grant("TRIGGER, EXECUTE")]);
+    assert!(backup_target::hidden(l.open("datrix_bk_limits").as_mut(), "datrix_bk_limits").unwrap().is_empty());
+    let r = backup(&l.server(), l.version, "datrix_bk_limits", &l.dir.join("f"), &Control::default());
+    l.cfg = admin;
+    run(server.as_mut(), &["DROP USER 'datrix_bk_ro'@'%'"]);
+    assert!(r.is_err(), "a routine was left out in silence");
 }
 
 #[test]
@@ -423,6 +489,8 @@ fn mongo_round_trip() {
     assert_eq!(l.holds("datrix_bk_mo"), Holds::Missing, "nothing went to the name in the file");
     run(l.open(new).as_mut(), &[r#"{"insert": "only_old", "documents": [{"a": 1}]}"#, r#"{"insert": "c.d", "documents": [{"_id": 99}]}"#]);
     assert_eq!(l.holds(new), Holds::Objects(7));
+    let e = backup(&l.server(), l.version, "datrix_bk_mo", &l.dir.join("none"), &Control::default()).unwrap_err();
+    assert!(e.contains("no collections") && !l.dir.join("none").exists(), "a database that is not there: {e}");
     l.restore(new, &file, &Control::default()).unwrap();
     same(&want, &print(l.open(new).as_mut(), &queries));
     same(&collections, &shape(new));

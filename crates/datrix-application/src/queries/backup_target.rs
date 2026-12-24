@@ -130,6 +130,38 @@ pub fn not_transactional(c: &mut dyn Connection, db: &str) -> Result<Vec<String>
     Ok(c.execute(&sql, 10_000)?.rows.into_iter().filter_map(|r| r.into_iter().next()).map(|v| v.to_string()).collect())
 }
 
+/// MySQL: FLOAT columns, whose values the dump tools write with six digits.
+pub fn float_columns(c: &mut dyn Connection, db: &str) -> Result<Vec<String>> {
+    let sql = format!(
+        "SELECT CONCAT(c.TABLE_NAME, '.', c.COLUMN_NAME) FROM information_schema.COLUMNS c JOIN information_schema.TABLES t ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
+         WHERE c.TABLE_SCHEMA = {} AND c.DATA_TYPE = 'float' AND t.TABLE_TYPE = 'BASE TABLE' ORDER BY 1",
+        Dialect::MySql.quote_str(db)
+    );
+    Ok(c.execute(&sql, 10_000)?.rows.into_iter().filter_map(|r| r.into_iter().next()).map(|v| v.to_string()).collect())
+}
+
+/// MySQL: what this account may not even be able to see in `db`, so that a backup leaves it out without an error. Rights that
+/// come from a role are not known here.
+pub fn hidden(c: &mut dyn Connection, db: &str) -> Result<Vec<&'static str>> {
+    // 'user'@'host'; the user's name may hold an @.
+    let me = "CONCAT(QUOTE(LEFT(CURRENT_USER(), CHAR_LENGTH(CURRENT_USER()) - CHAR_LENGTH(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)) - 1)), '@', QUOTE(SUBSTRING_INDEX(CURRENT_USER(), '@', -1)))";
+    let sql = format!(
+        "SELECT CONCAT('all ', PRIVILEGE_TYPE) FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = {me} \
+         UNION ALL SELECT CONCAT('db ', PRIVILEGE_TYPE) FROM information_schema.SCHEMA_PRIVILEGES WHERE GRANTEE = {me} AND {} LIKE TABLE_SCHEMA",
+        Dialect::MySql.quote_str(db)
+    );
+    let has: Vec<String> = c.execute(&sql, 10_000)?.rows.into_iter().filter_map(|r| r.into_iter().next()).map(|v| v.to_string()).collect();
+    let any = |list: &[&str]| list.iter().any(|p| has.iter().any(|h| h == p || h.split_once(' ').is_some_and(|(_, h)| h == *p)));
+    let mut out = vec![];
+    if !any(&["TRIGGER"]) {
+        out.push("triggers");
+    }
+    if !any(&["all SELECT", "SHOW_ROUTINE", "SHOW CREATE ROUTINE", "EXECUTE", "CREATE ROUTINE", "ALTER ROUTINE"]) {
+        out.push("routines");
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -175,6 +207,15 @@ pub(crate) mod tests {
         assert_eq!(v(Product::MySql, vec![vec![text("5.5.5-10.6.18-MariaDB")]]), (10, true), "the prefix old replicas need");
         assert_eq!(v(Product::Mongo, vec![vec![text("ok"), Value::Float(1.0)], vec![text("version"), text("8.3.18")]]), (8, false));
         assert!(version(&mut Fake::new(vec![vec![]]), Product::Postgres).is_err());
+    }
+
+    #[test]
+    fn a_limited_mysql_account_is_noticed() {
+        let ask = |list: &[&str]| hidden(&mut Fake::new(vec![list.iter().map(|p| vec![text(p)]).collect()]), "shop").unwrap();
+        assert_eq!(ask(&["db SELECT", "db SHOW VIEW", "all PROCESS"]), ["triggers", "routines"]);
+        assert_eq!(ask(&["db SELECT", "db TRIGGER"]), ["routines"]);
+        assert!(ask(&["all SELECT", "db TRIGGER"]).is_empty() && ask(&["all TRIGGER", "all SHOW_ROUTINE"]).is_empty());
+        assert!(ask(&["db TRIGGER", "db EXECUTE"]).is_empty(), "then the tool itself fails if it cannot read one");
     }
 
     #[test]

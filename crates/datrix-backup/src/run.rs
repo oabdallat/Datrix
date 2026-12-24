@@ -118,16 +118,34 @@ enum Broken {
     Write(String),
 }
 
+/// The rest of `from` without the line `unknown`, if that is in the header of what pg_restore writes.
+fn without_setting(from: impl Read, unknown: &str) -> std::io::Result<impl Read> {
+    let mut from = BufReader::new(from);
+    let mut header = vec![];
+    for _ in 0..100 {
+        let start = header.len();
+        let n = from.read_until(b'\n', &mut header)?;
+        if header[start..].trim_ascii_end() == unknown.as_bytes() {
+            header.truncate(start);
+            break;
+        }
+        if n == 0 || header[start..].starts_with(b"SELECT pg_catalog.set_config") {
+            break;
+        }
+    }
+    Ok(std::io::Cursor::new(header).chain(from))
+}
+
 /// Copies to the end, counting. With `definers`, line by line without the accounts in definitions.
 fn copy(from: &mut dyn Read, to: &mut dyn Write, definers: bool, ctl: &Control) -> Result<(), Broken> {
     let mut from = BufReader::with_capacity(256 * 1024, from);
     let mut to = std::io::BufWriter::with_capacity(256 * 1024, to);
-    let mut line = vec![];
+    let (mut line, mut definers) = (vec![], definers.then(file::Definers::default));
     loop {
         line.clear();
-        let n = if definers {
+        let n = if let Some(d) = &mut definers {
             from.read_until(b'\n', &mut line).map_err(|e| Broken::Read(e.to_string()))?;
-            to.write_all(&file::strip_definer(&line)).map_err(|e| Broken::Write(e.to_string()))?;
+            to.write_all(&d.line(&line)).map_err(|e| Broken::Write(e.to_string()))?;
             line.len()
         } else {
             let block = from.fill_buf().map_err(|e| Broken::Read(e.to_string()))?;
@@ -170,24 +188,31 @@ fn save(mut cmd: Command, target: &Path, definers: bool, ctl: &Control, check: &
 
 enum Source {
     File(std::fs::File),
-    Tool(Command),
+    /// ...and a line of its header that the server does not know.
+    Tool(Box<Command>, Option<&'static str>),
 }
 
-/// Feeds `source` to `loader`. The loader sees a normal end of its input only after the source has ended well: psql commits
-/// at that end, whatever came before it.
-fn pipe(source: Source, mut loader: Command, ctl: &Control) -> Result<(), String> {
+/// Feeds `first` and then `source` to `loader`, which sees a normal end of its input only after the source has ended well.
+fn pipe(source: Source, mut loader: Command, first: &str, ctl: &Control) -> Result<(), String> {
     loader.stdin(Stdio::piped()).stdout(Stdio::null());
     // Declared first, so dropped last: however this function ends early, the loader is killed before its input closes.
     let mut input;
     let loader = Running::start(loader, ctl)?;
     input = lock(&loader.child).stdin.take().ok_or("no input")?;
+    if let Err(e) = input.write_all(first.as_bytes()) {
+        return Err(if ctl.stopped() { STOPPED.into() } else { loader.finish().err().unwrap_or(e.to_string()) });
+    }
     let (tool, copied) = match source {
         Source::File(mut f) => (None, copy(&mut f, &mut input, false, ctl)),
-        Source::Tool(mut cmd) => {
+        Source::Tool(mut cmd, unknown) => {
             cmd.stdin(Stdio::null()).stdout(Stdio::piped());
-            let tool = Running::start(cmd, ctl)?;
+            let tool = Running::start(*cmd, ctl)?;
             let mut out = lock(&tool.child).stdout.take().ok_or("no output")?;
-            let copied = copy(&mut out, &mut input, false, ctl);
+            let copied = if let Some(u) = unknown {
+                without_setting(out, u).map_err(|e| Broken::Read(e.to_string())).and_then(|mut rest| copy(&mut rest, &mut input, false, ctl))
+            } else {
+                copy(&mut out, &mut input, false, ctl)
+            };
             (Some(tool), copied)
         }
     };
@@ -220,23 +245,28 @@ pub fn backup(s: &Server, v: Version, db: &str, to: &Path, ctl: &Control) -> Res
 /// and the file has been found whole. (PostgreSQL is emptied in the transaction that restores it.)
 pub fn restore(s: &Server, v: Version, db: &str, from: &Path, ctl: &Control, prepare: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
     let t = tools::find(s.engine, v)?;
-    restore_with(&t, s, db, from, ctl, prepare)
+    restore_with(&t, s, v.major, db, from, ctl, prepare)
 }
 
-fn restore_with(t: &Tools, s: &Server, db: &str, from: &Path, ctl: &Control, prepare: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
+fn restore_with(t: &Tools, s: &Server, server: u32, db: &str, from: &Path, ctl: &Control, prepare: &mut dyn FnMut() -> Result<(), String>) -> Result<(), String> {
     file::inspect(from)?.fits(s.engine, t.mariadb)?;
     file::check(from, s.engine, t, &|| ctl.stopped())?;
     let Prepared { cmd, secret: _secret } = command::load(t, s, db)?;
-    let source = if s.engine == Engine::Postgres {
-        Source::Tool(command::unpack(t, from))
+    let (source, first) = if s.engine == Engine::Postgres {
+        // Newer tools write it whatever the server is.
+        let unknown = (server < 17).then_some("SET transaction_timeout = 0;");
+        (Source::Tool(command::unpack(t, from).into(), unknown), command::CLEAR)
     } else {
-        Source::File(std::fs::File::open(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?)
+        let Prepared { cmd: mut probe, secret: _secret } = command::probe(t, s)?;
+        probe.stdin(Stdio::null()).stdout(Stdio::null());
+        Running::start(probe, ctl)?.finish()?;
+        (Source::File(std::fs::File::open(from).map_err(|e| format!("cannot read {}: {e}", from.display()))?), "")
     };
     if ctl.stopped() {
         return Err(STOPPED.into());
     }
     prepare()?;
-    pipe(source, cmd, ctl)
+    pipe(source, cmd, first, ctl)
 }
 
 #[cfg(all(test, unix))]
@@ -278,7 +308,7 @@ mod tests {
     fn what_the_source_writes_reaches_the_loader() {
         let d = Dir::new("ok");
         let ctl = Control::default();
-        pipe(Source::Tool(sh("echo one; echo two", &d)), sh(LOADER, &d), &ctl).unwrap();
+        pipe(Source::Tool(sh("echo one; echo two", &d).into(), None), sh(LOADER, &d), "", &ctl).unwrap();
         assert_eq!(std::fs::read_to_string(d.0.join("got")).unwrap(), "one\ntwo\n");
         assert!(d.has("committed") && ctl.bytes() == 8);
     }
@@ -286,7 +316,7 @@ mod tests {
     #[test]
     fn a_source_that_dies_never_ends_the_loader_normally() {
         let d = Dir::new("dies");
-        let e = pipe(Source::Tool(sh("echo half; echo broken >&2; exit 1", &d)), sh(LOADER, &d), &Control::default()).unwrap_err();
+        let e = pipe(Source::Tool(sh("echo half; echo broken >&2; exit 1", &d).into(), None), sh(LOADER, &d), "", &Control::default()).unwrap_err();
         assert!(e.contains("broken"), "{e}");
         std::thread::sleep(Duration::from_millis(200));
         assert!(!d.has("committed"), "the loader took half a backup for a whole one");
@@ -296,7 +326,7 @@ mod tests {
     fn a_loader_that_fails_early_ends_the_source_and_says_why() {
         let d = Dir::new("early");
         let start = Instant::now();
-        let e = pipe(Source::Tool(sh("exec yes", &d)), sh("head -c 10 >/dev/null; echo 'ERROR: no such role' >&2; exit 3", &d), &Control::default()).unwrap_err();
+        let e = pipe(Source::Tool(sh("exec yes", &d).into(), None), sh("head -c 10 >/dev/null; echo 'ERROR: no such role' >&2; exit 3", &d), "", &Control::default()).unwrap_err();
         assert!(e.contains("no such role"), "{e}");
         assert!(start.elapsed() < Duration::from_secs(5));
     }
@@ -316,7 +346,7 @@ mod tests {
             let ctl = Arc::new(Control::default());
             stop_soon(&ctl);
             let start = Instant::now();
-            assert_eq!(pipe(Source::Tool(sh(source, &d)), sh(LOADER, &d), &ctl).unwrap_err(), STOPPED);
+            assert_eq!(pipe(Source::Tool(sh(source, &d).into(), None), sh(LOADER, &d), "", &ctl).unwrap_err(), STOPPED);
             assert!(start.elapsed() < Duration::from_secs(2));
             std::thread::sleep(Duration::from_millis(200));
             assert!(!d.has("committed"));
@@ -325,7 +355,7 @@ mod tests {
         let d = Dir::new("stopped");
         let ctl = Control::default();
         ctl.stop();
-        assert_eq!(pipe(Source::Tool(sh("exec sleep 60", &d)), sh(LOADER, &d), &ctl).unwrap_err(), STOPPED);
+        assert_eq!(pipe(Source::Tool(sh("exec sleep 60", &d).into(), None), sh(LOADER, &d), "", &ctl).unwrap_err(), STOPPED);
     }
 
     #[test]
@@ -379,6 +409,7 @@ mod tests {
         let s = Server::new(&cfg("mysql", &[("tls", "off")])).unwrap();
         let t = Tools { dir: d.0.clone(), names: names(Engine::MySql)[1], major: 8, mariadb: false, client_help: String::new() };
         let mysql = "-- MySQL dump 10.13\n-- Server version\t8.4.13\n-- Dump completed on 2026-12-24 10:37:40\n";
+        std::os::unix::fs::symlink("/bin/true", d.0.join("mysql")).unwrap();
         for (text, why) in [
             (mysql.replace("-- Dump completed", "-- Dump"), "incomplete"),
             (mysql.replace("MySQL dump", "MariaDB dump"), "MariaDB"),
@@ -387,7 +418,7 @@ mod tests {
             let f = d.0.join("f");
             std::fs::write(&f, text).unwrap();
             let mut touched = false;
-            let e = restore_with(&t, &s, "d", &f, &Control::default(), &mut || {
+            let e = restore_with(&t, &s, 8, "d", &f, &Control::default(), &mut || {
                 touched = true;
                 Ok(())
             })
@@ -395,7 +426,24 @@ mod tests {
             assert!(e.contains(why) && !touched, "{e}");
         }
         std::fs::write(d.0.join("f"), mysql).unwrap();
-        let e = restore_with(&t, &s, "d", &d.0.join("f"), &Control::default(), &mut || Err("it has changed".into())).unwrap_err();
+        let e = restore_with(&t, &s, 8, "d", &d.0.join("f"), &Control::default(), &mut || Err("it has changed".into())).unwrap_err();
         assert_eq!(e, "it has changed", "a failed preparation ends it");
+        // A tool that cannot log in, where the driver could.
+        std::fs::remove_file(d.0.join("mysql")).unwrap();
+        std::os::unix::fs::symlink("/bin/false", d.0.join("mysql")).unwrap();
+        let mut touched = false;
+        let r = restore_with(&t, &s, 8, "d", &d.0.join("f"), &Control::default(), &mut || {
+            touched = true;
+            Ok(())
+        });
+        assert!(r.is_err() && !touched, "the target was dropped for a restore that could not start");
+    }
+
+    #[test]
+    fn a_setting_the_server_does_not_know_is_left_out_of_the_header_only() {
+        let d = Dir::new("header");
+        let source = "printf 'SET a = 0;\\nSET transaction_timeout = 0;\\nSET b = 0;\\nSET transaction_timeout = 0;\\n'";
+        pipe(Source::Tool(sh(source, &d).into(), Some("SET transaction_timeout = 0;")), sh("cat > got", &d), "BEGIN;\n", &Control::default()).unwrap();
+        assert_eq!(std::fs::read_to_string(d.0.join("got")).unwrap(), "BEGIN;\nSET a = 0;\nSET b = 0;\nSET transaction_timeout = 0;\n");
     }
 }

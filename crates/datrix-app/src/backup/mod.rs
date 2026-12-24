@@ -267,8 +267,15 @@ impl App {
         let after = job.target.map_or_else(Task::none, |(conn, db)| self.show_restored(&conn, &db));
         let e = match r {
             Ok(done) => {
-                self.status = done;
-                return after;
+                let (done, limits) = done.split_once("\n\n").unwrap_or((&done, ""));
+                self.status = done.to_string();
+                if limits.is_empty() {
+                    return after;
+                }
+                let title = "The backup has limits".to_string();
+                // (In place of a menu or dialog of the user's: this one must be seen.)
+                let ask = self.open_confirm(Confirm { title, icon: (Ico::Alert, Tone::Warn), text: format!("{done}\n\n{limits}"), ok: "OK", danger: false, then: Msg::Noop, refocus: false });
+                return Task::batch([after, ask]);
             }
             Err(e) => e,
         };

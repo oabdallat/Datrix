@@ -45,6 +45,11 @@ fn copy(from: &Connection, to: &mut Connection, step: Step) -> Result<()> {
     }
 }
 
+fn check(c: &Connection) -> std::result::Result<(), String> {
+    let verdict: String = c.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).map_err(|e| e.to_string())?;
+    if verdict == "ok" { Ok(()) } else { Err(verdict) }
+}
+
 fn same_file(a: &Path, b: &Path) -> Result<()> {
     match (a.canonicalize(), b.canonicalize()) {
         (Ok(a), Ok(b)) if a == b => Err(q("the backup and the database are the same file")),
@@ -62,6 +67,7 @@ pub fn backup(db: &Path, to: &Path, step: Step) -> Result<()> {
     let _ = std::fs::remove_file(part); // from a copy that was cut off
     let done = Connection::open(part).map_err(|e| q(format!("cannot write {}: {e}", part.display()))).and_then(|mut c| {
         copy(&from, &mut c, step)?;
+        check(&c).map_err(|e| q(format!("the database is damaged, so no backup was made: {e}")))?;
         c.close().map_err(|(_, e)| q(e))
     });
     let done = done.and_then(|_| std::fs::rename(part, to).map_err(|e| q(format!("cannot finish {}: {e}", to.display()))));
@@ -75,10 +81,7 @@ pub fn backup(db: &Path, to: &Path, step: Step) -> Result<()> {
 pub fn restore(from: &Path, db: &Path, step: Step) -> Result<()> {
     same_file(from, db)?;
     let source = open_source(from)?;
-    let verdict: String = source.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap_or_else(|e| e.to_string());
-    if verdict != "ok" {
-        return Err(q(format!("the backup file is damaged: {verdict}")));
-    }
+    check(&source).map_err(|e| q(format!("the backup file is damaged: {e}")))?;
     let is_new = !db.exists();
     let done = Connection::open(db).map_err(|e| q(format!("cannot open {}: {e}", db.display()))).and_then(|mut c| copy(&source, &mut c, step));
     if done.is_err() && is_new {
@@ -189,6 +192,10 @@ mod tests {
         let n = bytes.len();
         bytes[n / 2..n / 2 + 20_000].fill(0xAB);
         std::fs::write(&from, bytes).unwrap();
+        // Nor is a backup of it taken for a good one.
+        let last_good = d.db("last.backup", 7);
+        assert!(backup(&from, &last_good, &mut |_| true).unwrap_err().to_string().contains("damaged"));
+        assert_eq!(rows(&last_good), 7);
         let e = restore(&from, &target, &mut |_| true).unwrap_err().to_string();
         assert!(e.contains("damaged"), "{e}");
         assert_eq!(rows(&target), 3);

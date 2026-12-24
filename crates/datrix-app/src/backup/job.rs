@@ -88,6 +88,25 @@ fn file_name(p: &Path) -> String {
     p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned()
 }
 
+/// What a MySQL backup of `db` will not hold as it is. After an empty line: that part of a result gets a dialog.
+fn mysql_limits(c: &mut dyn Connection, db: &str) -> datrix_application::Result<String> {
+    let names = |v: Vec<String>| format!("{}{}", v[..v.len().min(5)].join(", "), if v.len() > 5 { format!(" and {} more", v.len() - 5) } else { String::new() });
+    let mut out = String::new();
+    let hidden = backup_target::hidden(c, db)?;
+    if !hidden.is_empty() {
+        out += &format!("\n\nIt may lack {}: this account seems to have no right to see them, and the tool leaves them out without a word.", hidden.join(" and "));
+    }
+    let floats = backup_target::float_columns(c, db)?;
+    if !floats.is_empty() {
+        out += &format!("\n\nValues in FLOAT columns are rounded to six digits, as the tool writes them so: {}.", names(floats));
+    }
+    let odd = backup_target::not_transactional(c, db)?;
+    if !odd.is_empty() {
+        out += &format!("\n\nTables that are not InnoDB are not from the same moment as the rest: {}.", names(odd));
+    }
+    Ok(out)
+}
+
 /// `full` names the database `db`.
 pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, to: &Path, ctl: &Control) -> Result<String, String> {
     let mut note = String::new();
@@ -96,11 +115,7 @@ pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, to: &Path
         let (mut c, cfg, _hold) = open_fresh(reg, full)?;
         let v = version(c.as_mut(), p)?;
         if p == Product::MySql {
-            let odd = backup_target::not_transactional(c.as_mut(), db).map_err(|e| e.to_string())?;
-            if !odd.is_empty() {
-                let more = if odd.len() > 5 { format!(" and {} more", odd.len() - 5) } else { String::new() };
-                note = format!(" \u{b7} not from the same moment as the rest, as they are not InnoDB: {}{more}", odd[..odd.len().min(5)].join(", "));
-            }
+            note = mysql_limits(c.as_mut(), db).map_err(|e| e.to_string())?;
         }
         if p == Product::Mongo {
             note = " \u{b7} what was written meanwhile may be in it only in part".into();

@@ -50,6 +50,13 @@ The files are the tools' own formats, so they also work without Datrix. Accounts
 A restore into PostgreSQL or SQLite that fails leaves the old data as it was; into MySQL, MariaDB or MongoDB it leaves the
 database incomplete.
 
+What the tools do not copy exactly:
+
+- MySQL and MariaDB: values in `FLOAT` columns are rounded to six digits (`DOUBLE` is exact), and triggers or routines the
+  account has no right to see are left out. Datrix says so after such a backup.
+- PostgreSQL: settings made with `ALTER DATABASE ... SET`, publications and subscriptions are left out, and tables go to the
+  default tablespace.
+
 ## Test
 
 ```sh

@@ -71,7 +71,7 @@ Back up asks where to save (`shop-2026-12-24.dump`) and starts. Restore asks for
 
 | | Backup | Restore | If a replace fails |
 |---|---|---|---|
-| PostgreSQL | `pg_dump -Fc --no-owner --no-acl` | `pg_restore -f -` into `psql -1` | Old copy is untouched |
+| PostgreSQL | `pg_dump -Fc --no-owner --no-acl` | `pg_restore -1 -f -` into `psql` | Old copy is untouched |
 | MySQL/MariaDB | the server family's dump tool, one transaction, with routines, events and triggers | the family's client | Target is incomplete; the dialog says so beforehand |
 | MongoDB | `mongodump --archive --gzip --db` | `mongorestore --stopOnError`, renamed with `--nsFrom/--nsTo` | As MySQL |
 | SQLite | SQLite's online backup (built in) | the same, into the target file | Old copy is untouched |
@@ -84,10 +84,14 @@ nothing changed.
 MySQL 8.4 but writes values for generated columns, which MySQL refuses on restore. So `--version` is read, not the file
 name, and a file of the other family is refused. `DEFINER=` accounts are removed from the backup only where a line *starts*
 as a definition (`CREATE DEFINER=`, `/*!50013 DEFINER=`, `/*!50003 CREATE*/ /*!50017 DEFINER=`): row lines can contain
-the same text. Tables that are not InnoDB are not covered by the one transaction; the result names them.
+the same text. Tables that are not InnoDB are not covered by the one transaction; the result names them. It also names `FLOAT` columns,
+which the tools round to six digits, and says when the account may not see triggers or routines.
 
 **MongoDB.** One database cannot be dumped at a single point in time while it is written to; the backup's result says so.
 A replace drops the target database first.
+
+**PostgreSQL.** `pg_restore` writes the final `COMMIT`, and only when it got to the end. `psql -1` was the first choice and is
+wrong: it commits when its input ends, also when Datrix was killed, and `pg_restore` without `-1` commits after large objects.
 
 **SQLite.** Restore is through SQLite's locks, so another program with the file open is safe. `PRAGMA quick_check` runs on
 the backup first.

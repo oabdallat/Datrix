@@ -115,11 +115,15 @@ fn check_mysql(path: &Path, stop: &dyn Fn() -> bool) -> Result<(), String> {
         if r.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 {
             return Ok(());
         }
-        if let Some(d) = line.strip_prefix(b"DELIMITER ") {
-            in_routine = d.trim_ascii() != b";";
+        let mut words = line.split(u8::is_ascii_whitespace).filter(|w| !w.is_empty()).map(<[u8]>::to_ascii_uppercase);
+        let (first, second) = (words.next().unwrap_or_default(), words.next().unwrap_or_default());
+        if first == b"DELIMITER" {
+            in_routine = second != b";";
         }
         // The client would leave the database the user chose. (In rows, line breaks are escaped: none starts like this.)
-        if !in_routine && [&b"USE "[..], b"CREATE DATABASE", b"/*!40000 DROP DATABASE", b"DROP DATABASE"].iter().any(|w| line.starts_with(w)) {
+        let database = second.starts_with(b"DATABASE") || second.starts_with(b"SCHEMA");
+        let names_one = matches!(&first[..], b"USE" | b"\\U") || first.starts_with(b"USE`") || (matches!(&first[..], b"CREATE" | b"DROP") && database) || line.starts_with(b"/*!40000 DROP DATABASE");
+        if !in_routine && names_one {
             return Err("This backup names its own database (it was made with --databases or --all-databases), so it could overwrite another one than you chose. Restore it with the mysql client.".into());
         }
     }
@@ -129,6 +133,9 @@ fn check_mongo(path: &Path, stop: &dyn Fn() -> bool) -> Result<(), String> {
     let damaged = |e: String| format!("The backup file is damaged or incomplete: {e}");
     let mut r = BufReader::new(flate2::read::MultiGzDecoder::new(open(path)?));
     let a = Archive::read(&mut r).map_err(damaged)?;
+    if a.databases.is_empty() {
+        return Err("There are no collections in this backup: its database was empty or does not exist".into());
+    }
     if a.databases.len() > 1 {
         return Err(format!("This backup holds {} databases ({}), and Datrix restores one at a time. Restore it with mongorestore.", a.databases.len(), a.databases.into_iter().collect::<Vec<_>>().join(", ")));
     }
@@ -205,9 +212,30 @@ fn text_field(doc: &[u8], key: &str) -> Option<String> {
     }
 }
 
+/// Follows a MySQL backup line by line, as only the first line of a routine is its definition: the text after it is the user's.
+#[derive(Default)]
+pub(crate) struct Definers {
+    /// Empty for the usual `;`.
+    delimiter: Vec<u8>,
+    inside: bool,
+}
+
+impl Definers {
+    pub(crate) fn line<'a>(&mut self, line: &'a [u8]) -> Cow<'a, [u8]> {
+        if let Some(d) = line.strip_prefix(b"DELIMITER ") {
+            self.delimiter = Some(d.trim_ascii()).filter(|d| *d != b";").unwrap_or_default().to_vec();
+            self.inside = false;
+            return line.into();
+        }
+        let out = if self.inside { line.into() } else { strip_definer(line) };
+        self.inside = !self.delimiter.is_empty() && !line.trim_ascii_end().ends_with(&self.delimiter);
+        out
+    }
+}
+
 /// A line of a MySQL backup without the account that defined the object: the target may not have it. Only on lines that
 /// begin a definition, as rows can hold the same text.
-pub(crate) fn strip_definer(line: &[u8]) -> Cow<'_, [u8]> {
+fn strip_definer(line: &[u8]) -> Cow<'_, [u8]> {
     let find = |from: usize, what: &[u8]| line[from..].windows(what.len()).position(|w| w == what).map(|i| from + i);
     let at = if line.starts_with(b"CREATE DEFINER=`") {
         7
@@ -332,12 +360,23 @@ mod tests {
     }
 
     #[test]
+    fn the_body_of_a_routine_is_left_alone() {
+        let text = "/*!50013 DEFINER=`a`@`b` SQL SECURITY DEFINER */\nDELIMITER ;;\nCREATE DEFINER=`a`@`b` PROCEDURE `p`()\nSELECT '\nCREATE DEFINER=`a`@`b` x' ;;\nCREATE DEFINER=`a`@`b` PROCEDURE `q`() SELECT 1 ;;\nDELIMITER ;\nCREATE DEFINER=`a`@`b` VIEW v\n";
+        let mut d = Definers::default();
+        let got: Vec<u8> = text.split_inclusive('\n').flat_map(|l| d.line(l.as_bytes()).into_owned()).collect();
+        assert_eq!(
+            String::from_utf8(got).unwrap(),
+            "/*!50013 SQL SECURITY DEFINER */\nDELIMITER ;;\nCREATE PROCEDURE `p`()\nSELECT '\nCREATE DEFINER=`a`@`b` x' ;;\nCREATE PROCEDURE `q`() SELECT 1 ;;\nDELIMITER ;\nCREATE VIEW v\n"
+        );
+    }
+
+    #[test]
     fn a_mysql_file_is_whole_and_names_no_database() {
         let d = Dir::new("mysql");
         let check = |s: &str| check_mysql(&d.file("f", s.as_bytes()), &go());
         check(MYSQL).unwrap();
         assert!(check(MYSQL.split("-- Dump completed").next().unwrap()).unwrap_err().contains("incomplete"));
-        for bad in ["USE `prod`;\n", "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `prod`;\n", "/*!40000 DROP DATABASE IF EXISTS `prod`*/;\n"] {
+        for bad in ["USE `prod`;\n", "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `prod`;\n", "/*!40000 DROP DATABASE IF EXISTS `prod`*/;\n", "use `prod`;\n", "  USE prod;\n", "\\u prod\n", "create  schema prod;\n", "Drop Schema prod;\n", "USE\tprod;\n"] {
             let e = check(&MYSQL.replace("INSERT", &format!("{bad}INSERT"))).unwrap_err();
             assert!(e.contains("names its own database"), "{bad}: {e}");
         }
@@ -374,6 +413,8 @@ mod tests {
         let two = gz(&[&plain[..first + size], &doc, &plain[first + size..]].concat());
         assert!(check(&two).unwrap_err().contains("2 databases"));
         assert!(check(&gz(b"just a zipped text")).is_err());
+        let none = gz(&[&plain[..first], &[0xff; 4][..]].concat());
+        assert!(check(&none).unwrap_err().contains("no collections"), "restoring it would only empty the target");
     }
 
     #[test]

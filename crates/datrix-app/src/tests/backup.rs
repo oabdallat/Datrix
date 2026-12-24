@@ -187,6 +187,15 @@ fn a_failure_says_why_in_a_dialog() {
 }
 
 #[test]
+fn what_a_backup_leaves_out_is_said_in_a_dialog() {
+    let d = Dir::new("limits");
+    let (mut app, db, _, _) = setup(&d, &[]);
+    let _running = app.update(Msg::Backup(BackupTo("to".into(), db, Some(d.0.join("a")))));
+    msg(&mut app, Done(Ok("Backed up shop\n\nrounded: t.f".into())));
+    assert!(said(&app).contains("rounded: t.f") && app.status == "Backed up shop", "{}", app.status);
+}
+
+#[test]
 fn escape_closes_the_dialog() {
     let d = Dir::new("esc");
     let (mut app, db, _, file) = setup(&d, &[]);
