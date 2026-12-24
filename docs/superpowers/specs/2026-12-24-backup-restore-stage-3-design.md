@@ -170,7 +170,20 @@ Oracle Free 23.26.4 and Db2 12.1, small schemas on this computer.
   keys, routines and comments equal; the trigger differs only by a line break. With Db2's own client: a 9.6 MB value built from pieces, and
   the lock, which lets others read but not write.
 
-**Not tried, to be proven while building:** Oracle through Datrix's own connection (its driver is not on this computer), older
-versions, large databases, ODBC, TLS, SSH tunnels; Oracle RAC, encrypted columns, `LONG` and object tables, compiling again after an import, excluding
-rights on objects; Db2 partitioned, column-organised and temporal tables, and accounts that are not administrators. If one of these cannot be made
-safe, it is refused with a reason, not left to chance.
+## Proven while building
+
+* **Round trips** on Oracle 23.26 and 18.4, Db2 12.1 and 11.5.9, over JDBC, also from one database into another. Oracle 21 could not be tried: its
+  container cannot run Data Pump, not even with Oracle's own `expdp`.
+* **Works:** Oracle `LONG`, object, nested, index-organised and temporary tables, `XMLTYPE`; Db2 partitioned, clustered and business-time
+  tables, hidden columns, foreign keys in a circle, XML indexes, table spaces the target lacks.
+* **Refused now, because the data would be lost or wrong:** Oracle `REF` columns (they point nowhere after an import); Db2 modules (Db2 does not
+  mention them) and names with a quote mark (Db2 writes wrong SQL).
+* **Said so by the server:** a Db2 account that is not `DBADM` can neither back up nor restore. Nothing is changed.
+* **An error that is none:** servers from which the OLAP option was removed report its export as failed (`DBMS_CUBE_EXP`).
+
+* **A deadlock in Db2's catalog** with another session rolled back a restore's `CREATE TABLE`. Each statement of a restore is tried again.
+* **About 1 GB in one table:** Oracle 88 s and 312 s, Db2 39 s and 278 s. Stop took under half a second. Datrix itself used at
+  most 22 MB, the JDBC bridge 380 MB (Oracle) and 680 MB (Db2).
+
+**Not tried:** ODBC, TLS and SSH tunnels with these two (the connection's own, as elsewhere), Oracle RAC and encrypted columns, Db2
+column-organised tables (this Db2 container does not allow them).

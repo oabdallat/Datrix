@@ -38,7 +38,7 @@ fn first(c: &mut dyn Connection, sql: &str) -> Result<String> {
     Ok(v.to_string())
 }
 
-fn count(c: &mut dyn Connection, sql: &str) -> Result<u64> {
+pub(crate) fn count(c: &mut dyn Connection, sql: &str) -> Result<u64> {
     first(c, sql)?.trim().parse().map_err(|_| "the server gave no number".into())
 }
 

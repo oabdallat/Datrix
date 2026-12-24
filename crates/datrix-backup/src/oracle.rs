@@ -75,7 +75,18 @@ fn table_line(line: &str) -> Option<(String, u64)> {
 /// An error if the log does not come to its end. (The session's language, which the log follows, was set to English.)
 fn read_log(text: &str) -> Result<Log, String> {
     let mut log = Log::default();
-    for line in text.lines().map(str::trim) {
+    // Without the OLAP option, its part of an export may still be registered and then fails. Such a server has no OLAP data.
+    const OLAP: &str = "DBMS_CUBE_EXP";
+    /// The lines that error goes on with; any other one is not part of it.
+    const REST: [&str; 6] = ["BEGIN \"SYS\".\"DBMS_CUBE_EXP\"", "PLS-00201: identifier 'SYS.DBMS_CUBE_EXP'", "PL/SQL: Statement ignored", "ORA-06512", "ORA-06550", "ORA-44002"];
+    let no_olap = text.contains("'SYS.DBMS_CUBE_EXP' must be declared");
+    let (mut olap, mut lines) = (false, text.lines().map(str::trim).peekable());
+    while let Some(line) = lines.next() {
+        let starts = line.contains("ORA-39127") && line.contains(OLAP) || line.contains("ORA-31642") && lines.peek().is_some_and(|l| l.contains(OLAP));
+        olap = no_olap && (starts || (olap && REST.iter().any(|r| line.starts_with(r))));
+        if olap {
+            continue;
+        }
         if let Some((table, n)) = table_line(line) {
             *log.rows.entry(table).or_default() += n;
         }
@@ -312,6 +323,10 @@ pub(crate) fn list(names: &[String]) -> String {
 /// Backs up `schema` of a server of version `major`, by way of its `folder` (a DIRECTORY). What the user has to know about
 /// the finished backup, one sentence each.
 pub fn backup(c: &mut dyn Connection, major: u32, schema: &str, folder: &str, to: &Path, ctl: &Control) -> Result<Vec<String>, String> {
+    let refs = column(c, &format!("SELECT table_name || '.' || column_name FROM all_refs WHERE owner = {} ORDER BY 1", q(schema)))?;
+    if !refs.is_empty() {
+        return Err(format!("This schema cannot be backed up without loss: references to rows (REF) point nowhere after an import: {}.", list(&refs)));
+    }
     let made = first(c, "SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD HH24:MI') FROM dual")?;
     let mut m = Manifest::new(Engine::Oracle, major, schema, made);
     m.valid = valid(c, schema)?;
@@ -441,7 +456,13 @@ fn import(
     // (Whether it helped is seen below.)
     let _ = run(c, &format!("BEGIN DBMS_UTILITY.COMPILE_SCHEMA({}, FALSE); END;", q(schema)));
     let mut counted = BTreeMap::new();
+    // Oracle lets nobody count these on their own.
+    let nested = column(c, &format!("SELECT table_name FROM all_tables WHERE owner = {} AND nested = 'YES'", q(schema)))?;
     for t in m.rows.keys() {
+        if nested.contains(t) {
+            counted.extend(log.rows.get(t).map(|n| (t.clone(), *n)));
+            continue;
+        }
         let table = format!("{}.{}", Dialect::Fetch.quote_ident(schema), Dialect::Fetch.quote_ident(t));
         // (A missing table is one of the log's errors.)
         counted.extend(number(c, &format!("SELECT COUNT(*) FROM {table}")).ok().map(|n| (t.clone(), n)));
@@ -502,6 +523,22 @@ mod tests {
         let import = read_log(include_str!("../tests/files/oracle-import.log")).unwrap();
         assert_eq!(import.errors.iter().map(|(c, _)| *c).collect::<Vec<_>>(), [31685, 39083, 1917, 31685, 39082, 39082]);
         assert_eq!(import.rows["CUST"], 2000);
+    }
+
+    /// OLAP was removed from this server, but not its part of an export.
+    #[test]
+    fn a_missing_olap_option_is_no_error() {
+        const LOG: &str = include_str!("../tests/files/oracle-export-without-olap.log");
+        let log = read_log(LOG).unwrap();
+        assert!(log.errors.is_empty() && log.rows["T"] == 1358, "{log:?}");
+        // The option is there, and failed.
+        assert!(!read_log(&LOG.replace("must be declared", "is invalid")).unwrap().errors.is_empty());
+        // Another error right before it.
+        let e = read_log(&LOG.replacen(">>> ORA-31642", "ORA-31693: Table data object failed\n>>> ORA-31642", 1)).unwrap().errors;
+        assert_eq!(e.len(), 1, "{e:?}");
+        // And one right after it.
+        let e = read_log(&LOG.replacen("PL/SQL: Statement ignored", "PL/SQL: Statement ignored\nORA-31693: Table data object failed\nORA-06512: at line 1", 1)).unwrap().errors;
+        assert_eq!(e.len(), 2, "{e:?}");
     }
 
     #[test]

@@ -33,6 +33,18 @@ fn run(c: &mut dyn Connection, sql: &str) -> Result<(), String> {
     c.execute(sql, 1).map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// For a restore, where each statement stands alone: once more if Db2 rolled it back in favour of another session.
+/// (Not in a backup that blocks changes: its locks would be gone.)
+fn run_again(c: &mut dyn Connection, sql: &str) -> Result<(), String> {
+    for _ in 0..4 {
+        match run(c, sql) {
+            Err(e) if e.contains("SQLCODE=-911") => std::thread::sleep(std::time::Duration::from_millis(200)),
+            r => return r,
+        }
+    }
+    run(c, sql)
+}
+
 fn names(c: &mut dyn Connection, sql: &str) -> Result<Vec<String>, String> {
     Ok(rows(c, sql, 1_000_000)?.into_iter().filter_map(|r| r.into_iter().next()).map(|n| n.trim_end().to_string()).collect())
 }
@@ -190,10 +202,32 @@ fn before_rows(s: &Statement) -> bool {
     matches!(s.kind.as_str(), "SEQUENCE" | "TYPE") || s.sql.starts_with("CREATE TABLE \"")
 }
 
-/// A generated table without the names of production's table spaces, which are lines of their own.
+/// A table or index without the names of production's table spaces: `IN "A", "B"`, `INDEX IN "C"`, also of its partitions.
+/// (No other `IN` stands before a quoted name there; constraints are statements of their own.)
 fn default_space(sql: &str) -> String {
-    let space = |l: &&str| ["IN \"", "INDEX IN \"", "LONG IN \""].iter().any(|p| l.trim_start().starts_with(p));
-    sql.lines().filter(|l| !space(l)).collect::<Vec<_>>().join("\n")
+    let (mut out, mut rest) = (String::new(), sql);
+    while let Some(ch) = rest.chars().next() {
+        if ch == '"' || ch == '\'' {
+            let end = rest[1..].find(ch).map_or(rest.len(), |i| i + 2);
+            out += &rest[..end];
+            rest = &rest[end..];
+        } else if rest.starts_with("IN \"") && out.ends_with(char::is_whitespace) {
+            for word in ["INDEX", "LONG"] {
+                if let Some(before) = out.trim_end().strip_suffix(word) {
+                    out.truncate(before.len());
+                }
+            }
+            rest = &rest[3..];
+            while let Some(name) = rest.strip_prefix('"') {
+                rest = name.split_once('"').map_or("", |(_, after)| after);
+                rest = rest.trim_start().strip_prefix(',').map(str::trim_start).filter(|r| r.starts_with('"')).unwrap_or(rest);
+            }
+        } else {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
 }
 
 /// Objects that work, by kind and name.
@@ -271,7 +305,8 @@ fn tables(c: &mut dyn Connection, schema: &str, limits: &mut Vec<String>) -> Res
 fn structure(c: &mut dyn Connection, schema: &str) -> Result<Vec<Statement>, String> {
     // The table does not exist before the first call in a database.
     let before = number(c, "SELECT COALESCE(MAX(op_token), 0) FROM SYSTOOLS.DB2LOOK_INFO").unwrap_or(0);
-    run(c, &format!("BEGIN DECLARE t INTEGER; CALL SYSPROC.DB2LK_GENERATE_DDL({}, t); END", q(&format!("-e -z {}", if schema.to_uppercase() == schema && !schema.contains(' ') { schema.to_string() } else { id(schema) }))))?;
+    run(c, &format!("BEGIN DECLARE t INTEGER; CALL SYSPROC.DB2LK_GENERATE_DDL({}, t); END", q(&format!("-e -z {}", if schema.to_uppercase() == schema && !schema.contains(' ') { schema.to_string() } else { id(schema) }))))
+        .map_err(|e| format!("Db2 did not describe the schema. That takes an administrator's rights (DBADM).\n{e}"))?;
     let token = number(c, &format!("SELECT COALESCE(MAX(op_token), 0) FROM SYSTOOLS.DB2LOOK_INFO WHERE op_token > {before} AND obj_type = 'SCHEMA' AND obj_name = {}", q(schema)))?;
     let r = rows(c, &format!("SELECT obj_type, sql_stmt, obj_qualifier, obj_name FROM SYSTOOLS.DB2LOOK_INFO WHERE op_token = {token} ORDER BY op_sequence"), 1_000_000);
     run(c, &format!("CALL SYSPROC.DB2LK_CLEAN_TABLE({token})"))?;
@@ -486,7 +521,7 @@ pub fn restore(
     }
     create(c, late, ctl)?;
     for t in names(c, &format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {} AND type = 'S'", q(schema)))? {
-        run(c, &format!("REFRESH TABLE {}.{}", id(schema), id(&t)))?;
+        run_again(c, &format!("REFRESH TABLE {}.{}", id(schema), id(&t)))?;
     }
     verify(c, schema, &m)?;
     Ok(vec![])
@@ -503,12 +538,13 @@ fn create(c: &mut dyn Connection, mut todo: Vec<Statement>, ctl: &Control) -> Re
                 return Err(STOPPED.into());
             }
             if place != s.schema {
-                run(c, &format!("SET CURRENT SCHEMA = {}", q(&s.schema)))?;
-                run(c, &format!("SET CURRENT PATH = SYSTEM PATH, {}", id(&s.schema)))?;
+                run_again(c, &format!("SET CURRENT SCHEMA = {}", q(&s.schema)))?;
+                run_again(c, &format!("SET CURRENT PATH = SYSTEM PATH, {}", id(&s.schema)))?;
                 place = s.schema.clone();
             }
-            let sql = if s.sql.starts_with("CREATE TABLE \"") { default_space(&s.sql) } else { s.sql.clone() };
-            if let Err(e) = run(c, &sql) {
+            let made = matches!(s.kind.as_str(), "TABLE" | "INDEX") && s.sql.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE"));
+            let sql = if made { default_space(&s.sql) } else { s.sql.clone() };
+            if let Err(e) = run_again(c, &sql) {
                 if why.is_empty() {
                     why = format!("{e}\n{}", s.sql.trim().chars().take(300).collect::<String>());
                 }
@@ -538,12 +574,12 @@ fn load(c: &mut dyn Connection, schema: &str, zip: &mut Archive, pieces: &mut Ar
     let table = format!("{}.{}", id(schema), id(&t.name));
     let identity = t.columns.iter().find(|c| c.identity).map(|c| format!("ALTER TABLE {table} ALTER COLUMN {} SET GENERATED", id(&c.name)));
     if let Some(alter) = &identity {
-        run(c, &format!("{alter} BY DEFAULT"))?;
+        run_again(c, &format!("{alter} BY DEFAULT"))?;
     }
     let head = format!("INSERT INTO {table} ({}) VALUES ", t.columns.iter().map(|c| id(&c.name)).collect::<Vec<_>>().join(", "));
     let helper = format!("{}.{}", id(schema), id(&unique("DATRIX_PART")));
     if long.is_some() {
-        run(c, &format!("CREATE TABLE {helper} (n INTEGER, i INTEGER, t CLOB(32000), b BLOB(32000)) ORGANIZE BY ROW"))?;
+        run_again(c, &format!("CREATE TABLE {helper} (n INTEGER, i INTEGER, t CLOB(32000), b BLOB(32000)) ORGANIZE BY ROW"))?;
     }
     let mut sql = String::new();
     while let Some(line) = next_line(&mut lines)? {
@@ -557,24 +593,24 @@ fn load(c: &mut dyn Connection, schema: &str, zip: &mut Archive, pieces: &mut Ar
         if cells.iter().any(|c| matches!(c, Cell::Pieces(_))) {
             let from = long.as_mut().ok_or("the backup is damaged: long values are missing")?;
             let insert = long_row(c, &helper, &head, &t, &cells, from, ctl)?;
-            run(c, &insert).map_err(|e| format!("{}: {e}", t.name))?;
-            run(c, &format!("DELETE FROM {helper}"))?;
+            run_again(c, &insert).map_err(|e| format!("{}: {e}", t.name))?;
+            run_again(c, &format!("DELETE FROM {helper}"))?;
         } else {
             sql += if sql.is_empty() { &head } else { ", " };
             sql += &row_values(&t, &cells)?;
         }
         ctl.add(line.len() as u64);
         if sql.len() > STATEMENT {
-            run(c, &std::mem::take(&mut sql)).map_err(|e| format!("{}: {e}", t.name))?;
+            run_again(c, &std::mem::take(&mut sql)).map_err(|e| format!("{}: {e}", t.name))?;
         }
     }
     if !sql.is_empty() {
-        run(c, &sql).map_err(|e| format!("{}: {e}", t.name))?;
+        run_again(c, &sql).map_err(|e| format!("{}: {e}", t.name))?;
     }
     if long.is_some() {
-        run(c, &format!("DROP TABLE {helper}"))?;
+        run_again(c, &format!("DROP TABLE {helper}"))?;
     }
-    identity.map_or(Ok(()), |alter| run(c, &format!("{alter} ALWAYS")))
+    identity.map_or(Ok(()), |alter| run_again(c, &format!("{alter} ALWAYS")))
 }
 
 fn row_values(t: &Table, cells: &[Cell]) -> Result<String, String> {
@@ -607,7 +643,7 @@ fn long_row(c: &mut dyn Connection, helper: &str, head: &str, t: &Table, cells: 
             let piece: String = serde_json::from_str(&next_line(from)?.unwrap_or_default()).map_err(|e| format!("the backup is damaged: {e}"))?;
             ctl.add(piece.len() as u64);
             let (column, value) = if matches!(ty, Type::Bytes { .. }) { ("b", literal(Type::Bytes { for_bit: false }, &piece)?) } else { ("t", q(&piece)) };
-            run(c, &format!("INSERT INTO {helper} (n, i, {column}) VALUES ({n}, {i}, {value})"))?;
+            run_again(c, &format!("INSERT INTO {helper} (n, i, {column}) VALUES ({n}, {i}, {value})"))?;
         }
         let (column, empty) = if matches!(ty, Type::Bytes { .. }) { ("b", "EMPTY_BLOB()") } else { ("t", "EMPTY_CLOB()") };
         declare += &format!("DECLARE v{n} {}; ", ty.whole(count));
@@ -634,6 +670,34 @@ fn verify(c: &mut dyn Connection, schema: &str, m: &Manifest) -> Result<(), Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+    use datrix_core::{ColumnInfo, ResultSet, TableInfo, TableRef};
+
+    /// Db2 rolls back the first so many statements it is given.
+    struct Busy(usize, Vec<String>);
+    impl Connection for Busy {
+        fn execute(&mut self, sql: &str, _: usize) -> datrix_core::Result<ResultSet> {
+            self.1.push(sql.into());
+            if self.1.len() <= self.0 { Err(datrix_core::Error::Query("DB2 SQL Error: SQLCODE=-911, SQLSTATE=40001, SQLERRMC=2".into())) } else { Ok(ResultSet::default()) }
+        }
+        fn tables(&mut self) -> datrix_core::Result<Vec<TableInfo>> {
+            Ok(vec![])
+        }
+        fn columns(&mut self, _: &TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn a_deadlock_is_tried_again() {
+        let table = || vec![Statement { kind: "TABLE".into(), sql: "CREATE TABLE \"S\".\"T\" (I INT)".into(), schema: String::new() }];
+        let mut c = Busy(2, vec![]);
+        create(&mut c, table(), &Control::default()).unwrap();
+        assert_eq!(c.1.len(), 3);
+        assert!(create(&mut Busy(99, vec![]), table(), &Control::default()).unwrap_err().contains("-911"), "not forever");
+        // While changes are blocked, a statement rolled back has given up the locks.
+        let mut c = Busy(1, vec![]);
+        assert!(run(&mut c, "LOCK TABLE t IN SHARE MODE").is_err() && c.1.len() == 1);
+    }
 
     #[test]
     fn types_are_told_apart() {
@@ -686,7 +750,8 @@ mod tests {
         let s = |kind: &str, sql: &str| before_rows(&Statement { kind: kind.into(), sql: sql.into(), schema: String::new() });
         assert!(s("TABLE", "CREATE TABLE \"SHOP    \".\"T\"  (") && s("SEQUENCE", "ALTER SEQUENCE \"S\".\"SQ\" RESTART WITH 5"));
         assert!(!s("TABLE", "CREATE TABLE shop.mq AS (SELECT 1 FROM t)") && !s("TABLE", "ALTER TABLE \"S\".\"T\" ALTER COLUMN \"I\" RESTART WITH 5") && !s("TRIGGER", "CREATE TRIGGER t"));
-        assert_eq!(default_space("CREATE TABLE \"S\".\"T\" (\n\t\"IN\" INT )\n\t IN \"PROD\" INDEX IN \"I\"\n\t ORGANIZE BY ROW"), "CREATE TABLE \"S\".\"T\" (\n\t\"IN\" INT )\n\t ORGANIZE BY ROW");
+        let table = |space: &str, part: &str| format!("CREATE TABLE \"S\".\"T\" (\n\t\"IN \" CHAR(5) DEFAULT 'IN \"x\"')\n\t {space}PARTITION BY RANGE(\"I\") (PART \"P\" STARTING(0) ENDING(9){part}, \n PART \"Q\")\n ORGANIZE BY ROW");
+        assert_eq!(default_space(&table("IN \"A\", \"B\" INDEX IN \"C\" LONG IN \"D\" ", " IN \"E\"")).split_whitespace().collect::<String>(), table("", "").split_whitespace().collect::<String>());
     }
 
     #[test]

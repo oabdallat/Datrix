@@ -7,14 +7,16 @@ use datrix_application::queries::backup_target::{self, Holds, Product};
 use datrix_backup::{Control, STOPPED, db2, oracle};
 use datrix_core::{Connection, ConnectionConfig, Driver};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
 type Conn = Box<dyn Connection>;
 
 fn run(c: &mut dyn Connection, statements: &[&str]) {
     for s in statements {
-        c.execute(s, 1).unwrap_or_else(|e| panic!("{e}\n{s}"));
+        // Tests that create things at the same time can deadlock in Db2's catalog.
+        let r = (0..5).map(|_| c.execute(s, 1)).find(|r| !matches!(r, Err(e) if e.to_string().contains("SQLCODE=-911")));
+        r.expect("one deadlock after the other").unwrap_or_else(|e| panic!("{e}\n{s}"));
     }
 }
 
@@ -56,10 +58,8 @@ const FOLDER: &str = "DATRIX_BK_DIR";
 
 fn oracle_system(staging: bool) -> Option<Conn> {
     let mut c = connect(ORACLE, staging, "system", "datrix")?.unwrap();
-    let path = rows(c.as_mut(), "SELECT directory_path FROM all_directories WHERE directory_name = 'DATA_PUMP_DIR'").remove(0);
-    let path = path.split("/dpdump/").next().unwrap().trim_end_matches("/dpdump").to_string() + "/dpdump"; // one both databases reach
-    // (Two tests may do this at once.)
-    let _ = c.execute(&format!("CREATE OR REPLACE DIRECTORY {FOLDER} AS '{path}'"), 1);
+    // (Both databases reach it. Two tests may do this at once.)
+    let _ = c.execute(&format!("CREATE OR REPLACE DIRECTORY {FOLDER} AS '/tmp'"), 1);
     Some(c)
 }
 
@@ -121,6 +121,16 @@ fn oracle_schema(c: &mut dyn Connection, tablespace: &str) {
             "CREATE SYNONYM syn FOR cust",
             "CREATE DATABASE LINK lk CONNECT TO x IDENTIFIED BY y USING 'nowhere'",
             "COMMENT ON TABLE cust IS 'it''s'",
+            "CREATE TABLE lng(i INT, l LONG)",
+            "INSERT INTO lng VALUES (1, RPAD('long ', 4000, 'z'))",
+            "CREATE TABLE people OF addr",
+            "INSERT INTO people VALUES ('first', 1)",
+            "CREATE TYPE names AS TABLE OF VARCHAR2(20)",
+            "CREATE TABLE nested(i INT, n names) NESTED TABLE n STORE AS nested_n",
+            "INSERT INTO nested VALUES (1, names('a', 'b'))",
+            "CREATE TABLE iot(i INT PRIMARY KEY, x XMLTYPE) ORGANIZATION INDEX OVERFLOW",
+            "INSERT INTO iot VALUES (1, XMLTYPE('<a>1</a>'))",
+            "CREATE GLOBAL TEMPORARY TABLE tmp(i INT) ON COMMIT PRESERVE ROWS",
             "BEGIN DBMS_SCHEDULER.CREATE_JOB(job_name => 'NIGHTLY', job_type => 'PLSQL_BLOCK', job_action => 'BEGIN NULL; END;', repeat_interval => 'FREQ=DAILY', enabled => TRUE); END;",
         ],
     );
@@ -136,10 +146,14 @@ fn oracle_production_replaces_staging() {
     run(sys.as_mut(), &["ALTER USER DATRIX_BK_A QUOTA UNLIMITED ON datrix_bk_ts"]);
     let mut from = connect(ORACLE, false, "DATRIX_BK_A", "prod").unwrap().unwrap();
     oracle_schema(from.as_mut(), "datrix_bk_ts");
+    std::thread::sleep(Duration::from_secs(5)); // Oracle finds a moment in the past only to about 3 seconds
     let file = d.0.join("a.zip");
     let limits = oracle_backup(from.as_mut(), "DATRIX_BK_A", &file, &Control::default()).unwrap();
     assert!(limits.len() == 2 && limits[0].contains("NIGHTLY") && limits[1].contains("LK"), "{limits:?}");
     let (data, view) = (rows(from.as_mut(), ORACLE_DATA), rows(from.as_mut(), "SELECT pk.f(1), sq.NEXTVAL FROM dual"));
+    const ODD: &str = "SELECT p.street, n.column_value, i.x.getStringVal() FROM people p, nested t, TABLE(t.n) n, iot i ORDER BY 2";
+    let odd = rows(from.as_mut(), ODD);
+    assert_eq!(odd.len(), 2);
     drop(from);
 
     oracle_user(true, "DATRIX_BK_A", "stag");
@@ -153,7 +167,9 @@ fn oracle_production_replaces_staging() {
     assert_eq!(rows(to.as_mut(), "SELECT COUNT(*) FROM user_scheduler_jobs"), ["0"], "production's jobs do not run on staging");
     assert_eq!(rows(to.as_mut(), "SELECT object_name FROM user_objects WHERE status <> 'VALID' AND object_type <> 'MATERIALIZED VIEW'"), Vec::<String>::new());
     assert_eq!(rows(to.as_mut(), "SELECT comments FROM user_tab_comments WHERE table_name = 'CUST'"), ["it's"]);
-    run(to.as_mut(), &["INSERT INTO cust(name) VALUES ('next')"]);
+    assert_eq!(rows(to.as_mut(), ODD), odd);
+    assert_eq!(rows(to.as_mut(), "SELECT l FROM lng")[0].len(), 4000);
+    run(to.as_mut(), &["INSERT INTO cust(name) VALUES ('next')", "INSERT INTO tmp VALUES (1)"]);
     no_job_left(to.as_mut());
     assert!(connect(ORACLE, true, "DATRIX_BK_A", "stag").unwrap().is_ok(), "the target's own password");
     drop(to);
@@ -208,14 +224,17 @@ fn oracle_stops() {
     let Some(mut sys) = oracle_system(false) else { return };
     let d = Dir::new("ora-stop");
     oracle_user(false, "DATRIX_BK_D", "d");
-    run(sys.as_mut(), &["CREATE TABLE DATRIX_BK_D.t(i INT)"]);
+    let to = d.0.join("d.zip");
+    run(sys.as_mut(), &["CREATE TYPE DATRIX_BK_D.ty AS OBJECT (i INT)", "CREATE TABLE DATRIX_BK_D.points(r REF DATRIX_BK_D.ty)"]);
+    let e = oracle_backup(sys.as_mut(), "DATRIX_BK_D", &to, &Control::default()).unwrap_err();
+    assert!(e.contains("POINTS.R"), "{e}");
+    run(sys.as_mut(), &["DROP TABLE DATRIX_BK_D.points PURGE", "DROP TYPE DATRIX_BK_D.ty", "CREATE TABLE DATRIX_BK_D.t(i INT)"]);
     let ctl = Arc::new(Control::default());
     let stop = ctl.clone();
     let t = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(12));
         stop.stop();
     });
-    let to = d.0.join("d.zip");
     assert_eq!(oracle_backup(sys.as_mut(), "DATRIX_BK_D", &to, &ctl), Err(STOPPED.into()));
     t.join().unwrap();
     assert!(!to.exists() && !d.0.join("d.zip.part").exists());
@@ -228,6 +247,8 @@ fn oracle_stops() {
 // ---- Db2
 
 const DB2: &str = "DATRIX_TEST_DB2";
+/// Db2 puts new tables into any table space, also the one a test drops at its end, and them with it.
+static SPACES: RwLock<()> = RwLock::new(());
 
 fn db2_connect(staging: bool) -> Option<Conn> {
     Some(connect(DB2, staging, "db2inst1", "datrix")?.unwrap())
@@ -248,6 +269,10 @@ fn db2_drop(old: Conn, staging: bool, schema: &str) {
     let mut c = db2_connect(staging).unwrap();
     if backup_target::exists(c.as_mut(), Product::Db2, schema).unwrap() {
         db2_empty(c.as_mut(), schema);
+        // Db2 11 keeps a package for each block of statements for a while.
+        for p in rows(c.as_mut(), &format!("SELECT pkgname FROM SYSCAT.PACKAGES WHERE pkgschema = '{schema}'")) {
+            let _ = c.execute(&format!("DROP PACKAGE {schema}.{}", p.trim_end()), 1);
+        }
         run(c.as_mut(), &[&format!("DROP SCHEMA {schema} RESTRICT")]);
     }
 }
@@ -327,6 +352,7 @@ fn db2_data(c: &mut dyn Connection) -> Vec<Vec<String>> {
 
 #[test]
 fn db2_production_replaces_staging() {
+    let _shared = SPACES.read().unwrap_or_else(PoisonError::into_inner);
     let Some(mut from) = db2_connect(false) else { return };
     let d = Dir::new("db2-replace");
     db2_empty(from.as_mut(), "DATRIX_BK_A");
@@ -356,6 +382,7 @@ fn db2_production_replaces_staging() {
 
 #[test]
 fn db2_refuses_what_it_would_lose() {
+    let _shared = SPACES.read().unwrap_or_else(PoisonError::into_inner);
     let Some(mut conn) = db2_connect(false) else { return };
     let c = conn.as_mut();
     let d = Dir::new("db2-refuse");
@@ -384,6 +411,7 @@ fn db2_refuses_what_it_would_lose() {
 
 #[test]
 fn db2_blocks_changes_and_stops() {
+    let _shared = SPACES.read().unwrap_or_else(PoisonError::into_inner);
     let Some(mut conn) = db2_connect(false) else { return };
     let c = conn.as_mut();
     let d = Dir::new("db2-block");
@@ -425,4 +453,66 @@ fn db2_blocks_changes_and_stops() {
     assert_eq!(db2_restore(c, "DATRIX_BK_C", &to, &ctl), Err(STOPPED.into()));
     t.join().unwrap();
     db2_drop(conn, false, "DATRIX_BK_C");
+}
+
+#[test]
+fn db2_odd_tables() {
+    let _alone = SPACES.write().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut from) = db2_connect(false) else { return };
+    let d = Dir::new("db2-odd");
+    db2_empty(from.as_mut(), "DATRIX_BK_E");
+    // Only production has this table space.
+    let _ = from.execute("CREATE TABLESPACE datrix_bk_ts", 1);
+    run(
+        from.as_mut(),
+        &[
+            "SET CURRENT SCHEMA = DATRIX_BK_E",
+            "CREATE TABLE spaced(i INT NOT NULL PRIMARY KEY) IN datrix_bk_ts INDEX IN datrix_bk_ts",
+            "INSERT INTO spaced VALUES (1), (2)",
+            "CREATE TABLE parts(i INT) PARTITION BY RANGE (i) (STARTING 0 ENDING 9 IN datrix_bk_ts, STARTING 10 ENDING 99 IN datrix_bk_ts)",
+            "INSERT INTO parts VALUES (1), (20)",
+            "CREATE TABLE changed(i INT, at TIMESTAMP NOT NULL GENERATED ALWAYS FOR EACH ROW ON UPDATE AS ROW CHANGE TIMESTAMP)",
+            "INSERT INTO changed(i) VALUES (1)",
+            "CREATE TABLE hidden(i INT, h INT NOT NULL IMPLICITLY HIDDEN DEFAULT 7, d INT NOT NULL GENERATED BY DEFAULT AS IDENTITY (START WITH 50))",
+            "INSERT INTO hidden(i, h) VALUES (1, 8)",
+            "CREATE TABLE period(i INT NOT NULL, a DATE NOT NULL, b DATE NOT NULL, PERIOD BUSINESS_TIME (a, b), PRIMARY KEY (i, BUSINESS_TIME WITHOUT OVERLAPS))",
+            "INSERT INTO period VALUES (1, '2026-01-01', '2026-06-01'), (1, '2026-06-01', '2026-12-01')",
+            "CREATE TABLE mdc(i INT, g INT) ORGANIZE BY DIMENSIONS (g) COMPRESS YES",
+            "INSERT INTO mdc VALUES (1, 1), (2, 2)",
+            // Each needs the other.
+            "CREATE TABLE a(i INT NOT NULL PRIMARY KEY, b INT)",
+            "CREATE TABLE b(i INT NOT NULL PRIMARY KEY, a INT REFERENCES a)",
+            "ALTER TABLE a ADD FOREIGN KEY (b) REFERENCES b",
+            "INSERT INTO a VALUES (1, NULL)",
+            "INSERT INTO b VALUES (1, 1)",
+            "UPDATE a SET b = 1",
+            "CREATE TABLE xi(x XML)",
+            "INSERT INTO xi VALUES ('<a><b>1</b></a>')",
+            "CREATE INDEX xb ON xi(x) GENERATE KEY USING XMLPATTERN '/a/b' AS SQL DOUBLE",
+            "CREATE TABLE void(i INT)",
+        ],
+    );
+    let file = d.0.join("e.zip");
+    let limits = db2_backup(from.as_mut(), "DATRIX_BK_E", false, &file, &Control::default()).unwrap();
+    assert!(limits.len() == 1 && limits[0].contains("CHANGED.AT"), "{limits:?}");
+    let mut to = db2_connect(true).unwrap();
+    db2_empty(to.as_mut(), "DATRIX_BK_E");
+    assert_eq!(db2_restore(to.as_mut(), "DATRIX_BK_E", &file, &Control::default()), Ok(vec![]));
+    run(to.as_mut(), &["SET CURRENT SCHEMA = DATRIX_BK_E", "INSERT INTO hidden(i) VALUES (2)"]);
+    assert_eq!(rows(to.as_mut(), "SELECT i, h, CASE WHEN d > 50 THEN 'after' ELSE CHAR(d) END FROM hidden ORDER BY i").iter().map(|r| r.trim()).collect::<Vec<_>>(), ["1|8|50", "2|7|after"]);
+    assert_eq!(rows(to.as_mut(), "SELECT a.b, b.a, (SELECT COUNT(*) FROM period), (SELECT COUNT(*) FROM mdc) FROM a, b"), ["1|1|2|2"]);
+    // Rows over time, which could not be copied as they are.
+    run(
+        from.as_mut(),
+        &[
+            "CREATE TABLE hist(i INT NOT NULL, s TIMESTAMP(12) NOT NULL GENERATED ALWAYS AS ROW BEGIN, e TIMESTAMP(12) NOT NULL GENERATED ALWAYS AS ROW END, t TIMESTAMP(12) GENERATED ALWAYS AS TRANSACTION START ID, PERIOD SYSTEM_TIME (s, e))",
+            "CREATE TABLE hist_old LIKE hist",
+            "ALTER TABLE hist ADD VERSIONING USE HISTORY TABLE hist_old",
+        ],
+    );
+    assert!(db2_backup(from.as_mut(), "DATRIX_BK_E", false, &file, &Control::default()).unwrap_err().contains("history of these tables"));
+    run(from.as_mut(), &["ALTER TABLE hist DROP VERSIONING"]);
+    db2_drop(to, true, "DATRIX_BK_E");
+    db2_drop(from, false, "DATRIX_BK_E");
+    run(db2_connect(false).unwrap().as_mut(), &["DROP TABLESPACE datrix_bk_ts"]);
 }
