@@ -132,6 +132,11 @@ fn choose(found: Vec<Tools>, engine: Engine, server: Version) -> Result<Tools, S
     Ok(newest)
 }
 
+/// The newest tools for `engine`, whatever server they suit.
+pub(crate) fn newest(engine: Engine) -> Option<Tools> {
+    installed(engine).into_iter().max_by_key(|t| t.major)
+}
+
 pub(crate) fn find(engine: Engine, server: Version) -> Result<Tools, String> {
     choose(installed(engine), engine, server)
 }

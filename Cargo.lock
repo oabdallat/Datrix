@@ -1162,6 +1162,7 @@ name = "datrix-backup"
 version = "0.1.2"
 dependencies = [
  "datrix-core",
+ "flate2",
 ]
 
 [[package]]

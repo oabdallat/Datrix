@@ -3,9 +3,14 @@
 //! Files stay in the vendor's format, so they work without Datrix. SQLite needs no tool: `datrix-sqlite` copies its files.
 
 mod command;
+mod file;
 mod tools;
 
 use datrix_core::{ConnectionConfig, parse_port};
+pub use file::{FileInfo, inspect};
+
+/// The error of work that the user stopped.
+pub const STOPPED: &str = "Stopped";
 
 /// A database product whose backups Datrix can make and restore.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
