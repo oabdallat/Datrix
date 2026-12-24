@@ -122,7 +122,7 @@ fn choose(found: Vec<Tools>, engine: Engine, server: Version) -> Result<Tools, S
     let what = if engine == Engine::Mongo { "Install the MongoDB Database Tools.".to_string() } else { format!("Install the {product} client tools, version {} or newer.", server.major) };
     // MariaDB's tool ends well on a MySQL server, with a backup that MySQL refuses.
     let (family, others): (Vec<_>, Vec<_>) = found.into_iter().partition(|t| engine != Engine::MySql || t.mariadb == server.mariadb);
-    let Some(newest) = family.into_iter().max_by_key(|t| t.major) else {
+    let Some(newest) = family.into_iter().rev().max_by_key(|t| t.major) else {
         let other = others.first().map(|t| format!(" The ones here are {}'s, which cannot be used for a {product} server.", if t.mariadb { "MariaDB" } else { "MySQL" }));
         return Err(format!("{product}'s own tools ({tool}) were not found.{} {what}", other.unwrap_or_default()));
     };
@@ -134,7 +134,7 @@ fn choose(found: Vec<Tools>, engine: Engine, server: Version) -> Result<Tools, S
 
 /// The newest tools for `engine`, whatever server they suit.
 pub(crate) fn newest(engine: Engine) -> Option<Tools> {
-    installed(engine).into_iter().max_by_key(|t| t.major)
+    installed(engine).into_iter().rev().max_by_key(|t| t.major)
 }
 
 pub(crate) fn find(engine: Engine, server: Version) -> Result<Tools, String> {
@@ -159,6 +159,13 @@ mod tests {
             assert_eq!(parse_version(text), Some((major, mariadb)), "{text}");
         }
         assert_eq!(parse_version("command not found"), None);
+    }
+
+    #[test]
+    fn of_equal_tools_the_first_name_is_used() {
+        let t = |i: usize| Tools { dir: "/bin".into(), names: names(Engine::MySql)[i], major: 12, mariadb: true, client_help: String::new() };
+        let got = choose(vec![t(0), t(1)], Engine::MySql, Version { major: 11, mariadb: true }).unwrap();
+        assert_eq!(got.names.dump, "mariadb-dump", "the old name prints a warning");
     }
 
     fn tools(list: &[(u32, bool)]) -> Vec<Tools> {

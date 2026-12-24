@@ -1162,7 +1162,11 @@ dependencies = [
 name = "datrix-backup"
 version = "0.1.2"
 dependencies = [
+ "datrix-application",
  "datrix-core",
+ "datrix-mongodb",
+ "datrix-mysql",
+ "datrix-postgres",
  "flate2",
 ]
 

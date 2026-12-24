@@ -1,6 +1,6 @@
 # Backup and restore, stage 1
 
-PostgreSQL, MySQL/MariaDB, MongoDB and SQLite. Ticket: DTX-050. Status: waiting for approval.
+PostgreSQL, MySQL/MariaDB, MongoDB and SQLite. Ticket: DTX-050. Status: approved and built 2026-12-24.
 
 ## Why
 
@@ -106,7 +106,7 @@ JDBC URL overrides do not say where the server is in a form the tools take, so t
 * `datrix-backup`: new infrastructure crate, a sibling of `datrix-tunnel`, as both run system programs. Finds tools, builds
   commands, runs and stops them, checks files. It depends on `datrix-core` only, and `layers.rs` gets that rule.
 * `datrix-sqlite`: `backup` and `restore` functions, with rusqlite's `backup` feature switched on (no new dependency).
-* `datrix-core`: a `backup` capability, so the UI does not ask for driver names.
+* `datrix-backup::engine_of` decides which connections can be backed up, so the UI does not ask for driver names.
 * `datrix-app`: a `backup` module with its message enum, state, dialog and job.
 
 No plugin protocol change: installed driver plugins keep working.
@@ -129,5 +129,8 @@ PostgreSQL 19, MySQL 8.4 and MongoDB 8 containers, throwaway databases:
 * MySQL: MariaDB's tool failed as described; MySQL's own round trip kept everything, with either client. A plain search and
   replace of `DEFINER` changed a row.
 * MongoDB: restoring under another name kept 64-bit integers, decimals, binary, indexes and views, without knowing the
-  source's name; `--dryRun` refused a truncated file.
-* Not tried: TLS, SSH tunnels, large databases, MariaDB server, Windows, macOS, SQLite.
+  source's name; `--dryRun` accepts a file with half its data missing, so Datrix reads the
+  whole file itself.
+* Later the same day, by the live tests: MariaDB 11, SQLite, refusal of untrusted certificates by all four, and 1 GB of
+  PostgreSQL (Datrix stays near 10 MB of memory).
+* Not tried: a trusted certificate, SSH tunnels, replica sets, Windows, macOS.

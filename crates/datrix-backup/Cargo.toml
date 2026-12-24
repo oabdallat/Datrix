@@ -9,5 +9,11 @@ description = "Infrastructure: whole-database backup and restore through the ven
 datrix-core = { path = "../datrix-core" }
 flate2 = "1.1.11"
 
+[dev-dependencies]
+datrix-application = { path = "../datrix-application" }
+datrix-mongodb = { path = "../datrix-mongodb" }
+datrix-mysql = { path = "../datrix-mysql" }
+datrix-postgres = { path = "../datrix-postgres" }
+
 [lints]
 workspace = true
