@@ -2,6 +2,7 @@
 
 pub mod delete_keys;
 pub mod delete_row;
+pub mod documents;
 pub mod edit_cell;
 pub mod import_csv;
 pub mod insert_row;

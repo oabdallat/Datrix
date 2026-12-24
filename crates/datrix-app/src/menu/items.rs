@@ -361,6 +361,13 @@ impl App {
         } else if t.table.is_some() {
             v.push(Mi::Sep);
             v.push(danger(Ico::Trash, "Delete selected rows", Msg::Edits(EditsMsg::DeleteRow)));
+        } else if let Some((_, Some(_))) = self.doc_source(t) {
+            v.push(Mi::Sep);
+            if !multi {
+                v.push(item(Ico::Edit, "Edit document  Enter", Msg::Edits(EditsMsg::EditDocument)));
+            }
+            v.push(item(Ico::AddRow, "New document", Msg::Edits(EditsMsg::NewDocument)));
+            v.push(danger(Ico::Trash, if multi { "Delete selected documents" } else { "Delete document" }, Msg::Edits(EditsMsg::DeleteRow)));
         }
         v
     }

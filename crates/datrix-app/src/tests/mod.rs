@@ -2,6 +2,7 @@
 
 mod browsing;
 mod dialogs;
+mod documents;
 mod editing;
 mod history;
 pub(crate) mod keys;

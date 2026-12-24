@@ -343,7 +343,7 @@ impl App {
         use crate::objects::ObjectsMsg::{CountKeys, KeyRun};
         use crate::results::{edits::EditsMsg::*, transfer::TransferMsg::{DoImport, ImportTable, StartImport}};
         match msg {
-            Msg::Edits(EditKey | StartEdit | SaveEdits | Apply(true) | StartInsert | DoInsert | DeleteRow | NullSel | Paste | PasteText(_) | DuplicateRow) | Msg::Transfer(StartImport | DoImport) => {
+            Msg::Edits(EditKey | StartEdit | SaveEdits | Apply(true) | StartInsert | DoInsert | DeleteRow | NullSel | Paste | PasteText(_) | DuplicateRow | NewDocument | EditDocument) | Msg::Transfer(StartImport | DoImport) => {
                 self.read_only(self.active_tab().session.as_deref())
             }
             Msg::Transfer(ImportTable(s, _)) | Msg::Objects(KeyRun(s, _) | CountKeys(s, _)) => self.read_only(Some(s)),

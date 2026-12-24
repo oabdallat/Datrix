@@ -42,12 +42,23 @@ pub(crate) enum EditsMsg {
     DuplicateRow,
     /// Enter / F2 in the grid: edit the selected cell unless a dialog or page is on top.
     EditKey,
+    /// MongoDB: a new tab with an insert of a document like the grid's.
+    NewDocument,
+    /// MongoDB: read the selected row's document, then open it as an update in a new tab.
+    EditDocument,
+    /// The document [`EditsMsg::EditDocument`] read: (session, collection, `_id` and document columns).
+    DocumentRead(String, datrix_application::commands::documents::Source, Result<datrix_core::ResultSet, String>),
 }
 
 impl App {
     pub(crate) fn update_edits(&mut self, msg: EditsMsg) -> Task<Msg> {
         match msg {
             EditsMsg::EditKey if !self.grid_ready() => Task::none(),
+            // A document is edited whole, as JSON: there is no table to write a cell back to.
+            EditsMsg::EditKey | EditsMsg::StartEdit | EditsMsg::EditDocument if self.doc_source(self.active_tab()).is_some() => self.edit_document(),
+            EditsMsg::EditDocument => Task::none(),
+            EditsMsg::NewDocument => self.new_document(),
+            EditsMsg::DocumentRead(sess, src, r) => self.document_read(sess, src, r),
             EditsMsg::EditKey | EditsMsg::StartEdit => {
                 let id = self.active;
                 let Some(t) = self.tab(id) else { return Task::none() };
@@ -222,18 +233,30 @@ impl App {
                 t.pending.clear();
                 t.said = Some(said.clone());
                 self.status = said;
-                self.rerun(id)
+                self.reread_documents(id).unwrap_or_else(|| self.rerun(id))
             }
             Err((e, written)) => {
+                let said = format!("Change failed: {e}");
                 if let Some(t) = self.tab(id) {
                     t.changed = None;
                     t.insert_error = t.inserting.is_some().then(|| e.clone());
                     t.show_written(written); // and not undone
+                    t.said = Some(said.clone());
                 }
-                self.status = format!("Change failed: {e}");
-                Task::none()
+                self.status = said;
+                // A delete of documents has no transaction: some may have gone, so show what is left.
+                self.reread_documents(id).unwrap_or_else(Task::none)
             }
         }
+    }
+
+    /// Tab `id` shows documents: reads them again, and the sidebar's counts, after deleting some.
+    fn reread_documents(&mut self, id: u64) -> Option<Task<Msg>> {
+        let sess = self.tabs.iter().find(|t| t.id == id).filter(|t| self.doc_source(t).is_some())?.session.clone()?;
+        if let Some(t) = self.tab(id) {
+            t.confirm_delete = false;
+        }
+        Some(Task::batch([self.rerun(id), self.refresh(&sess)]))
     }
 
     /// Delete key: stage NULL in every selected cell.

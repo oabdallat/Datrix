@@ -1,6 +1,7 @@
 //! The results of a tab: the grid and the panes around it.
 
 mod browse;
+mod documents;
 pub(crate) mod edits;
 pub(crate) mod grid;
 pub(crate) mod import;

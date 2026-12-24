@@ -1152,6 +1152,7 @@ dependencies = [
  "datrix-mysql",
  "datrix-postgres",
  "datrix-sqlite",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]
