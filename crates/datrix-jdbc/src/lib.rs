@@ -578,6 +578,16 @@ mod tests {
             let r = datrix_application::commands::import_csv::run(a.as_mut(), &t, &p, Dialect::Fetch, false);
             assert!(r.is_err(), "{id}");
             assert_eq!(count(), "0", "{id}: a failed import leaves nothing: {r:?}");
+            if id == "oracle" {
+                // The rows are refused only by the COMMIT: what is written afterwards must count again.
+                let _ = a.execute("DROP TABLE dx_late", 1);
+                a.execute("CREATE TABLE dx_late(i INT UNIQUE DEFERRABLE INITIALLY DEFERRED)", 1).unwrap();
+                let e = datrix_application::commands::import_csv::run(a.as_mut(), &"DX_LATE".into(), &p, Dialect::Fetch, false).unwrap_err();
+                assert!(e.contains("commit failed"), "{e}");
+                a.execute("INSERT INTO dx_late VALUES (9)", 1).unwrap();
+                assert_eq!(b.execute("SELECT COUNT(*) FROM dx_late", 1).unwrap().rows[0][0].to_string(), "1");
+                a.execute("DROP TABLE dx_late", 1).unwrap();
+            }
             if id == "db2" {
                 b.execute("SET CURRENT LOCK TIMEOUT 2", 1).unwrap();
                 a.execute("BEGIN", 1).unwrap();

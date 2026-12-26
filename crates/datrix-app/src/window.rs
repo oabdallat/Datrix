@@ -131,11 +131,11 @@ impl App {
                 if stopped.is_empty() && job.is_none() {
                     return place();
                 }
-                self.status = "Stopping what still runs...".into();
+                self.status = if self.backup.job.as_ref().is_some_and(|j| j.ctl.must_end()) { "Datrix closes when the schema is there again..." } else { "Stopping what still runs..." }.into();
                 let wait = move || {
                     wait_free(&stopped);
                     if let Some(j) = job {
-                        crate::backup::wait_cleaned(&j);
+                        crate::backup::wait_cleaned(&j, std::time::Duration::from_secs(20));
                     }
                     Ok(())
                 };

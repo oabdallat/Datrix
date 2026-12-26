@@ -149,6 +149,9 @@ impl Dialog {
             };
             out.push(format!("\"{}\" holds {things} (tables, views and so on). Everything in it will be replaced.{undo}", self.word()));
         }
+        if !f.others.is_empty() {
+            out.push(format!("Other schemas lose what depends on this one, and it is not restored: {}.", datrix_backup::oracle::some(&f.others, 5)));
+        }
         if let (Some(made), Some(v)) = (f.info.major, f.version)
             && made > v.major
         {
@@ -174,10 +177,10 @@ fn suggested_name(engine: Engine, db: &str) -> String {
 }
 
 /// Waits until a stopped job has let go of its [`Control`] (the app holds one too): it may have production's data to delete
-/// on the server. Not for ever, as the server may be gone.
-pub(crate) fn wait_cleaned(ctl: &std::sync::Weak<Control>) {
-    let until = Instant::now() + std::time::Duration::from_secs(20);
-    while Instant::now() < until && ctl.strong_count() > 1 {
+/// on the server. No longer than `most`, as the server may be gone, unless it is at work that would leave a loss.
+pub(crate) fn wait_cleaned(ctl: &std::sync::Weak<Control>, most: std::time::Duration) {
+    let until = Instant::now() + most;
+    while ctl.strong_count() > 1 && (Instant::now() < until || ctl.upgrade().is_some_and(|c| c.must_end())) {
         std::thread::sleep(std::time::Duration::from_millis(30));
     }
 }
@@ -391,9 +394,17 @@ impl App {
             Err(e) => e,
         };
         if job.ctl.stopped() {
-            let left = e.split_once("\n\n").map_or(String::new(), |(_, left)| format!(" \u{b7} {left}"));
-            self.status = format!("Stopped: {}{left}", job.what);
-            return after;
+            let left = e.split_once("\n\n").map_or("", |(_, left)| left);
+            self.status = format!("Stopped: {}", job.what);
+            if !left.contains("\n\n") {
+                if !left.is_empty() {
+                    self.status.push_str(&format!(" \u{b7} {left}"));
+                }
+                return after;
+            }
+            // More than fits there, and said only now: whose rights are gone, for example.
+            let ask = self.open_confirm(Confirm { title: self.status.clone(), icon: (Ico::Alert, Tone::Warn), text: last_words(left), ok: "OK", danger: false, then: Msg::Noop, refocus: false });
+            return Task::batch([after, ask]);
         }
         self.status = format!("{} failed", job.what);
         // Not over a dialog the user has opened meanwhile.

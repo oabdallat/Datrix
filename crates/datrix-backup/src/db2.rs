@@ -2,7 +2,7 @@
 //! loses nothing. (`BACKUP DATABASE` could be started this way too, but `RESTORE` could not.)
 
 use crate::archive::{self, Archive, Manifest, Writer};
-use crate::oracle::{first, hex, list, number, rows, unhex, unique};
+use crate::oracle::{Right, first, hex, list, naming_rights, number, rows, unhex, unique};
 use crate::{Control, Engine, STOPPED};
 use datrix_core::{Connection, Dialect, Value};
 use serde::{Deserialize, Serialize};
@@ -199,9 +199,14 @@ fn literal(ty: Type, text: &str) -> Result<String, String> {
 }
 
 /// Generated statements that can run on an empty schema and have to before rows come. A table made from a query
-/// ([`MADE_FROM_QUERY`]), an alias or a constraint has to wait.
+/// ([`MADE_FROM_QUERY`]), an alias or a constraint has to wait. A function may have to be there for a table's generated
+/// column, or need a view that has to wait: see [`may_wait`].
 fn before_rows(s: &Statement) -> bool {
-    matches!(s.kind.as_str(), "SEQUENCE" | "TYPE") || (s.kind != MADE_FROM_QUERY && s.sql.starts_with("CREATE TABLE \""))
+    matches!(s.kind.as_str(), "SEQUENCE" | "TYPE") || may_wait(s) || (s.kind != MADE_FROM_QUERY && s.sql.starts_with("CREATE TABLE \""))
+}
+
+fn may_wait(s: &Statement) -> bool {
+    s.kind == "FUNCTION"
 }
 
 /// A table or index without the names of production's table spaces: `IN "A", "B"`, `INDEX IN "C"`, also of its partitions.
@@ -232,11 +237,16 @@ fn default_space(sql: &str) -> String {
     out
 }
 
+/// Condition on SYSCAT.TABLES: not the view that Db2 keeps for itself for an index on an expression.
+fn not_of_index(schema: &str) -> String {
+    format!("tabname NOT IN (SELECT viewname FROM SYSCAT.INDEXES WHERE viewschema = {} AND viewname IS NOT NULL)", q(schema))
+}
+
 /// Objects that work, by kind and name.
 fn objects(schema: &str) -> String {
     let s = q(schema);
     [
-        format!("SELECT CASE type WHEN 'T' THEN 'TABLE ' WHEN 'V' THEN 'VIEW ' WHEN 'S' THEN 'MQT ' WHEN 'A' THEN 'ALIAS ' ELSE 'OTHER ' END || tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND status = 'N'"),
+        format!("SELECT CASE type WHEN 'T' THEN 'TABLE ' WHEN 'V' THEN 'VIEW ' WHEN 'S' THEN 'MQT ' WHEN 'A' THEN 'ALIAS ' ELSE 'OTHER ' END || tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND status = 'N' AND {}", not_of_index(schema)),
         format!("SELECT 'INDEX ' || indname FROM SYSCAT.INDEXES WHERE tabschema = {s} AND indname NOT LIKE 'SQL%' AND indextype <> 'XPTH' AND indextype <> 'XRGN'"),
         format!("SELECT 'CONSTRAINT ' || tabname || '.' || constname FROM SYSCAT.TABCONST WHERE tabschema = {s} AND constname NOT LIKE 'SQL%'"),
         format!("SELECT 'ROUTINE ' || routinename || '(' || parm_count || ')' FROM SYSCAT.ROUTINES WHERE routineschema = {s} AND valid <> 'N' AND routinemodulename IS NULL AND origin NOT IN ('S', 'T')"),
@@ -317,10 +327,11 @@ fn structure(c: &mut dyn Connection, schema: &str) -> Result<Vec<Statement>, Str
     let r = r?;
     let described: BTreeSet<&str> = r.iter().filter_map(|r| r.get(3)).map(|n| n.trim_end()).collect();
     let s = q(schema);
+    let of_index = not_of_index(schema);
     let there = names(
         c,
         &format!(
-            "SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} UNION ALL SELECT specificname FROM SYSCAT.ROUTINES WHERE routineschema = {s} AND routinemodulename IS NULL AND origin NOT IN ('S', 'T') \
+            "SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {s} AND {of_index} UNION ALL SELECT specificname FROM SYSCAT.ROUTINES WHERE routineschema = {s} AND routinemodulename IS NULL AND origin NOT IN ('S', 'T') \
              UNION ALL SELECT trigname FROM SYSCAT.TRIGGERS WHERE trigschema = {s} UNION ALL SELECT seqname FROM SYSCAT.SEQUENCES WHERE seqschema = {s} AND seqtype = 'S' \
              UNION ALL SELECT varname FROM SYSCAT.VARIABLES WHERE varschema = {s} UNION ALL SELECT typename FROM SYSCAT.DATATYPES WHERE typeschema = {s}"
         ),
@@ -444,7 +455,7 @@ pub fn backup(c: &mut dyn Connection, major: u32, schema: &str, block_changes: b
     let tables = tables(c, schema, &mut limits)?;
     let structure = structure(c, schema)?;
     m.valid = names(c, &format!("SELECT * FROM ({}) ORDER BY 1", objects(schema)))?;
-    let who = with_rights(c, schema)?;
+    let who: Vec<String> = rights(c, schema)?.into_iter().map(|(who, _)| who).collect::<BTreeSet<_>>().into_iter().collect();
     if !who.is_empty() {
         limits.push(format!("Rights that these accounts have on tables, views and other objects are not part of the backup: {}.", list(&who)));
     }
@@ -472,10 +483,11 @@ pub fn backup(c: &mut dyn Connection, major: u32, schema: &str, block_changes: b
     Ok(limits)
 }
 
-/// Accounts with rights on objects of the schema, which go with these objects.
-fn with_rights(c: &mut dyn Connection, schema: &str) -> Result<Vec<String>, String> {
-    let of = [("TABAUTH", "tabschema"), ("ROUTINEAUTH", "schema"), ("SEQUENCEAUTH", "seqschema"), ("VARIABLEAUTH", "varschema")];
-    names(c, &of.map(|(view, col)| format!("SELECT grantee FROM SYSCAT.{view} WHERE {col} = {} AND grantortype <> 'S'", q(schema))).join(" UNION "))
+/// Rights of accounts on objects of the schema, which go with these objects.
+fn rights(c: &mut dyn Connection, schema: &str) -> Result<Vec<Right>, String> {
+    let of = [("TABAUTH", "tabschema", "tabname"), ("ROUTINEAUTH", "schema", "specificname"), ("SEQUENCEAUTH", "seqschema", "seqname"), ("VARIABLEAUTH", "varschema", "varname")];
+    let sql = of.map(|(view, col, name)| format!("SELECT grantee, '{view} ' || COALESCE({name}, '*') FROM SYSCAT.{view} WHERE {col} = {} AND grantortype <> 'S'", q(schema)));
+    Ok(rows(c, &sql.join(" UNION "), 1_000_000)?.into_iter().filter_map(|r| <[String; 2]>::try_from(r).ok()).map(|[who, what]| (who.trim_end().into(), what)).collect())
 }
 
 /// Copies every table; the names of those that were written to meanwhile.
@@ -527,22 +539,25 @@ pub fn restore(
     let mut zip = archive::open(from)?;
     let structure: Vec<Statement> = serde_json::from_reader(BufReader::new(zip.by_name(STRUCTURE).map_err(|e| e.to_string())?)).map_err(|e| e.to_string())?;
     let (early, late): (Vec<_>, Vec<_>) = structure.into_iter().partition(before_rows);
-    let who = with_rights(c, schema)?;
-    prepare(c)?;
-    create(c, early, ctl)?;
-    for i in 0..m.rows.len() {
-        load(c, schema, &mut zip, &mut archive::open(from)?, i, ctl)?;
-    }
-    create(c, late, ctl)?;
-    for t in names(c, &format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {} AND type = 'S'", q(schema)))? {
-        run_again(c, &format!("REFRESH TABLE {}.{}", id(schema), id(&t)))?;
-    }
-    verify(c, schema, &m)?;
-    Ok(if who.is_empty() { vec![] } else { vec![format!("Rights on the replaced tables, views and other objects are gone. Give them again to: {}.", list(&who))] })
+    naming_rights(c, schema, rights, |c| {
+        prepare(c)?;
+        let mut rest = create(c, early, may_wait, ctl)?;
+        for i in 0..m.rows.len() {
+            load(c, schema, &mut zip, &mut archive::open(from)?, i, ctl)?;
+        }
+        rest.extend(late);
+        create(c, rest, |_| false, ctl)?;
+        for t in names(c, &format!("SELECT tabname FROM SYSCAT.TABLES WHERE tabschema = {} AND type = 'S'", q(schema)))? {
+            run_again(c, &format!("REFRESH TABLE {}.{}", id(schema), id(&t)))?;
+        }
+        verify(c, schema, &m)?;
+        Ok(vec![])
+    })
 }
 
 /// Runs statements in order; those that fail are tried again after the others, as they may need one of them.
-fn create(c: &mut dyn Connection, mut todo: Vec<Statement>, ctl: &Control) -> Result<(), String> {
+/// Returns those that nothing helped, if all of them `may_stay`.
+fn create(c: &mut dyn Connection, mut todo: Vec<Statement>, may_stay: fn(&Statement) -> bool, ctl: &Control) -> Result<Vec<Statement>, String> {
     let mut place = String::new();
     while !todo.is_empty() {
         let (before, mut why) = (todo.len(), String::new());
@@ -559,18 +574,21 @@ fn create(c: &mut dyn Connection, mut todo: Vec<Statement>, ctl: &Control) -> Re
             let made = matches!(s.kind.as_str(), "TABLE" | "INDEX" | MADE_FROM_QUERY) && s.sql.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("CREATE"));
             let sql = if made { default_space(&s.sql) } else { s.sql.clone() };
             if let Err(e) = run_again(c, &sql) {
-                if why.is_empty() {
+                if why.is_empty() && !may_stay(&s) {
                     why = format!("{e}\n{}", s.sql.trim().chars().take(300).collect::<String>());
                 }
                 again.push(s);
             }
         }
         if again.len() == before {
+            if again.iter().all(may_stay) {
+                return Ok(again);
+            }
             return Err(format!("Db2 could not create {before} of the schema's objects:\n{why}"));
         }
         todo = again;
     }
-    Ok(())
+    Ok(vec![])
 }
 
 fn next_line(from: &mut dyn BufRead) -> Result<Option<String>, String> {
@@ -725,9 +743,9 @@ mod tests {
     fn a_deadlock_is_tried_again() {
         let table = || vec![Statement { kind: "TABLE".into(), sql: "CREATE TABLE \"S\".\"T\" (I INT)".into(), schema: String::new() }];
         let mut c = Busy(2, vec![]);
-        create(&mut c, table(), &Control::default()).unwrap();
+        create(&mut c, table(), |_| false, &Control::default()).unwrap();
         assert_eq!(c.1.len(), 3);
-        assert!(create(&mut Busy(99, vec![]), table(), &Control::default()).unwrap_err().contains("-911"), "not forever");
+        assert!(create(&mut Busy(99, vec![]), table(), |_| false, &Control::default()).unwrap_err().contains("-911"), "not forever");
         // While changes are blocked, a statement rolled back has given up the locks.
         let mut c = Busy(1, vec![]);
         assert!(run(&mut c, "LOCK TABLE t IN SHARE MODE").is_err() && c.1.len() == 1);

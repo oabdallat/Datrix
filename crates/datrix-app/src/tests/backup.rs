@@ -300,7 +300,7 @@ fn db2_blocks_changes_only_if_asked_to() {
 
 fn found(engine: Engine, holds: Holds, folders: &[&str]) -> Found {
     let info = FileInfo { engine, mariadb: false, major: Some(23), database: Some("SHOP".into()), made: None };
-    Found { info, version: Some(Version { major: 23, mariadb: false }), holds, folders: folders.iter().map(|f| f.to_string()).collect() }
+    Found { info, version: Some(Version { major: 23, mariadb: false }), holds, others: vec![], folders: folders.iter().map(|f| f.to_string()).collect() }
 }
 
 #[test]
@@ -340,4 +340,58 @@ fn limits_of_a_restore_are_called_that() {
     let _job = app.update(Msg::Backup(Go));
     msg(&mut app, Done(Ok("Restored s.zip into SHOP\n\nleft out: x".into())));
     assert!(said(&app).contains("left out: x") && app.confirm.as_ref().unwrap().title == "The restore has limits");
+}
+
+#[test]
+fn what_other_schemas_lose_is_said_before() {
+    let mut app = schemas(&[]);
+    msg(&mut app, RestoreFrom("db2".into(), "SHOP".into(), Some("s.zip".into())));
+    let n = app.backup.look;
+    let others = (1..=7).map(|i| format!("foreign key B.T.FK{i}")).collect();
+    msg(&mut app, Looked(n, Ok(Found { others, ..found(Engine::Db2, Holds::Objects(3), &[]) })));
+    drawn(&mut app);
+    let w = app.backup.dialog.as_ref().unwrap().warnings().join("\n");
+    assert!(w.contains("foreign key B.T.FK1, ") && w.contains("and 2 more"), "{w}");
+}
+
+/// What a stopped restore took from others is said nowhere else, so it gets a dialog.
+#[test]
+fn a_stopped_restore_says_what_is_gone() {
+    let mut app = schemas(&[]);
+    let mut stop = |e: &str| {
+        msg(&mut app, RestoreFrom("db2".into(), "SHOP".into(), Some("s.zip".into())));
+        let n = app.backup.look;
+        msg(&mut app, Looked(n, Ok(found(Engine::Db2, Holds::Empty, &[]))));
+        let _job = app.update(Msg::Backup(Go));
+        msg(&mut app, Stop);
+        msg(&mut app, Done(Err(e.into())));
+        (app.status.clone(), app.confirm.take().map(|c| c.text))
+    };
+    assert_eq!(stop("stopped\n\nSHOP is incomplete now"), ("Stopped: Restoring SHOP \u{b7} SHOP is incomplete now".into(), None));
+    let (status, text) = stop("stopped\n\nRights are gone: APP_RO.\n\nSHOP is incomplete now");
+    assert!(status == "Stopped: Restoring SHOP" && text.as_ref().is_some_and(|t| t.contains("APP_RO") && t.contains("incomplete")), "{status} {text:?}");
+}
+
+/// Quitting between the drop of a Db2 schema and its creation would lose it.
+#[test]
+fn quitting_waits_for_work_that_must_not_end_half_way() {
+    use datrix_backup::Control;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    let ctl = Arc::new(Control::default());
+    let (job, app) = (ctl.clone(), Arc::downgrade(&ctl));
+    let (started, wait) = std::sync::mpsc::channel();
+    let t = std::thread::spawn(move || {
+        let _ = job.to_the_end(|| {
+            started.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(600));
+            Ok::<_, String>(())
+        });
+        std::thread::sleep(Duration::from_secs(3));
+    });
+    wait.recv().unwrap();
+    let begun = Instant::now();
+    crate::backup::wait_cleaned(&app, Duration::from_millis(100));
+    assert!((500..2500).contains(&begun.elapsed().as_millis()), "until that work is done, and no longer: {:?}", begun.elapsed());
+    t.join().unwrap();
 }

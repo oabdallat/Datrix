@@ -156,6 +156,41 @@ pub(crate) fn links(c: &mut dyn Connection, schema: &str) -> Result<u64> {
     count(c, &format!("SELECT COUNT(*) FROM all_objects WHERE object_type = 'DATABASE LINK' AND owner = {} AND owner <> USER", Dialect::Fetch.quote_str(schema)))
 }
 
+/// Oracle and Db2: things of other schemas that go when schema `db` is emptied, and that its backup does not bring back.
+/// An Oracle account without the right to read the catalog sees only some of them.
+pub fn outside(c: &mut dyn Connection, p: Product, db: &str) -> Result<Vec<String>> {
+    let s = Dialect::Fetch.quote_str(db);
+    let oracle = |v: &str| {
+        format!(
+            "SELECT 'foreign key ' || owner || '.' || table_name || '.' || constraint_name AS what FROM {v}_constraints WHERE constraint_type = 'R' AND r_owner = {s} AND owner <> {s} \
+             UNION SELECT 'trigger ' || owner || '.' || trigger_name FROM {v}_triggers WHERE table_owner = {s} AND owner <> {s} \
+             UNION SELECT 'index ' || owner || '.' || index_name FROM {v}_indexes WHERE table_owner = {s} AND owner <> {s} \
+             UNION SELECT 'columns of table ' || owner || '.' || name || ' with a type from here' FROM {v}_dependencies WHERE referenced_owner = {s} AND referenced_type = 'TYPE' AND type = 'TABLE' AND owner <> {s} ORDER BY 1"
+        )
+    };
+    let rs = match p {
+        Product::Oracle => c.execute(&oracle("dba"), 100_000).or_else(|_| c.execute(&oracle("all"), 100_000))?,
+        Product::Db2 => c.execute(
+            &format!(
+                "SELECT 'foreign key ' || RTRIM(tabschema) || '.' || tabname || '.' || constname FROM SYSCAT.REFERENCES WHERE reftabschema = {s} AND tabschema <> {s} \
+                 UNION SELECT 'query table ' || RTRIM(tabschema) || '.' || tabname FROM SYSCAT.TABDEP WHERE dtype = 'S' AND bschema = {s} AND tabschema <> {s} ORDER BY 1"
+            ),
+            100_000,
+        )?,
+        _ => return Ok(vec![]),
+    };
+    Ok(rs.rows.into_iter().filter_map(|r| r.into_iter().next()).map(|v| v.to_string()).collect())
+}
+
+/// Those of `before`, an earlier answer of [`outside`], that are gone. All of them if the server does not answer any more.
+pub fn lost(c: &mut dyn Connection, p: Product, db: &str, mut before: Vec<String>) -> Vec<String> {
+    if !before.is_empty() {
+        let now = outside(c, p, db).unwrap_or_default();
+        before.retain(|o| !now.contains(o));
+    }
+    before
+}
+
 /// [`exists`] and [`objects`] in one, where `c` can see every database.
 pub fn holds(c: &mut dyn Connection, p: Product, db: &str) -> Result<Holds> {
     if !exists(c, p, db)? {

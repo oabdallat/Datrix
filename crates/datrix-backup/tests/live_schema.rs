@@ -226,6 +226,57 @@ fn oracle_another_name_by_an_administrator() {
     run(sys.as_mut(), &["DROP USER DATRIX_BK_B CASCADE", "DROP USER DATRIX_BK_C CASCADE"]);
 }
 
+/// The target holds what a plain DROP does not remove, and other schemas depend on it.
+#[test]
+fn oracle_replaces_queues_and_says_what_others_lose() {
+    let Some(mut conn) = oracle_system(false) else { return };
+    let sys = conn.as_mut();
+    let d = Dir::new("ora-queue");
+    for name in ["DATRIX_BK_E", "DATRIX_BK_F", "DATRIX_BK_G", "DATRIX_BK_H"] {
+        oracle_user(false, name, "x");
+    }
+    run(
+        sys,
+        &[
+            // An identity column does not tie the backup to its schema.
+            "CREATE TABLE DATRIX_BK_E.cust(id INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, n INT)",
+            "INSERT INTO DATRIX_BK_E.cust(n) VALUES (5)",
+            "GRANT SELECT ON DATRIX_BK_E.cust TO DATRIX_BK_G, DATRIX_BK_H",
+            "CREATE TABLE DATRIX_BK_F.cust(id INT PRIMARY KEY)",
+            "GRANT SELECT, INSERT, REFERENCES ON DATRIX_BK_F.cust TO DATRIX_BK_G",
+            "GRANT SELECT ON DATRIX_BK_F.cust TO DATRIX_BK_H",
+            "CREATE TABLE DATRIX_BK_G.orders(id INT, CONSTRAINT fk_cust FOREIGN KEY (id) REFERENCES DATRIX_BK_F.cust)",
+            "CREATE TRIGGER DATRIX_BK_G.watch BEFORE INSERT ON DATRIX_BK_F.cust BEGIN NULL; END;",
+            "BEGIN DBMS_AQADM.CREATE_QUEUE_TABLE('DATRIX_BK_F.QT', 'RAW', multiple_consumers => TRUE); DBMS_AQADM.CREATE_QUEUE('DATRIX_BK_F.Q1', 'DATRIX_BK_F.QT'); DBMS_AQADM.START_QUEUE('DATRIX_BK_F.Q1'); END;",
+            "BEGIN DBMS_RULE_ADM.CREATE_EVALUATION_CONTEXT('DATRIX_BK_F.EC'); DBMS_RULE_ADM.CREATE_RULE_SET('DATRIX_BK_F.RS', 'DATRIX_BK_F.EC'); DBMS_RULE_ADM.CREATE_RULE('DATRIX_BK_F.R1', '1=1'); \
+             DBMS_RULE_ADM.ADD_RULE('DATRIX_BK_F.R1', 'DATRIX_BK_F.RS'); END;",
+            "BEGIN DBMS_SCHEDULER.CREATE_GROUP('DATRIX_BK_F.GR', 'DB_DEST', 'LOCAL'); END;",
+        ],
+    );
+    // This account may not drop a queue: that is found before anything else is gone.
+    let mut own = connect(ORACLE, false, "DATRIX_BK_F", "x").unwrap().unwrap();
+    let holds = backup_target::holds(own.as_mut(), Product::Oracle, "DATRIX_BK_F").unwrap();
+    let e = prepare_target::execute(own.as_mut(), Product::Oracle, "DATRIX_BK_F", holds).unwrap_err().to_string();
+    assert!(e.contains("DBMS_AQADM"), "{e}");
+    assert_eq!(backup_target::holds(own.as_mut(), Product::Oracle, "DATRIX_BK_F").unwrap(), holds);
+    // Nor may it read the catalog: what it sees is enough to go on.
+    backup_target::outside(own.as_mut(), Product::Oracle, "DATRIX_BK_F").unwrap();
+    drop(own);
+
+    let others = backup_target::outside(sys, Product::Oracle, "DATRIX_BK_F").unwrap();
+    assert_eq!(others, ["foreign key DATRIX_BK_G.ORDERS.FK_CUST", "trigger DATRIX_BK_G.WATCH"]);
+    let file = d.0.join("e.zip");
+    assert_eq!(oracle_backup(sys, "DATRIX_BK_E", &file, &Control::default()), Ok(vec![]));
+    let limits = oracle_restore(sys, "DATRIX_BK_F", &file, &Control::default()).unwrap();
+    assert!(limits.len() == 1 && limits[0].contains("DATRIX_BK_G") && !limits[0].contains("DATRIX_BK_H"), "H has its right again: {limits:?}");
+    assert_eq!(backup_target::lost(sys, Product::Oracle, "DATRIX_BK_F", others.clone()), others);
+    run(sys, &["INSERT INTO DATRIX_BK_F.cust(n) VALUES (6)"]);
+    assert_eq!(rows(sys, "SELECT id, n FROM DATRIX_BK_F.cust ORDER BY id"), ["1|5", "2|6"]);
+    assert_eq!(backup_target::objects(sys, Product::Oracle, "DATRIX_BK_F").unwrap(), 1);
+    no_job_left(sys);
+    run(sys, &["DROP USER DATRIX_BK_G CASCADE", "DROP USER DATRIX_BK_H CASCADE", "DROP USER DATRIX_BK_F CASCADE", "DROP USER DATRIX_BK_E CASCADE"]);
+}
+
 #[test]
 fn oracle_stops() {
     let Some(mut sys) = oracle_system(false) else { return };
@@ -473,6 +524,53 @@ fn db2_blocks_changes_and_stops() {
     assert_eq!(db2_restore(c, "DATRIX_BK_C", &to, &ctl), Err(STOPPED.into()));
     t.join().unwrap();
     db2_drop(conn, false, "DATRIX_BK_C");
+}
+
+#[test]
+fn db2_functions_in_tables_and_what_others_lose() {
+    let _shared = SPACES.read().unwrap_or_else(PoisonError::into_inner);
+    let Some(mut conn) = db2_connect(false) else { return };
+    let c = conn.as_mut();
+    let d = Dir::new("db2-function");
+    let file = d.0.join("g.zip");
+    for s in ["DATRIX_BK_H", "DATRIX_BK_G"] {
+        db2_empty(c, s);
+    }
+    run(
+        c,
+        &[
+            "CREATE FUNCTION DATRIX_BK_G.twice(a INT) RETURNS INT DETERMINISTIC NO EXTERNAL ACTION CONTAINS SQL RETURN a * 2",
+            "CREATE TABLE DATRIX_BK_G.t(i INT NOT NULL PRIMARY KEY, name VARCHAR(20), g INT GENERATED ALWAYS AS (DATRIX_BK_G.twice(i)))",
+            "INSERT INTO DATRIX_BK_G.t(i, name) VALUES (4, 'a')",
+            // Db2 keeps a view of its own for it.
+            "CREATE INDEX DATRIX_BK_G.up ON DATRIX_BK_G.t(UPPER(name))",
+            // This one can only be made after the rows.
+            "CREATE VIEW DATRIX_BK_G.v AS SELECT g FROM DATRIX_BK_G.t",
+            "CREATE FUNCTION DATRIX_BK_G.total() RETURNS INT READS SQL DATA RETURN SELECT SUM(g) FROM DATRIX_BK_G.v",
+            "GRANT SELECT ON DATRIX_BK_G.t TO USER appuser",
+            "CREATE TABLE DATRIX_BK_H.child(i INT, CONSTRAINT fk_t FOREIGN KEY (i) REFERENCES DATRIX_BK_G.t)",
+            "CREATE TABLE DATRIX_BK_H.sums AS (SELECT COUNT(*) n FROM DATRIX_BK_G.t) DATA INITIALLY DEFERRED REFRESH DEFERRED",
+        ],
+    );
+    db2_backup(c, "DATRIX_BK_G", false, &file, &Control::default()).unwrap();
+    let others = backup_target::outside(c, Product::Db2, "DATRIX_BK_G").unwrap();
+    assert_eq!(others, ["foreign key DATRIX_BK_H.CHILD.FK_T", "query table DATRIX_BK_H.SUMS"]);
+    // Stopped when the old objects are gone: this is the only time that anybody can say whose rights went with them.
+    let ctl = Control::default();
+    let major = backup_target::version(c, Product::Db2).unwrap().0;
+    let e = db2::restore(c, major, "DATRIX_BK_G", &file, &ctl, &mut |c| {
+        let holds = backup_target::holds(c, Product::Db2, "DATRIX_BK_G").map_err(|e| e.to_string())?;
+        ctl.stop();
+        prepare_target::execute(c, Product::Db2, "DATRIX_BK_G", holds).map_err(|e| e.to_string())
+    })
+    .unwrap_err();
+    assert!(e.starts_with(STOPPED) && e.contains("\n\n") && e.contains("APPUSER"), "{e}");
+    assert_eq!(backup_target::lost(c, Product::Db2, "DATRIX_BK_G", others.clone()), others);
+    assert_eq!(db2_restore(c, "DATRIX_BK_G", &file, &Control::default()), Ok(vec![]));
+    assert_eq!(rows(c, "SELECT i, name, g, DATRIX_BK_G.total() FROM DATRIX_BK_G.t"), ["4|a|8|8"]);
+    assert_eq!(rows(c, "SELECT COUNT(*) FROM SYSCAT.INDEXES WHERE tabschema = 'DATRIX_BK_G' AND indname = 'UP' AND viewname IS NOT NULL"), ["1"]);
+    db2_drop(conn, false, "DATRIX_BK_H");
+    db2_drop(db2_connect(false).unwrap(), false, "DATRIX_BK_G");
 }
 
 #[test]

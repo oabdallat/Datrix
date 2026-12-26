@@ -6,6 +6,8 @@ use datrix_core::{Connection, Dialect, ResultSet, Value};
 
 /// Drops everything in an Oracle schema but the account itself, over and over until nothing more goes: an object may need
 /// another one gone first. A link can only be dropped by its owner; for others it stays.
+/// Queues and rules come first, and an error with them ends it: Oracle drops them only through packages, which not every
+/// account may use (so they are called by name: else the whole block would not even compile), and nothing else is gone yet.
 fn empty_oracle(schema: &str) -> String {
     format!(
         r#"DECLARE
@@ -13,6 +15,14 @@ fn empty_oracle(schema: &str) -> String {
   TYPE names IS TABLE OF VARCHAR2(400);
   kinds names; objs names; o VARCHAR2(400); n PLS_INTEGER; before PLS_INTEGER := -1;
 BEGIN
+  FOR t IN (SELECT queue_table FROM all_queue_tables WHERE owner = s) LOOP
+    EXECUTE IMMEDIATE 'BEGIN DBMS_AQADM.DROP_QUEUE_TABLE(:1, TRUE); END;' USING '"' || s || '"."' || t.queue_table || '"';
+  END LOOP;
+  FOR r IN (SELECT object_type, object_name FROM all_objects WHERE owner = s AND object_type IN ('RULE SET', 'RULE', 'EVALUATION CONTEXT')
+      ORDER BY CASE object_type WHEN 'RULE SET' THEN 1 WHEN 'RULE' THEN 2 ELSE 3 END) LOOP
+    EXECUTE IMMEDIATE 'BEGIN DBMS_RULE_ADM.DROP_' || REPLACE(r.object_type, ' ', '_') || '(:1, ' || CASE r.object_type WHEN 'RULE SET' THEN 'FALSE' ELSE 'TRUE' END || '); END;'
+      USING '"' || s || '"."' || r.object_name || '"';
+  END LOOP;
   LOOP
     SELECT object_type, object_name BULK COLLECT INTO kinds, objs FROM all_objects
       WHERE owner = s AND {ORACLE_OBJECTS} AND (object_type <> 'DATABASE LINK' OR s = USER)
@@ -28,6 +38,9 @@ BEGIN
           WHEN 'PROGRAM' THEN DBMS_SCHEDULER.DROP_PROGRAM(o, TRUE);
           WHEN 'SCHEDULE' THEN DBMS_SCHEDULER.DROP_SCHEDULE(o, TRUE);
           WHEN 'CHAIN' THEN DBMS_SCHEDULER.DROP_CHAIN(o, TRUE);
+          WHEN 'SCHEDULER GROUP' THEN DBMS_SCHEDULER.DROP_GROUP(o, TRUE);
+          WHEN 'FILE WATCHER' THEN DBMS_SCHEDULER.DROP_FILE_WATCHER(o, TRUE);
+          WHEN 'MINING MODEL' THEN EXECUTE IMMEDIATE 'BEGIN DBMS_DATA_MINING.DROP_MODEL(:1, TRUE); END;' USING o;
           WHEN 'TABLE' THEN EXECUTE IMMEDIATE 'DROP TABLE ' || o || ' CASCADE CONSTRAINTS PURGE';
           WHEN 'TYPE' THEN EXECUTE IMMEDIATE 'DROP TYPE ' || o || ' FORCE';
           WHEN 'DATABASE LINK' THEN EXECUTE IMMEDIATE 'DROP DATABASE LINK "' || objs(i) || '"';

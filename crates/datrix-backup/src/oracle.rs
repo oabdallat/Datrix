@@ -301,7 +301,7 @@ fn naming_itself(c: &mut dyn Connection, schema: &str) -> Result<Vec<String>, St
         format!("SELECT type || ' ' || name, text FROM all_source WHERE owner = {s}"),
         format!("SELECT 'VIEW ' || view_name, text FROM all_views WHERE owner = {s}"),
         format!("SELECT 'MATERIALIZED VIEW ' || mview_name, query FROM all_mviews WHERE owner = {s}"),
-        format!("SELECT 'TABLE ' || table_name, data_default FROM all_tab_columns WHERE owner = {s} AND data_default IS NOT NULL"),
+        format!("SELECT 'TABLE ' || table_name, data_default FROM all_tab_columns WHERE owner = {s} AND data_default IS NOT NULL AND identity_column = 'NO'"), // (Oracle names an identity's sequence with its schema.)
         format!("SELECT 'TABLE ' || table_name, search_condition FROM all_constraints WHERE owner = {s} AND constraint_type = 'C'"),
         format!("SELECT 'INDEX ' || index_name, column_expression FROM all_ind_expressions WHERE index_owner = {s}"),
     ];
@@ -331,8 +331,57 @@ fn column(c: &mut dyn Connection, sql: &str) -> Result<Vec<String>, String> {
 }
 
 pub(crate) fn list(names: &[String]) -> String {
-    let more = names.len().saturating_sub(5);
+    some(names, 5)
+}
+
+/// The first `most` names, and how many more there are.
+pub fn some(names: &[String], most: usize) -> String {
+    let more = names.len().saturating_sub(most);
     format!("{}{}", names[..names.len() - more].join(", "), if more > 0 { format!(" and {more} more") } else { String::new() })
+}
+
+/// A right on an object: the account that has it, and what it is.
+pub(crate) type Right = (String, String);
+
+/// Does the part of a restore that replaces the old objects of `schema`. Its result, or its error, names the accounts whose
+/// `rights` on them are gone: the next try cannot tell any more.
+pub(crate) fn naming_rights(
+    c: &mut dyn Connection,
+    schema: &str,
+    rights: fn(&mut dyn Connection, &str) -> Result<Vec<Right>, String>,
+    replace: impl FnOnce(&mut dyn Connection) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    let before = rights(c, schema)?;
+    let r = replace(c);
+    if before.is_empty() {
+        return r;
+    }
+    let now: BTreeSet<Right> = rights(c, schema).unwrap_or_default().into_iter().collect();
+    let who: BTreeSet<String> = before.into_iter().filter(|x| !now.contains(x)).map(|(who, _)| who).collect();
+    if who.is_empty() {
+        return r;
+    }
+    let gone = format!("Rights on the replaced tables, views and other objects are gone. Give them again to: {}.", some(&who.into_iter().collect::<Vec<_>>(), 20));
+    match r {
+        Ok(mut limits) => {
+            limits.push(gone);
+            Ok(limits)
+        }
+        Err(e) => Err(format!("{e}\n\n{gone}")),
+    }
+}
+
+/// Only an account that may read the catalog sees those on another one's objects.
+fn rights(c: &mut dyn Connection, schema: &str) -> Result<Vec<Right>, String> {
+    let sql = |views: &str, owner: &str| {
+        format!(
+            "SELECT grantee, privilege || ' ' || table_name FROM {views}_tab_privs WHERE {owner} = {s} AND table_name NOT LIKE 'BIN$%' \
+             UNION SELECT grantee, privilege || ' ' || table_name || '.' || column_name FROM {views}_col_privs WHERE {owner} = {s} AND table_name NOT LIKE 'BIN$%'",
+            s = q(schema)
+        )
+    };
+    let r = rows(c, &sql("dba", "owner"), 1_000_000).or_else(|_| rows(c, &sql("all", "table_schema"), 1_000_000))?;
+    Ok(r.into_iter().filter_map(|r| <[String; 2]>::try_from(r).ok()).map(|[who, what]| (who, what)).collect())
 }
 
 /// Backs up `schema` of a server of version `major`, by way of its `folder` (a DIRECTORY). What the user has to know about
@@ -460,7 +509,7 @@ pub fn restore(
         ));
     }
     let files = ServerFiles { folder, job: unique("DTX") };
-    let r = import(c, &files, schema, from, &m, ctl, prepare);
+    let r = naming_rights(c, schema, rights, |c| import(c, &files, schema, from, &m, ctl, prepare));
     let (mut limits, left) = files.clean(c, r)?;
     limits.extend(left);
     Ok(limits)

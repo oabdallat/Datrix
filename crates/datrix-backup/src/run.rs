@@ -24,6 +24,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub struct Control {
     bytes: AtomicU64,
     stop: AtomicBool,
+    must_end: AtomicBool,
     children: Mutex<Vec<Arc<Mutex<Child>>>>,
 }
 
@@ -57,6 +58,16 @@ impl Control {
             work()
         });
         if r.is_err() && self.stopped() { Err(STOPPED.into()) } else { r }
+    }
+    /// Runs `work`, which leaves something lost if the program ends in the middle of it: [`must_end`](Self::must_end) says so.
+    pub fn to_the_end<T>(&self, work: impl FnOnce() -> T) -> T {
+        self.must_end.store(true, Ordering::SeqCst);
+        let r = work();
+        self.must_end.store(false, Ordering::SeqCst);
+        r
+    }
+    pub fn must_end(&self) -> bool {
+        self.must_end.load(Ordering::SeqCst)
     }
     /// Bytes copied so far.
     pub fn bytes(&self) -> u64 {

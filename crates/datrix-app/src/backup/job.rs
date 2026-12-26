@@ -14,6 +14,8 @@ pub(crate) struct Found {
     /// Of the target's server; None for SQLite.
     pub(crate) version: Option<Version>,
     pub(crate) holds: Holds,
+    /// Things of other schemas that go with those in the target.
+    pub(crate) others: Vec<String>,
     /// Oracle: folders on the server that this account may use.
     pub(crate) folders: Vec<String>,
 }
@@ -73,7 +75,7 @@ pub(super) fn look(reg: &Registry, full: &ConnectionConfig, file: &Path, db: &st
     let e = engine(full)?;
     let Some(p) = product(e) else {
         info.fits(e, false)?;
-        return Ok(Found { info, version: None, holds: sqlite_holds(db)?, folders: vec![] });
+        return Ok(Found { info, version: None, holds: sqlite_holds(db)?, others: vec![], folders: vec![] });
     };
     let (mut c, _, _hold) = open_fresh(reg, full.clone())?;
     let v = version(c.as_mut(), p)?;
@@ -82,8 +84,9 @@ pub(super) fn look(reg: &Registry, full: &ConnectionConfig, file: &Path, db: &st
     if e.by_schema() && holds == Holds::Missing {
         return Err(prepare_target::missing(p, db));
     }
+    let others = backup_target::outside(c.as_mut(), p, db).map_err(|e| e.to_string())?;
     let folders = if p == Product::Oracle { backup_target::folders(c.as_mut()).map_err(|e| e.to_string())? } else { vec![] };
-    Ok(Found { info, version: Some(v), holds, folders })
+    Ok(Found { info, version: Some(v), holds, others, folders })
 }
 
 pub(super) fn folders(reg: &Registry, full: ConnectionConfig) -> Result<Vec<String>, String> {
@@ -175,16 +178,19 @@ pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, folder: 
         let (mut c, cfg, _hold) = open_fresh(reg, full.clone())?;
         let v = version(c.as_mut(), p)?;
         let mut touched = false;
+        let mut others = vec![];
         let mut prepare = |c: &mut dyn Connection| {
             let mut tried = false;
             // A Db2 schema is dropped and made again with its rights, which a cancel in between would lose.
             // shortcut: so Stop waits there, for a lock too; let it end only the drop if someone needs that.
             let cancel = if p == Product::Db2 { None } else { c.canceller() };
-            let r = ctl.interruptible(cancel, || {
+            let work = || {
                 same(holds(reg, &full, c, p, db)?)?;
+                others = backup_target::outside(c, p, db).map_err(|e| e.to_string())?;
                 tried = true;
                 prepare_target::execute(c, p, db, shown).map_err(|e| e.to_string())
-            });
+            };
+            let r = if p == Product::Db2 { ctl.to_the_end(|| ctl.interruptible(cancel, work)) } else { ctl.interruptible(cancel, work) };
             // Refused or stopped, it may not have changed anything yet.
             touched = tried && (r.is_ok() || holds(reg, &full, c, p, db).ok() != Some(shown));
             r
@@ -194,6 +200,19 @@ pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, folder: 
             Product::Oracle => oracle::restore(c, v.major, db, folder.ok_or(NO_FOLDER)?, from, ctl, &mut prepare),
             Product::Db2 => db2::restore(c, v.major, db, from, ctl, &mut prepare),
             _ => datrix_backup::restore(&Server::new(&cfg)?, v, db, from, ctl, &mut || prepare(c)).map(|()| vec![]),
+        };
+        let others = backup_target::lost(c, p, db, others);
+        let r = if others.is_empty() {
+            r
+        } else {
+            let gone = format!("These went with the replaced objects, and their owners have to make them again: {}.", oracle::some(&others, 20));
+            match r {
+                Ok(mut l) => {
+                    l.push(gone);
+                    Ok(l)
+                }
+                Err(e) => Err(format!("{e}\n\n{gone}")),
+            }
         };
         // (PostgreSQL undoes everything.)
         limits = r.map_err(|e| if touched && p != Product::Postgres { format!("{e}\n\n{db} is incomplete now: restore it again.") } else { e })?;
