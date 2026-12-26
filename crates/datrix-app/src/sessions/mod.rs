@@ -88,35 +88,6 @@ impl std::ops::DerefMut for Held {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use datrix_core::ResultSet;
-
-    /// A driver that cannot say whether a transaction is open.
-    struct Silent;
-    impl Connection for Silent {
-        fn execute(&mut self, _: &str, _: usize) -> datrix_core::Result<ResultSet> {
-            Ok(ResultSet::default())
-        }
-        fn tables(&mut self) -> datrix_core::Result<Vec<TableInfo>> {
-            Ok(vec![])
-        }
-        fn columns(&mut self, _: &TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
-            Ok(vec![])
-        }
-    }
-
-    #[test]
-    fn a_typed_commit_ends_the_transaction() {
-        for (sql, open) in [(" commit ", false), ("ROLLBACK", false), ("ROLLBACK TO SAVEPOINT a", true), ("DELETE FROM t", true), ("-- commit", true)] {
-            let mut held = Held { db: Box::new(Silent), tx: true };
-            held.ran(sql);
-            assert_eq!(held.still_in_tx(), open, "{sql}");
-        }
-    }
-}
-
 #[derive(Default, PartialEq)]
 enum Phase {
     /// Something else has the connection.
@@ -429,5 +400,34 @@ impl App {
     /// session named `connection / database`.
     pub(crate) fn saved_of(&self, sess: &str) -> Option<&ConnectionConfig> {
         self.saved.iter().find(|c| c.name == sess).or_else(|| sess.split_once(" / ").and_then(|(b, _)| self.saved.iter().find(|c| c.name == b)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datrix_core::ResultSet;
+
+    /// A driver that cannot say whether a transaction is open.
+    struct Silent;
+    impl Connection for Silent {
+        fn execute(&mut self, _: &str, _: usize) -> datrix_core::Result<ResultSet> {
+            Ok(ResultSet::default())
+        }
+        fn tables(&mut self) -> datrix_core::Result<Vec<TableInfo>> {
+            Ok(vec![])
+        }
+        fn columns(&mut self, _: &TableRef) -> datrix_core::Result<Vec<ColumnInfo>> {
+            Ok(vec![])
+        }
+    }
+
+    #[test]
+    fn a_typed_commit_ends_the_transaction() {
+        for (sql, open) in [(" commit ", false), ("ROLLBACK", false), ("ROLLBACK TO SAVEPOINT a", true), ("DELETE FROM t", true), ("-- commit", true)] {
+            let mut held = Held { db: Box::new(Silent), tx: true };
+            held.ran(sql);
+            assert_eq!(held.still_in_tx(), open, "{sql}");
+        }
     }
 }
