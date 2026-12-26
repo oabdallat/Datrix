@@ -7,6 +7,9 @@ version.workspace = true
 [dependencies]
 datrix-core = { path = "../datrix-core" }
 datrix-plugin-api = { path = "../datrix-plugin-api" }
+[dev-dependencies]
+datrix-application = { path = "../datrix-application" }
+
 [[bin]]
 name = "datrix-plugin-jdbc"
 path = "src/main.rs"

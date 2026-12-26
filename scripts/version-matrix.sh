@@ -158,6 +158,7 @@ ora_test() {
     sleep 20
     check oracle "$2" jdbc DATRIX_TEST_JDBC_JAVA="${DATRIX_TEST_JDBC_JAVA:-java}" \
         "DATRIX_TEST_CAT=oracle|jdbc:oracle:thin:@//127.0.0.1:$p/$svc|system|datrix|$(jar oracle)|oracle.jdbc.OracleDriver" -- -p datrix-jdbc live_catalog
+    check oracle "$2" "jdbc backup" DATRIX_TEST_ORACLE="127.0.0.1:$p" DATRIX_TEST_ORACLE_DB="$svc" DATRIX_TEST_ORACLE_JAR="$(jar oracle)" -- -p datrix-backup --test live_schema oracle
     check oracle "$2" "odbc linux (Instant Client)" "DATRIX_TEST_ODBC_ANY=Driver={Oracle 23 ODBC driver};DBQ=$1:1521/$svc;UID=system;PWD=datrix;" -- -p datrix-odbc live_any
 }
 
@@ -179,6 +180,7 @@ db2_test() {
     local p; p=$(port "$1" 50000)
     check db2 "$2" jdbc DATRIX_TEST_JDBC_JAVA="${DATRIX_TEST_JDBC_JAVA:-java}" \
         "DATRIX_TEST_CAT=db2|jdbc:db2://127.0.0.1:$p/datrix|db2inst1|datrix|$(jar db2)|com.ibm.db2.jcc.DB2Driver" -- -p datrix-jdbc live_catalog
+    check db2 "$2" "jdbc backup" DATRIX_TEST_DB2="127.0.0.1:$p" DATRIX_TEST_DB2_JAR="$(jar db2)" -- -p datrix-backup --test live_schema db2
     check db2 "$2" "odbc linux (IBM CLI)" "DATRIX_TEST_ODBC_ANY=Driver={IBM DB2 ODBC DRIVER};Hostname=$1;Port=50000;Database=datrix;Protocol=TCPIP;UID=db2inst1;PWD=datrix;" -- -p datrix-odbc live_any
 }
 

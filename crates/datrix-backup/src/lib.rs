@@ -1,8 +1,12 @@
 //! Backup and restore of a whole database through the vendor's own tools (`pg_dump`, `mysqldump`, `mongodump`...).
 //!
 //! Files stay in the vendor's format, so they work without Datrix. SQLite needs no tool: `datrix-sqlite` copies its files.
+//! Of Oracle and Db2 one schema is backed up, over a connection and without a tool: [`oracle`], [`db2`].
 
+mod archive;
 mod command;
+pub mod db2;
+pub mod oracle;
 mod file;
 mod run;
 mod tools;
@@ -22,6 +26,8 @@ pub enum Engine {
     MySql,
     Mongo,
     Sqlite,
+    Oracle,
+    Db2,
 }
 
 impl Engine {
@@ -32,7 +38,14 @@ impl Engine {
             Engine::MySql => "MySQL",
             Engine::Mongo => "MongoDB",
             Engine::Sqlite => "SQLite",
+            Engine::Oracle => "Oracle",
+            Engine::Db2 => "Db2",
         }
+    }
+
+    /// What is backed up is a schema of the database a connection opens, not a database.
+    pub fn by_schema(self) -> bool {
+        matches!(self, Engine::Oracle | Engine::Db2)
     }
 }
 
@@ -60,13 +73,27 @@ pub fn engine_of(cfg: &ConnectionConfig) -> Result<Engine, Option<&'static str>>
             let e = match opt(cfg, "jdbc_driver") {
                 "postgresql" => Engine::Postgres,
                 "mariadb" => Engine::MySql,
+                // They go through the connection itself, wherever its URL leads.
+                "oracle" => return Ok(Engine::Oracle),
+                "db2" => return Ok(Engine::Db2),
                 _ => return Err(None),
             };
             if opt(cfg, "url").is_empty() { Ok(e) } else { Err(Some("needs Host and Port instead of a JDBC URL")) }
         }
         "odbc" if matches!(opt(cfg, "odbc_provider"), "postgres" | "mysql") => Err(Some("needs a native or JDBC connection")),
+        "odbc" if matches!(opt(cfg, "odbc_provider"), "oracle" | "db2") => Err(Some("needs a JDBC connection")),
         _ => Err(None),
     }
+}
+
+/// Whether a schema is what is backed up of this product, also where this connection cannot do it.
+pub fn by_schema(cfg: &ConnectionConfig) -> bool {
+    let product = match cfg.driver.as_str() {
+        "jdbc" => opt(cfg, "jdbc_driver"),
+        "odbc" => opt(cfg, "odbc_provider"),
+        _ => "",
+    };
+    matches!(product, "oracle" | "db2")
 }
 
 /// The database in a MongoDB connection string.
@@ -76,7 +103,7 @@ fn uri_database(uri: &str) -> Option<&str> {
     (!db.is_empty()).then_some(db)
 }
 
-/// The database a connection opens; None when it names none. For SQLite, its file.
+/// The database a connection opens; None when it names none, or a database is not what is backed up. For SQLite, its file.
 pub fn default_database(cfg: &ConnectionConfig) -> Option<String> {
     let named = Some(opt(cfg, "database")).filter(|d| !d.is_empty());
     match engine_of(cfg).ok()? {
@@ -84,6 +111,7 @@ pub fn default_database(cfg: &ConnectionConfig) -> Option<String> {
         Engine::MySql => named,
         Engine::Postgres => named.or_else(|| Some(opt(cfg, "user")).filter(|u| !u.is_empty())),
         Engine::Mongo => named.or_else(|| uri_database(opt(cfg, "uri"))).or(Some("test")),
+        Engine::Oracle | Engine::Db2 => None,
     }
     .map(String::from)
 }
@@ -117,6 +145,7 @@ impl Server {
             Engine::MySql => 3306,
             Engine::Mongo => 27017,
             Engine::Sqlite => return Err("SQLite has no server".into()),
+            Engine::Oracle | Engine::Db2 => return Err("needs no tool".into()),
         };
         let text = |k: &str| opt(cfg, k).to_string();
         Ok(Self {
@@ -143,13 +172,15 @@ pub(crate) mod tests {
     #[test]
     fn engine_follows_the_driver_and_its_options() {
         type Case = (&'static str, Vec<(&'static str, &'static str)>, Engine);
-        let cases: [Case; 6] = [
+        let cases: [Case; 8] = [
             ("postgres", vec![], Engine::Postgres),
             ("mysql", vec![], Engine::MySql),
             ("mongodb", vec![], Engine::Mongo),
             ("sqlite", vec![("path", "/a.db")], Engine::Sqlite),
             ("jdbc", vec![("jdbc_driver", "postgresql")], Engine::Postgres),
             ("jdbc", vec![("jdbc_driver", "mariadb"), ("url", " ")], Engine::MySql),
+            ("jdbc", vec![("jdbc_driver", "oracle")], Engine::Oracle),
+            ("jdbc", vec![("jdbc_driver", "db2"), ("url", "jdbc:db2://h/d")], Engine::Db2),
         ];
         for (driver, options, want) in cases {
             assert_eq!(engine_of(&cfg(driver, &options)), Ok(want), "{driver} {options:?}");
@@ -162,11 +193,13 @@ pub(crate) mod tests {
             cfg("jdbc", &[("jdbc_driver", "postgresql"), ("url", "jdbc:postgresql://h/d")]),
             cfg("odbc", &[("odbc_provider", "postgres")]),
             cfg("odbc", &[("odbc_provider", "mysql")]),
+            cfg("odbc", &[("odbc_provider", "oracle")]),
+            cfg("odbc", &[("odbc_provider", "db2")]),
             cfg("sqlite", &[("path", ":memory:")]),
         ] {
             assert!(matches!(engine_of(&c), Err(Some(_))), "{c:?}");
         }
-        for c in [cfg("redis", &[]), cfg("elastic", &[]), cfg("jdbc", &[("jdbc_driver", "oracle")]), cfg("odbc", &[("odbc_provider", "sqlserver")]), cfg("odbc", &[])] {
+        for c in [cfg("redis", &[]), cfg("elastic", &[]), cfg("jdbc", &[("jdbc_driver", "sqlserver")]), cfg("odbc", &[("odbc_provider", "sqlserver")]), cfg("odbc", &[])] {
             assert_eq!(engine_of(&c), Err(None), "{c:?}");
         }
     }
@@ -182,6 +215,7 @@ pub(crate) mod tests {
         assert_eq!(db("mongodb", &[("uri", "mongodb://h/?replicaSet=r")]).as_deref(), Some("test"));
         assert_eq!(db("mongodb", &[("uri", "mongodb://h/shop"), ("database", "other")]).as_deref(), Some("other"));
         assert_eq!(db("sqlite", &[("path", "/a.db")]).as_deref(), Some("/a.db"));
+        assert_eq!(db("jdbc", &[("jdbc_driver", "oracle"), ("database", "FREEPDB1")]), None, "a schema is what is backed up");
     }
 
     #[test]
@@ -195,7 +229,7 @@ pub(crate) mod tests {
     fn a_server_has_the_standard_port_and_refuses_a_bad_one() {
         let port = |d: &str| Server::new(&cfg(d, &[])).unwrap().port;
         assert_eq!((port("postgres"), port("mysql"), port("mongodb")), (5432, 3306, 27017));
-        assert!(Server::new(&cfg("mysql", &[("port", "x")])).is_err());
+        assert!(Server::new(&cfg("mysql", &[("port", "x")])).is_err() && Server::new(&cfg("jdbc", &[("jdbc_driver", "db2")])).is_err());
         assert!(Server::new(&cfg("mysql", &[])).unwrap().tls && !Server::new(&cfg("mysql", &[("tls", "off")])).unwrap().tls);
     }
 }

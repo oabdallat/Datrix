@@ -299,6 +299,9 @@ impl App {
                     }
                 });
                 stop.done();
+                if r.is_ok() {
+                    g.ran(&sql);
+                }
                 if had_tx && !g.still_in_tx() {
                     tx_after = TxAfter::Gone(Arc::downgrade(&conn));
                 } else if had_tx && (r.is_err() || stop.pressed()) && transaction::broken(g.as_mut(), d) {

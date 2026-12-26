@@ -127,11 +127,19 @@ impl App {
                 let s = self.window.size;
                 let place = move || iced::window::oldest().and_then(iced::window::position).map(move |p| Msg::Window(WindowMsg::Placed(p, s, true)));
                 let stopped = self.stop_all();
-                if stopped.is_empty() {
+                let job = self.backup.job.as_ref().map(|j| std::sync::Arc::downgrade(&j.ctl));
+                if stopped.is_empty() && job.is_none() {
                     return place();
                 }
-                self.status = "Stopping what still runs...".into();
-                Task::perform(blocking(move || { wait_free(&stopped); Ok(()) }), |_| ()).then(move |()| place())
+                self.status = if self.backup.job.as_ref().is_some_and(|j| j.ctl.must_end()) { "Datrix closes when the schema is there again..." } else { "Stopping what still runs..." }.into();
+                let wait = move || {
+                    wait_free(&stopped);
+                    if let Some(j) = job {
+                        crate::backup::wait_cleaned(&j, std::time::Duration::from_secs(20));
+                    }
+                    Ok(())
+                };
+                Task::perform(blocking(wait), |_| ()).then(move |()| place())
             }
             // Asked in this order (size when the event fired, then position, then maximized), a maximize at
             // any point in between shows up in the last answer and the rectangle is not taken.
@@ -283,7 +291,7 @@ impl App {
             } else if self.form.is_some() {
                 self.form = None;
             } else {
-                self.backup.dialog = None;
+                self.backup.close();
             }
         }
         (self.menu, self.sidebar.drag) = (None, None);

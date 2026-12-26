@@ -57,6 +57,27 @@ What the tools do not copy exactly:
 - PostgreSQL: settings made with `ALTER DATABASE ... SET`, publications and subscriptions are left out, and tables go to the
   default tablespace.
 
+### Oracle and Db2
+
+For these, right-click a **schema**: **Back up schema...** and **Restore schema...**. They need a JDBC connection and no
+tool. The file is a zip, for Datrix only. The schema must exist on the target; its password and rights stay as they are.
+
+- **Oracle** (18 and newer): Oracle's Data Pump writes its file to a folder on the server, and Datrix fetches it and deletes it
+  there. The account needs `READ` and `WRITE` on a `DIRECTORY`, and to back up or restore another account's schema also
+  the roles `DATAPUMP_EXP_FULL_DATABASE` or `DATAPUMP_IMP_FULL_DATABASE`. Scheduled jobs, and the programs, schedules
+  and rules for them, are not restored. Schemas with `REF` columns are refused. A restore names the accounts that lost
+  rights on the objects it replaced, as far as the account may read the catalog (`SELECT_CATALOG_ROLE`).
+- **Db2** (11.5 and newer): the account needs `DBADM`. The schema keeps its name. A restore removes the rights that accounts
+  had on the tables and other objects it replaces, and names those accounts. Schemas with modules, own column types, XML
+  schemas, row or column rules, system-period tables or query tables `MAINTAINED BY USER` are refused.
+
+A restore replaces the whole schema. Foreign keys and triggers of other schemas on its tables (on Db2 also query tables made
+from them) go with it: the dialog names them before you confirm, and the result again. A restore that fails or is stopped
+leaves the schema incomplete. The backup says what it leaves out.
+
+One table of about 1 GB, on one computer: Oracle 1.5 minutes to back up and 5 to restore, Db2 40 seconds and 5 minutes. The
+JDBC bridge (Java) used up to 700 MB of memory meanwhile.
+
 ## Test
 
 ```sh

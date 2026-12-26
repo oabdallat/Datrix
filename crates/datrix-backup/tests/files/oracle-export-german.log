@@ -1,0 +1,35 @@
+"SHOP"."DTX_J1":   wird gestartet
+Objekttyp SCHEMA_EXPORT/TABLE/TABLE_DATA wird verarbeitet
+Objekttyp SCHEMA_EXPORT/PACKAGE/PACKAGE_BODY wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/INDEX/STATISTICS/INDEX_STATISTICS wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/INDEX/STATISTICS/FUNCTIONAL_INDEX/INDEX_STATISTICS wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/STATISTICS/TABLE_STATISTICS wird verarbeitet
+Objekttyp SCHEMA_EXPORT/PRE_SCHEMA/PROCACT_SCHEMA/LOGREP wird verarbeitet
+Objekttyp SCHEMA_EXPORT/SYNONYM/SYNONYM wird verarbeitet
+Objekttyp SCHEMA_EXPORT/DB_LINK wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TYPE/TYPE_SPEC wird verarbeitet
+Objekttyp SCHEMA_EXPORT/SEQUENCE/SEQUENCE wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/TABLE wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/GRANT/OWNER_GRANT/OBJECT_GRANT wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/COMMENT wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/IDENTITY_COLUMN wird verarbeitet
+Objekttyp SCHEMA_EXPORT/PACKAGE/PACKAGE_SPEC wird verarbeitet
+Objekttyp SCHEMA_EXPORT/PACKAGE/COMPILE_PACKAGE/PACKAGE_SPEC/ALTER_PACKAGE_SPEC wird verarbeitet
+Objekttyp SCHEMA_EXPORT/VIEW/VIEW wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/INDEX/INDEX wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/INDEX/FUNCTIONAL_INDEX/INDEX wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/CONSTRAINT/CONSTRAINT wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/CONSTRAINT/REF_CONSTRAINT wird verarbeitet
+Objekttyp SCHEMA_EXPORT/TABLE/TRIGGER wird verarbeitet
+Objekttyp SCHEMA_EXPORT/MATERIALIZED_VIEW wird verarbeitet
+Objekttyp SCHEMA_EXPORT/POST_SCHEMA/PROCOBJ/SCHEDULER wird verarbeitet
+. . "SHOP"."CUST"                                15.6 MB    2000 Zeilen exportiert
+. . "SHOP"."MV"                                   5.1 KB       1 Zeilen exportiert
+. . "SHOP"."Mixed Case"                           5.1 KB       0 Zeilen exportiert
+. . "SHOP"."PART":"P1"                            5.5 KB       1 Zeilen exportiert
+. . "SHOP"."PART":"P2"                            5.5 KB       1 Zeilen exportiert
+Mastertabelle "SHOP"."DTX_J1" erfolgreich geladen/entladen
+******************************************************************************
+Für SHOP.DTX_J1 festgelegte Dumpdatei ist:
+  /opt/oracle/admin/FREE/dpdump/j1.dmp
+Job "SHOP"."DTX_J1" erfolgreich um Do Dez 24 14:19:31 2026 elapsed 0 00:01:32 abgeschlossen 

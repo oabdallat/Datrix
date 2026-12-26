@@ -179,6 +179,8 @@ pub fn run(conn: &mut dyn Connection, table: &TableRef, p: &Parsed, d: Dialect, 
             if let (true, Some(end)) = (began, g.commit)
                 && let Err(e) = conn.execute(end, 1)
             {
+                // Oracle's and Db2's drivers stay in the transaction, unlike a server that ended it: then this fails.
+                let _ = conn.execute(g.rollback, 1);
                 return Err(format!("commit failed: {e}"));
             }
             Ok((n, atomic))
@@ -332,6 +334,20 @@ mod tests {
         // The user's transaction is still open: rolling it back removes everything, committing was never done for them.
         c.execute("ROLLBACK", 1).unwrap();
         assert_eq!(c.execute("SELECT count(*) FROM t", 1).unwrap().rows[0][0], Value::Int(0));
+    }
+
+    /// The Oracle and Db2 drivers go on with the transaction then: later edits would never be saved.
+    #[test]
+    fn a_failed_commit_ends_the_transaction() {
+        let mut c = mem();
+        c.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)", 1).unwrap();
+        c.execute("CREATE TABLE t(id INTEGER REFERENCES p DEFERRABLE INITIALLY DEFERRED)", 1).unwrap();
+        c.execute("PRAGMA foreign_keys = ON", 1).unwrap();
+        let bad = Parsed { columns: cols(&["id"]), rows: vec![vec!["1".into()]], quoted_empty: Default::default() };
+        let e = run(c.as_mut(), &"t".into(), &bad, Dialect::Ansi, false).unwrap_err();
+        assert!(e.contains("commit failed"), "{e}");
+        assert_eq!(c.execute("SELECT count(*) FROM t", 1).unwrap().rows[0][0], Value::Int(0));
+        c.execute("BEGIN", 1).expect("no transaction is open");
     }
 
     /// A failed import must say plainly when rows were kept (MyISAM cannot roll back).

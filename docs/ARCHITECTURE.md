@@ -15,7 +15,8 @@ Hexagonal (ports and adapters) in four layers, one crate per boundary. Arrows on
                   datrix-plugins + datrix-plugin-api                   out-of-process driver host
                   datrix-store                                         saved connections + OS keyring
                   datrix-tunnel                                        SSH tunnels
-                  datrix-backup                                        runs pg_dump, mysqldump, mongodump...
+                  datrix-backup                                        runs pg_dump, mysqldump, mongodump...;
+                                                                     Oracle and Db2 through a Connection
 ```
 
 Support crate: `datrix-contract` holds the driver contract suite and the layer-rule test.

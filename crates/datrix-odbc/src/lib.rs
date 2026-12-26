@@ -43,12 +43,18 @@ impl Driver for OdbcDriver {
         let conn = env
             .connect_with_connection_string(&cs, ConnectionOptions::default())
             .map_err(|e| Error::Connect(e.to_string()))?;
-        Ok(Box::new(Odbc { conn, running: Arc::default() }))
+        let product = conn.database_management_system_name().unwrap_or_default();
+        let begin_is_a_call = product.starts_with("Oracle") || product.starts_with("DB2");
+        Ok(Box::new(Odbc { conn, begin_is_a_call, in_tx: false, running: Arc::default() }))
     }
 }
 
 struct Odbc {
     conn: OdbcConn<'static>,
+    /// Oracle and Db2 know no BEGIN: a transaction is what comes while auto-commit is off.
+    begin_is_a_call: bool,
+    /// ...and it is off.
+    in_tx: bool,
     /// Raw handle (as usize) of the statement being executed, 0 when idle. `SQLCancel` is the one
     /// ODBC call allowed from another thread; the lock keeps it from racing the statement's drop.
     running: Arc<Mutex<usize>>,
@@ -99,8 +105,27 @@ impl Statement for Closing<'_> {
 }
 
 impl Odbc {
+    /// Whether `sql` was BEGIN, or the COMMIT or ROLLBACK that ends it, and has been done.
+    fn transaction(&mut self, sql: &str) -> Result<bool> {
+        let word = sql.trim().to_ascii_uppercase();
+        match word.as_str() {
+            "BEGIN" if self.begin_is_a_call => self.conn.set_autocommit(false).map_err(q)?,
+            "COMMIT" | "ROLLBACK" if self.in_tx => {
+                if word == "COMMIT" { self.conn.commit() } else { self.conn.rollback() }.map_err(q)?;
+                self.conn.set_autocommit(true).map_err(q)?;
+            }
+            _ => return Ok(false),
+        }
+        self.in_tx = word == "BEGIN";
+        Ok(true)
+    }
+
     fn run(&mut self, sql: &str, limit: usize, sink: Sink) -> Result<StreamEnd> {
         let start = Instant::now();
+        if self.transaction(sql)? {
+            let _ = sink(Batch::default());
+            return Ok(StreamEnd { elapsed_ms: start.elapsed().as_millis(), ..Default::default() });
+        }
         let running = self.running.clone();
         let mut stmt = self.conn.preallocate().map_err(q)?;
         *running.lock().unwrap_or_else(|e| e.into_inner()) = stmt.as_stmt_ref().as_sys().0 as usize;
@@ -455,5 +480,29 @@ mod tests {
         t.join().unwrap();
         assert!(t0.elapsed().as_secs() < 15, "cancel took {:?} ({r:?})", t0.elapsed());
         assert_eq!(c.execute(one, 1).unwrap().rows.len(), 1, "usable after cancel");
+    }
+
+    /// Same servers as [`live_any`].
+    #[test]
+    fn live_transaction() {
+        let Ok(cs) = std::env::var("DATRIX_TEST_ODBC_ANY") else { return };
+        let cfg = ConnectionConfig { name: "t".into(), driver: "odbc".into(), options: [("connection_string".to_string(), cs)].into_iter().collect() };
+        let (mut a, mut b) = (OdbcDriver.connect(&cfg).unwrap(), OdbcDriver.connect(&cfg).unwrap());
+        if !cfg.options["connection_string"].contains("Oracle") && !cfg.options["connection_string"].contains("DB2") {
+            return; // the others know BEGIN themselves
+        }
+        let _ = a.execute("DROP TABLE dx_odbc_tx", 1);
+        a.execute("CREATE TABLE dx_odbc_tx(i INT NOT NULL)", 1).unwrap();
+        // (Not a SELECT: IBM's Linux driver reports lengths in 32 bits, which odbc-api refuses.)
+        let mut seen = || b.execute("UPDATE dx_odbc_tx SET i = 1", 1).unwrap().affected.unwrap_or(0);
+        for (end, want) in [("ROLLBACK", 0), ("COMMIT", 1), ("COMMIT", 2)] {
+            for sql in ["BEGIN", "INSERT INTO dx_odbc_tx VALUES (1)", end] {
+                a.execute(sql, 1).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            assert_eq!(seen(), want, "another connection, after {end}");
+        }
+        a.execute("INSERT INTO dx_odbc_tx VALUES (1)", 1).unwrap();
+        assert_eq!(seen(), 3, "outside a transaction each statement counts at once");
+        a.execute("DROP TABLE dx_odbc_tx", 1).unwrap();
     }
 }

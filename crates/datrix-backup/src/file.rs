@@ -9,7 +9,8 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-const FOREIGN: &str = "This is not a backup Datrix can restore: it takes files made by pg_dump (custom format), mysqldump, mongodump (gzip archive) and SQLite databases.";
+pub(crate) const FOREIGN: &str =
+    "This is not a backup Datrix can restore: it takes files made by pg_dump (custom format), mysqldump, mongodump (gzip archive), SQLite databases, and its own backups of Oracle and Db2 schemas.";
 
 /// What a backup file says about itself; `None` where it does not.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -57,6 +58,10 @@ pub fn inspect(path: &Path) -> Result<FileInfo, String> {
     if head.starts_with(b"SQLite format 3\0") {
         return Ok(info(Engine::Sqlite));
     }
+    if head.starts_with(b"PK\x03\x04") {
+        let m = crate::archive::manifest(path)?;
+        return Ok(FileInfo { major: Some(m.major), database: Some(m.schema.clone()), made: Some(m.made.clone()), ..info(m.engine()?) });
+    }
     if head.starts_with(&[0x1f, 0x8b]) {
         let a = Archive::read(&mut BufReader::new(flate2::read::MultiGzDecoder::new(open(path)?)))?;
         return Ok(FileInfo { major: major(&a.server), database: a.databases.into_iter().next(), ..info(Engine::Mongo) });
@@ -95,7 +100,7 @@ pub(crate) fn check(path: &Path, engine: Engine, t: &Tools, stop: &dyn Fn() -> b
         }
         Engine::MySql => check_mysql(path, stop),
         Engine::Mongo => check_mongo(path, stop),
-        Engine::Sqlite => Ok(()),
+        Engine::Sqlite | Engine::Oracle | Engine::Db2 => Ok(()),
     }
 }
 

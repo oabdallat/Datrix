@@ -17,7 +17,7 @@ pub(crate) fn names(engine: Engine) -> &'static [Names] {
         Engine::Postgres => &[Names { dump: "pg_dump", load: "psql" }],
         Engine::MySql => &[Names { dump: "mariadb-dump", load: "mariadb" }, Names { dump: "mysqldump", load: "mysql" }],
         Engine::Mongo => &[Names { dump: "mongodump", load: "mongorestore" }],
-        Engine::Sqlite => &[],
+        Engine::Sqlite | Engine::Oracle | Engine::Db2 => &[],
     }
 }
 
@@ -117,7 +117,7 @@ fn choose(found: Vec<Tools>, engine: Engine, server: Version) -> Result<Tools, S
         (Engine::MySql, false) => ("MySQL", "mysqldump and mysql"),
         (Engine::MySql, true) => ("MariaDB", "mariadb-dump and mariadb"),
         (Engine::Mongo, _) => ("MongoDB", "mongodump and mongorestore"),
-        (Engine::Sqlite, _) => return Err("SQLite needs no tool".into()),
+        (Engine::Sqlite | Engine::Oracle | Engine::Db2, _) => return Err("no tool is needed".into()),
     };
     let what = if engine == Engine::Mongo { "Install the MongoDB Database Tools.".to_string() } else { format!("Install the {product} client tools, version {} or newer.", server.major) };
     // MariaDB's tool ends well on a MySQL server, with a backup that MySQL refuses.

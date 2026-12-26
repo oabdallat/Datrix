@@ -10,6 +10,9 @@ pub enum Product {
     /// Or MariaDB.
     MySql,
     Mongo,
+    /// Of these two, "database" means a schema here.
+    Oracle,
+    Db2,
 }
 
 /// The database a restore is to write.
@@ -20,6 +23,9 @@ pub enum Holds {
     /// This many tables, views, routines...
     Objects(u64),
 }
+
+/// Rows of ALL_OBJECTS that are things of their own, not parts of another one or dropped.
+pub(crate) const ORACLE_OBJECTS: &str = "generated = 'N' AND object_name NOT LIKE 'BIN$%' AND object_type NOT LIKE '%PARTITION' AND object_type NOT IN ('INDEX', 'LOB', 'PACKAGE BODY', 'TYPE BODY')";
 
 /// A MongoDB command on database `db`; `rest` is more of its fields.
 pub(crate) fn command(name: &str, db: &str, rest: &str) -> String {
@@ -32,7 +38,7 @@ fn first(c: &mut dyn Connection, sql: &str) -> Result<String> {
     Ok(v.to_string())
 }
 
-fn count(c: &mut dyn Connection, sql: &str) -> Result<u64> {
+pub(crate) fn count(c: &mut dyn Connection, sql: &str) -> Result<u64> {
     first(c, sql)?.trim().parse().map_err(|_| "the server gave no number".into())
 }
 
@@ -49,6 +55,8 @@ pub fn version(c: &mut dyn Connection, p: Product) -> Result<(u32, bool)> {
         Product::Postgres => return Ok(((count(c, "SHOW server_version_num")? / 10_000) as u32, false)),
         Product::MySql => first(c, "SELECT VERSION()")?,
         Product::Mongo => field(c, &command("buildInfo", "admin", ""), "version")?,
+        Product::Oracle => first(c, "SELECT version FROM product_component_version WHERE ROWNUM = 1")?,
+        Product::Db2 => first(c, "SELECT service_level FROM SYSIBMADM.ENV_INST_INFO")?.trim_start_matches("DB2 v").to_string(), // DB2 v12.1.0.0
     };
     let number = text.strip_prefix("5.5.5-").unwrap_or(&text); // MariaDB says so to old clients
     let major = number.split('.').next().and_then(|n| n.parse().ok()).ok_or_else(|| format!("unknown server version {text}"))?;
@@ -57,14 +65,15 @@ pub fn version(c: &mut dyn Connection, p: Product) -> Result<(u32, bool)> {
 
 /// Refuses the databases a server keeps its accounts and settings in.
 pub fn exists(c: &mut dyn Connection, p: Product, db: &str) -> Result<bool> {
+    let own = |yes: bool| -> Result<()> { if yes { Err(format!("{db} belongs to the server itself: choose another").into()) } else { Ok(()) } };
     let system: &[&str] = match p {
         Product::Postgres => &["template0", "template1"],
         Product::MySql => &["mysql", "sys", "information_schema", "performance_schema"],
         Product::Mongo => &["admin", "local", "config"],
+        Product::Oracle => &[], // it says so itself
+        Product::Db2 => &["NULLID", "SQLJ"],
     };
-    if system.iter().any(|s| s.eq_ignore_ascii_case(db)) {
-        return Err(format!("{db} belongs to the server itself: choose another database").into());
-    }
+    own(system.iter().any(|s| s.eq_ignore_ascii_case(db)) || (p == Product::Db2 && db.starts_with("SYS")))?;
     Ok(match p {
         Product::Postgres => count(c, &format!("SELECT count(*) FROM pg_database WHERE datname = {}", Dialect::Postgres.quote_str(db)))? > 0,
         Product::MySql => count(c, &format!("SELECT count(*) FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = {}", Dialect::MySql.quote_str(db)))? > 0,
@@ -72,6 +81,13 @@ pub fn exists(c: &mut dyn Connection, p: Product, db: &str) -> Result<bool> {
             let filter = format!(",\"nameOnly\":true,\"filter\":{{\"name\":{}}}", serde_json::Value::from(db));
             field(c, &command("listDatabases", "admin", &filter), "databases")? != "[]"
         }
+        Product::Oracle => {
+            let rs = c.execute(&format!("SELECT oracle_maintained FROM all_users WHERE username = {}", Dialect::Fetch.quote_str(db)), 1)?;
+            let found = rs.rows.first().and_then(|r| r.first()).map(|v| v.to_string());
+            own(found.as_deref() == Some("Y"))?;
+            found.is_some()
+        }
+        Product::Db2 => count(c, &format!("SELECT COUNT(*) FROM SYSCAT.SCHEMATA WHERE schemaname = {}", Dialect::Fetch.quote_str(db)))? > 0,
     })
 }
 
@@ -110,7 +126,69 @@ pub fn objects(c: &mut dyn Connection, p: Product, db: &str) -> Result<u64> {
             let own = |r: &&Vec<Value>| name.and_then(|i| r.get(i)).is_none_or(|v| !v.to_string().starts_with("system."));
             Ok(rs.rows.iter().filter(own).count() as u64)
         }
+        Product::Oracle => count(c, &format!("SELECT COUNT(*) FROM all_objects WHERE owner = {} AND {ORACLE_OBJECTS}", Dialect::Fetch.quote_str(db))),
+        Product::Db2 => {
+            let db = Dialect::Fetch.quote_str(db);
+            let of = |(view, only): (&str, &str)| format!("(SELECT COUNT(*) FROM SYSCAT.{view} WHERE {only} = {db})");
+            let parts = [
+                ("TABLES", "tabschema"),
+                ("ROUTINES", "routineschema"),
+                ("SEQUENCES", "seqtype = 'S' AND seqschema"),
+                ("DATATYPES", "typeschema"),
+                ("VARIABLES", "varschema"),
+                ("MODULES", "moduleschema"),
+            ];
+            first(c, &format!("VALUES {}", parts.map(of).join(" + ")))?.trim().parse().map_err(|_| "the server gave no number".into())
+        }
     }
+}
+
+/// Folders on an Oracle server that this account may read and write files in.
+pub fn folders(c: &mut dyn Connection) -> Result<Vec<String>> {
+    let sql = "SELECT table_name FROM all_tab_privs WHERE type = 'DIRECTORY' AND privilege IN ('READ', 'WRITE') \
+               AND (grantee IN (USER, 'PUBLIC') OR grantee IN (SELECT role FROM session_roles)) \
+               GROUP BY table_name HAVING COUNT(DISTINCT privilege) = 2 ORDER BY table_name";
+    Ok(c.execute(sql, 1000)?.rows.into_iter().filter_map(|r| r.into_iter().next()).map(|v| v.to_string()).collect())
+}
+
+/// Database links of an Oracle schema, which only their owner can drop.
+pub(crate) fn links(c: &mut dyn Connection, schema: &str) -> Result<u64> {
+    count(c, &format!("SELECT COUNT(*) FROM all_objects WHERE object_type = 'DATABASE LINK' AND owner = {} AND owner <> USER", Dialect::Fetch.quote_str(schema)))
+}
+
+/// Oracle and Db2: things of other schemas that go when schema `db` is emptied, and that its backup does not bring back.
+/// An Oracle account without the right to read the catalog sees only some of them.
+pub fn outside(c: &mut dyn Connection, p: Product, db: &str) -> Result<Vec<String>> {
+    let s = Dialect::Fetch.quote_str(db);
+    let oracle = |v: &str| {
+        format!(
+            "SELECT 'foreign key ' || owner || '.' || table_name || '.' || constraint_name AS what FROM {v}_constraints WHERE constraint_type = 'R' AND r_owner = {s} AND owner <> {s} \
+             UNION SELECT 'trigger ' || owner || '.' || trigger_name FROM {v}_triggers WHERE table_owner = {s} AND owner <> {s} \
+             UNION SELECT 'index ' || owner || '.' || index_name FROM {v}_indexes WHERE table_owner = {s} AND owner <> {s} \
+             UNION SELECT 'columns of table ' || owner || '.' || name || ' with a type from here' FROM {v}_dependencies WHERE referenced_owner = {s} AND referenced_type = 'TYPE' AND type = 'TABLE' AND owner <> {s} ORDER BY 1"
+        )
+    };
+    let rs = match p {
+        Product::Oracle => c.execute(&oracle("dba"), 100_000).or_else(|_| c.execute(&oracle("all"), 100_000))?,
+        Product::Db2 => c.execute(
+            &format!(
+                "SELECT 'foreign key ' || RTRIM(tabschema) || '.' || tabname || '.' || constname FROM SYSCAT.REFERENCES WHERE reftabschema = {s} AND tabschema <> {s} \
+                 UNION SELECT 'query table ' || RTRIM(tabschema) || '.' || tabname FROM SYSCAT.TABDEP WHERE dtype = 'S' AND bschema = {s} AND tabschema <> {s} ORDER BY 1"
+            ),
+            100_000,
+        )?,
+        _ => return Ok(vec![]),
+    };
+    Ok(rs.rows.into_iter().filter_map(|r| r.into_iter().next()).map(|v| v.to_string()).collect())
+}
+
+/// Those of `before`, an earlier answer of [`outside`], that are gone. All of them if the server does not answer any more.
+pub fn lost(c: &mut dyn Connection, p: Product, db: &str, mut before: Vec<String>) -> Vec<String> {
+    if !before.is_empty() {
+        let now = outside(c, p, db).unwrap_or_default();
+        before.retain(|o| !now.contains(o));
+    }
+    before
 }
 
 /// [`exists`] and [`objects`] in one, where `c` can see every database.
@@ -219,6 +297,19 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn schemas_of_oracle_and_db2() {
+        let v = |p, t: &str| version(&mut Fake::new(vec![vec![vec![text(t)]]]), p).unwrap().0;
+        assert_eq!((v(Product::Oracle, "23.26.4.0.0"), v(Product::Db2, "DB2 v12.1.0.0  ")), (23, 12));
+        let ask = |p, name: &str, answer: Vec<Vec<Value>>| exists(&mut Fake::new(vec![answer]), p, name);
+        assert!(ask(Product::Oracle, "SHOP", vec![vec![text("N")]]).unwrap() && !ask(Product::Oracle, "SHOP", vec![]).unwrap());
+        assert!(ask(Product::Oracle, "MDSYS", vec![vec![text("Y")]]).unwrap_err().to_string().contains("belongs to the server"));
+        for name in ["SYSIBM", "SYSCAT", "NULLID", "SQLJ"] {
+            assert!(ask(Product::Db2, name, vec![vec![text("1")]]).unwrap_err().to_string().contains("belongs to the server"), "{name}");
+        }
+        assert!(ask(Product::Db2, "SHOP", vec![vec![text("1")]]).unwrap());
+    }
+
+    #[test]
     fn names_are_quoted() {
         let name = "a\"b`c'd";
         let ask = |p| {
@@ -229,6 +320,7 @@ pub(crate) mod tests {
         assert!(ask(Product::Postgres).contains("'a\"b`c''d'"));
         assert!(ask(Product::MySql).contains("'a\"b`c''d'"));
         assert!(ask(Product::Mongo).contains(r#""a\"b`c'd""#));
+        assert!(ask(Product::Oracle).contains("'a\"b`c''d'") && ask(Product::Db2).contains("'a\"b`c''d'"));
     }
 
     #[test]
