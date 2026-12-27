@@ -58,7 +58,30 @@ Discover and Ubuntu's App Center can show an installed Datrix with its page. In 
 
 * App Center loads the icon from `crates/datrix-app/assets/brand/kit/png/icon-512.png` on `main`: never move or rename it.
 * This does not let people find Datrix in a store before they install it. The license (GPL-3.0-or-later) is
-  accepted by COPR, Fedora's own repositories and Flathub; Datrix is in none of them yet.
+  accepted by COPR, Fedora's own repositories and Flathub; of these only [COPR](#copr-fedora) is prepared.
+
+### COPR (Fedora)
+
+COPR builds Datrix from source and serves it as a `dnf` repository, so Fedora users get updates with their system. Its
+recipe is `.copr/Makefile` (vendors the crates, makes the source RPM) and `packaging/linux/datrix.spec`; the build itself
+has no network. It is x86_64 only, like the drivers for Linux.
+
+One time, with `copr-cli` logged in:
+
+```bash
+copr-cli create datrix --chroot fedora-43-x86_64 --chroot fedora-44-x86_64 --chroot fedora-45-x86_64 --chroot fedora-rawhide-x86_64 --description "Desktop client for SQL databases, MongoDB, Redis and Elasticsearch. Source: https://github.com/oabdallat/Datrix"
+```
+
+For every version, after its GitHub release is published (the package downloads its drivers from there):
+
+```bash
+copr-cli buildscm oabdallat/datrix --clone-url https://github.com/oabdallat/Datrix --commit v<version> --method make_srpm --spec packaging/linux/datrix.spec
+```
+
+* A successful build goes straight to users. There is no webhook on purpose: it would also build unreleased pushes.
+* `v0.1.3` has no recipe yet: build that version with `--commit main`.
+* Users install with `sudo dnf copr enable oabdallat/datrix && sudo dnf install datrix`.
+* `DATRIX_PUBLISHER_KEY` is written in the spec: when the signing key changes, change it there too.
 
 ### Snap Store
 
@@ -185,7 +208,8 @@ inherits it). To release:
      a `-` in the version becomes `~`, so `0.0.1-alpha` installs as `0.0.1~alpha`, older than `0.0.1`). The app is built with the
      two compile-time settings a release needs: `DATRIX_PUBLISHER_KEY` (repo variable) and
      `DATRIX_CATALOG_URL` (set by the workflow to this repo's `.../releases/latest/download/catalog.json`).
-4. Installers are **not code-signed yet**: Windows SmartScreen and macOS Gatekeeper will warn (macOS:
+4. When the release is out, build it on [COPR](#copr-fedora).
+5. Installers are **not code-signed yet**: Windows SmartScreen and macOS Gatekeeper will warn (macOS:
    right-click > Open). Signing/notarisation and a checksums file are the remaining M5 items.
 
 Re-running the workflow on the same release is safe (`--clobber`): the app packages and the signed catalog are replaced in

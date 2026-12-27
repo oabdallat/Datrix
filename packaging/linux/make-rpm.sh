@@ -28,6 +28,7 @@ Summary:        A database client
 License:        GPL-3.0-or-later
 URL:            https://github.com/oabdallat/Datrix
 ExclusiveArch:  x86_64
+# Keep the dependencies in step with datrix.spec (COPR).
 # rpmbuild only sees the libraries the binary links (glibc). The GPU, windowing and keyring libraries are
 # dlopen()ed at runtime (wgpu, winit, keyring), so require them by soname: a minimal install has none of them.
 Requires:       libvulkan.so.1()(64bit)
