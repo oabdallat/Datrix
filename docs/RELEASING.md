@@ -3,21 +3,21 @@
 Only SQLite ships inside Datrix. The other drivers are plugins that the app downloads on demand from
 a **signed catalog**. This is how that catalog is produced and hosted.
 
-The source repo (`Datrix`) is **private**, and users cannot download from a private repo, so everything a
-user fetches is published to a separate **public** repo, `datrix-releases`, that holds release files only.
+Everything a user fetches is a file of a GitHub release in this repo. Up to 0.1.1 it was a separate repo,
+`datrix-releases`: those versions have its address built in, so it must stay online for them to install drivers.
 
 ```
-release published by hand in the private repo ──▶ release.yml
-   ├─ public-release   creates a DRAFT release `v<Cargo.toml version>` in datrix-releases
+tag `v<Cargo.toml version>` pushed by hand ──▶ release.yml
+   ├─ draft            creates a DRAFT release for the tag, or reuses yours
    ├─ plugins (Windows, Linux, macOS arm64)   build + `datrix-pack entries`   no key
    ├─ app (3 OSes)                             build, archive, installer
    ├─ publish (Linux), after both              `datrix-pack app` + `sign` + upload    signing key
    └─ finalize         every job green ──▶ the draft is published (and becomes "latest")
                                       │
-   datrix-releases v0.0.1:  catalog.json, catalog.json.sig, postgres-<platform>-0.0.1[.exe],
-                            datrix-0.0.1-<platform>.zip|tar.gz, installers, ...
+   release v0.0.1:  catalog.json, catalog.json.sig, postgres-<platform>-0.0.1[.exe],
+                    datrix-0.0.1-<platform>.zip|tar.gz, installers, ...
                                       │
-   app:  https://github.com/<owner>/datrix-releases/releases/latest/download/catalog.json
+   app:  https://github.com/oabdallat/Datrix/releases/latest/download/catalog.json
 ```
 
 Plugin files are listed in the catalog by relative name, so they resolve next to whichever
@@ -56,10 +56,9 @@ The `.deb` and `.rpm` carry an AppStream catalog (`packaging/linux/make-catalog.
 Discover and Ubuntu's App Center can show an installed Datrix with its page. In App Center, switch the search filter to
 "Debian packages".
 
-* App Center loads the icon from `icons/datrix-512.png` on `main` of `datrix-releases`: never move or rename it.
-* This does not let people find Datrix in a store before they install it. COPR and Fedora's own repositories only take
-  licenses on Fedora's allowed list, and PolyForm Noncommercial is not there. Flathub builds source-available apps from
-  source, which is private here.
+* App Center loads the icon from `crates/datrix-app/assets/brand/kit/png/icon-512.png` on `main`: never move or rename it.
+* This does not let people find Datrix in a store before they install it. The license (GPL-3.0-or-later) is
+  accepted by COPR, Fedora's own repositories and Flathub; Datrix is in none of them yet.
 
 ### Snap Store
 
@@ -125,9 +124,7 @@ card (install/remove). A Java the user already has always wins.
 Do these once, in order.
 
 **1. Repositories**
-- [x] Private source repo `Datrix` exists and `main` is pushed; `ci` is green on all three OSes (the JDBC job needs network).
-- [x] Public repo `datrix-releases` exists (release files only, no source).
-- [ ] Create a **fine-grained personal access token** (GitHub > Settings > Developer settings > Personal access tokens > Fine-grained): resource owner = you, **only** repository `datrix-releases`, permission **Contents: Read and write**, a 1-year expiry (put the renewal date in your calendar). Store it in the **private** repo as secret `RELEASES_TOKEN`. It can touch nothing else.
+- [x] `main` is pushed; `ci` is green on all three OSes (the JDBC job needs network).
 
 **2. Signing key** (the catalog is signed; the app only trusts this key)
 - [ ] On a trusted machine: `cargo run -p datrix-plugins --bin datrix-pack -- keygen release-signing.key`. It prints the **public key**; the file holds the **private key**.
@@ -145,12 +142,12 @@ Do these once, in order.
 - [ ] `version` in `Cargo.toml` `[workspace.package]` is the number you are releasing (first: `0.0.1`); `cargo check --locked` is clean; committed and pushed.
 
 **5. Release (by hand)**
-- [ ] `ci` passed on this code. The release itself runs no tests (it costs about 150 billed minutes as it is). For a change that is risky on Windows or macOS, first run Actions > `ci` > Run workflow: about 210 more.
-- [ ] In the private `Datrix` repo: Releases > Draft a new release > a tag that contains the version (`v0.0.1`) on `main` > notes > **Publish release**. The notes are copied to the public release. (A draft triggers nothing; the pre-release flag is ignored, the public release is always a normal one so `latest` works.)
-- [ ] Actions > `release`: `version`, `public-release`, `plugins` (3 OSes), `publish`, `app` (3 OSes) and `finalize` are green. If one fails, fix it and re-run the failed jobs: the draft is reused and uploads use `--clobber`. The public release stays a draft (invisible) until `finalize` passes.
+- [ ] `ci` passed on this code. The release itself runs no tests. For a change that is risky on Windows or macOS, first run Actions > `ci` > Run workflow.
+- [ ] Push the tag, as in [Releasing](#releasing) below. Never press **Publish release** yourself: `finalize` does it.
+- [ ] Actions > `release`: `version`, `draft`, `plugins` (3 OSes), `publish`, `app` (3 OSes) and `finalize` are green. If one fails, fix it and re-run the failed jobs: the draft is reused and uploads use `--clobber`. The release stays a draft (invisible) until `finalize` passes.
 
 **6. Verify the release**
-- [ ] https://github.com/<owner>/datrix-releases/releases shows `v0.0.1`, not a draft, with: `catalog.json`, `catalog.json.sig`, plugin files per OS, `datrix-0.0.1-windows-x64.zip`, `-linux-x64.tar.gz`, `-macos-arm64.tar.gz`, `-windows-x64-setup.exe`, `-macos-arm64.dmg`, `-linux-x86_64.AppImage`, `-linux-amd64.deb`, `-linux-x86_64.rpm`.
+- [ ] https://github.com/oabdallat/Datrix/releases shows `v0.0.1`, not a draft, with: `catalog.json`, `catalog.json.sig`, plugin files per OS, `datrix-0.0.1-windows-x64.zip`, `-linux-x64.tar.gz`, `-macos-arm64.tar.gz`, `-windows-x64-setup.exe`, `-macos-arm64.dmg`, `-linux-x86_64.AppImage`, `-linux-amd64.deb`, `-linux-x86_64.rpm`.
 - [ ] Open that URL in a private browser window (not logged in): the files download.
 - [ ] Windows: install the setup `.exe` (SmartScreen will warn: unsigned), launch, uninstall.
 - [ ] macOS: open the `.dmg`, drag to Applications, right-click > Open the first time.
@@ -168,17 +165,16 @@ Do these once, in order.
 ## Releasing
 
 Versions start at **0.0.1** and live in one place: `[workspace.package] version` in `Cargo.toml` (every crate
-inherits it). Nothing is released by pushing a tag. You do it by hand:
+inherits it). To release:
 
 1. Bump `version` in `Cargo.toml` (and run `cargo check` so `Cargo.lock` follows), add the version to `<releases>` and
    the screenshot URL's tag in `packaging/linux/*.metainfo.xml` (`release.yml` refuses a version that is missing there),
-   commit, push to `main`. Update the README and `screenshots/` in `datrix-releases` first: the release tags that repo.
-2. On GitHub create a release: a tag that contains the Cargo.toml version as a whole token (`v0.0.1`, `Datrix-v0.0.1`, `v0.0.1-alpha`; not `v0.0.10`) on that
-   commit, write the notes, **Publish release**.
-3. Publishing triggers `release.yml`, which first fails if the tag does not contain the `Cargo.toml` version
-   (file names use the Cargo.toml version, not the tag), then builds everything and uploads it to a **draft**
-   release `v<version>` in the public `datrix-releases` repo, using the `RELEASES_TOKEN` secret. When every job
-   has passed, `finalize` publishes it. The private repo's own release is never used by users.
+   commit, push to `main`. Update the README and `screenshots/` in the same commit.
+2. Optional: on GitHub, draft a release for the new tag, write the notes and **Save draft**. Do not publish it. Without a
+   draft the notes are generated from the merged pull requests, and you can edit them later.
+3. Push the tag on that commit: `git tag v<version> && git push origin v<version>`. This triggers `release.yml`, which
+   first fails if the tag is not `v` plus the `Cargo.toml` version, then builds everything and uploads it to the draft.
+   When every job has passed, `finalize` publishes it:
    * the driver plugins for Windows, Linux and macOS, plus the signed `catalog.json` / `catalog.json.sig`, which also pins the app packages below;
    * the app per OS: a portable archive (`datrix-<version>-<platform>.zip|tar.gz`) **and an installer**,
      built by the scripts in `packaging/`: Windows `datrix-<v>-windows-x64-setup.exe` (Inno Setup, per-user
@@ -188,7 +184,7 @@ inherits it). Nothing is released by pushing a tag. You do it by hand:
      (Fedora/RHEL; `rpmbuild` runs in a `fedora:latest` container so the package requires Fedora's library names;
      a `-` in the version becomes `~`, so `0.0.1-alpha` installs as `0.0.1~alpha`, older than `0.0.1`). The app is built with the
      two compile-time settings a release needs: `DATRIX_PUBLISHER_KEY` (repo variable) and
-     `DATRIX_CATALOG_URL` (set by the workflow to the public repo's `.../releases/latest/download/catalog.json`).
+     `DATRIX_CATALOG_URL` (set by the workflow to this repo's `.../releases/latest/download/catalog.json`).
 4. Installers are **not code-signed yet**: Windows SmartScreen and macOS Gatekeeper will warn (macOS:
    right-click > Open). Signing/notarisation and a checksums file are the remaining M5 items.
 
@@ -196,7 +192,7 @@ Re-running the workflow on the same release is safe (`--clobber`): the app packa
 one step, at the end. To build the app locally:
 
 ```
-DATRIX_PUBLISHER_KEY=<public key> DATRIX_CATALOG_URL=https://github.com/<owner>/datrix-releases/releases/latest/download/catalog.json cargo build --release -p datrix-app
+DATRIX_PUBLISHER_KEY=<public key> DATRIX_CATALOG_URL=https://github.com/oabdallat/Datrix/releases/latest/download/catalog.json cargo build --release -p datrix-app
 ```
 
 At runtime `DATRIX_CATALOG=<path or https URL>` overrides the built-in URL (private mirrors, air-gapped

@@ -13,11 +13,9 @@ Flathub's rules: <https://docs.flathub.org/docs/for-app-authors/requirements> (r
 
 ## Blockers
 
-1. **The source must be public.** Flathub builds source-available apps from source, and an `io.github.<user>.<repo>` id
-   needs that repository to be reachable. `oabdallat/Datrix` is private.
-2. **Write the manifest by hand.** Flathub rejects manifests with AI-generated or AI-assisted content, and AI tools may
+1. **Write the manifest by hand.** Flathub rejects manifests with AI-generated or AI-assisted content, and AI tools may
    not open the submission or write its text. AI-generated code in the app itself must be disclosed.
-3. **Ask the reviewers about the driver plugins.** Datrix downloads signed native executables and a Java runtime at run
+2. **Ask the reviewers about the driver plugins.** Datrix downloads signed native executables and a Java runtime at run
    time. The documents above neither allow nor forbid it.
 
 ## What the manifest has to solve

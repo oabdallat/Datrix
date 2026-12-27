@@ -1,16 +1,179 @@
 <div align="center">
+
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="crates/datrix-app/assets/brand/kit/lockup-horizontal-reversed.svg">
-  <img alt="Datrix" src="crates/datrix-app/assets/brand/kit/lockup-horizontal.svg" height="64">
+  <img alt="Datrix" src="crates/datrix-app/assets/brand/kit/lockup-horizontal.svg" height="72">
 </picture>
 
-A native desktop database client, written in Rust with [iced](https://iced.rs).
+### One fast, native window for all your databases
+
+Browse schemas, run SQL and edit data in PostgreSQL, MySQL, SQLite, SQL Server, Oracle,<br>
+MongoDB, Redis, Elasticsearch and more. Written in Rust. No browser engine inside.
+
+[![Latest release](https://img.shields.io/github/v/release/oabdallat/Datrix?label=release&color=1b9cc6)](https://github.com/oabdallat/Datrix/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/oabdallat/Datrix/total?color=1b9cc6)](https://github.com/oabdallat/Datrix/releases)
+![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20macOS-12161c)
+[![License](https://img.shields.io/badge/license-GPL--3.0--or--later-12161c)](LICENSE)
+
+**[Download](#download)** · [Databases](#databases) · [Features](#features) · [Shortcuts](#keyboard-shortcuts) · [Security](#security) · [FAQ](#faq) · [Build](#build-from-source)
+
+<img alt="Datrix showing a table in the data grid, with the schema sidebar on the left" src="screenshots/grid.png" width="100%">
+
 </div>
 
-This is the source. For downloads, screenshots and the user guide, see
-**[datrix-releases](https://github.com/oabdallat/datrix-releases)**.
+## Download
 
-## Build and run
+Get the files from the **[latest release](https://github.com/oabdallat/Datrix/releases/latest)**. `<version>` is the release number, such as `0.1.0`.
+
+| System | File | Install |
+|---|---|---|
+| **Windows** 10/11, x64 | `datrix-<version>-windows-x64-setup.exe` | Run it. No admin rights needed. |
+| | `datrix-<version>-windows-x64.zip` | Portable: unzip and run `Datrix.exe` |
+| **Debian 13+, Ubuntu 24.04+**, x64 | `datrix-<version>-linux-amd64.deb` | `sudo apt install ./datrix-<version>-linux-amd64.deb` |
+| **Fedora 42+**, x64 | `datrix-<version>-linux-x86_64.rpm` | `sudo dnf install ./datrix-<version>-linux-x86_64.rpm` |
+| **Other Linux** (glibc 2.39+), x64 | `datrix-<version>-linux-x86_64.AppImage` | `chmod +x` the file, then run it |
+| | `datrix-<version>-linux-x64.tar.gz` | Portable: unpack and run `datrix` |
+| **macOS** 11+, Apple silicon | `datrix-<version>-macos-arm64.dmg` | Drag Datrix to Applications |
+
+> [!NOTE]
+> Datrix is not code-signed yet, so your system warns you the first time.
+> **Windows:** choose **More info**, then **Run anyway**.
+> **macOS:** if it refuses to open, go to **System Settings > Privacy & Security** and choose **Open Anyway**.
+
+The other files in a release (`postgres-…`, `mysql-…`, `catalog.json` and so on) are drivers and their signed list. Datrix downloads them for you.
+
+## Databases
+
+SQLite works out of the box. For anything else, choose the database in **New connection** and Datrix offers to install its driver.
+
+| Database | Native | JDBC | ODBC | Tested versions |
+|---|:---:|:---:|:---:|---|
+| SQLite | ✅ built in | | | 3 |
+| PostgreSQL | ✅ | ✅ | ✅ | 11 to 18 |
+| MySQL | ✅ | ✅ | ✅ | 5.7, 8.0, 8.4, 9 |
+| MariaDB | ✅ | ✅ | ✅ | 10.6, 10.11, 11.4, 11.8, 12 |
+| MongoDB | ✅ | | | |
+| Redis / Valkey | ✅ | | | |
+| Elasticsearch | ✅ | | | 7.17, 8.19, 9.5 |
+| OpenSearch | ✅ | | | 1.3, 2.19, 3.10 |
+| SQL Server | | ✅ | ✅ | 2017, 2019, 2022, 2025 |
+| Oracle | | ✅ | ✅ | 18c, 21c, 23ai |
+| ClickHouse | | ✅ | ✅ | 24.8, 25.3, 25.8, 26.3 |
+| IBM Db2 | | ✅ | ✅ | 11.5, 12.1 |
+| Anything else | | ✅ your jar | ✅ your driver | |
+
+- **Native** drivers need nothing else installed.
+- **JDBC** needs Java 11 or newer. If you have none, Datrix offers to download a private copy.
+- **ODBC** uses the drivers installed on your system (on Linux and macOS, through unixODBC).
+
+## Features
+
+### Edit data without fear
+
+Change as many cells as you like. Edits stay tinted in the grid until you **Save** or **Cancel** them together, and **Preview SQL** shows the exact statements first.
+
+- Select blocks of cells, copy them as TSV, CSV, JSON, SQL `INSERT` or Markdown, and paste from a spreadsheet
+- Filter by a cell's value, follow a foreign key to the row it points at, sort by clicking a header
+- Open long values in a side panel, or see one row as a form
+- Import CSV files; export results, or every row of a table, to CSV, JSON, TSV, SQL or Markdown
+
+### Write SQL
+
+<img alt="The SQL editor with a query and its results below" src="screenshots/sql.png" width="100%">
+
+- Completion for your own tables and columns
+- Run the statement under the cursor, the selection, or the whole script
+- `EXPLAIN` in one click, and **Stop** for a query that takes too long
+- Switch to manual transactions and commit or roll back yourself
+
+### See how it fits together
+
+<img alt="An entity-relationship diagram of a schema" src="screenshots/er.png" width="100%">
+
+- ER diagrams drawn from your foreign keys
+- A sidebar with what each database really has: views, indexes, triggers, sequences, routines, users and table sizes
+- Generate `SELECT`, `INSERT`, `UPDATE`, `DELETE` and DDL from any table
+
+### More than SQL
+
+- **Redis and Valkey:** browse keys in folders, edit them, and use a command console that asks before it runs something like `FLUSHALL`
+- **Elasticsearch and OpenSearch:** browse indices and documents, and send REST requests from a console
+
+### Back up and restore
+
+Right-click a connection, database or schema to back it up or restore it. SQLite, Oracle and Db2 need no extra tools; PostgreSQL, MySQL, MariaDB and MongoDB use the vendor's own. See [Back up and restore](docs/BACKUP.md) for what each one needs and leaves out.
+
+### Make it yours
+
+Dark and light themes that follow your system, a choice of accent colours, three interface sizes, and folders to organise your connections.
+
+## Keyboard shortcuts
+
+On macOS, use <kbd>⌘</kbd> instead of <kbd>Ctrl</kbd>.
+
+| Keys | Action |
+|---|---|
+| <kbd>Ctrl</kbd> + <kbd>Enter</kbd> | Run the selection, or the statement under the cursor |
+| <kbd>Alt</kbd> + <kbd>X</kbd> | Run the whole script |
+| <kbd>Tab</kbd> | Accept the suggested completion |
+| <kbd>Ctrl</kbd> + <kbd>T</kbd> / <kbd>Ctrl</kbd> + <kbd>W</kbd> | New query / close tab |
+| <kbd>F2</kbd> or <kbd>Enter</kbd> | Edit the selected cell |
+| <kbd>Delete</kbd> | Set the selected cells to `NULL` (until you save, you can cancel) |
+| <kbd>Shift</kbd> + arrows | Extend the selection |
+| <kbd>Ctrl</kbd> + <kbd>C</kbd> / <kbd>Ctrl</kbd> + <kbd>V</kbd> | Copy / paste cells |
+| <kbd>Ctrl</kbd> + <kbd>Shift</kbd> + <kbd>C</kbd> | Copy cells with column names |
+| <kbd>F7</kbd> | Show or hide the value panel |
+
+## Security
+
+- **Passwords go to your system keyring** (Windows Credential Manager, macOS Keychain, or the Secret Service on Linux). If no keyring is available, Datrix refuses to save the password instead of writing it to a file.
+- **Drivers are verified.** The driver catalog is signed, the public key is built into the app, and every driver file must match its pinned SHA-256 before Datrix runs it.
+- **Drivers are isolated.** Each one runs as its own process, so a driver crash does not take Datrix down.
+- **SSH tunnels** use your own `ssh` client, with your keys, agent and config.
+
+## FAQ
+
+<details>
+<summary><b>Is Datrix free?</b></summary>
+
+Yes, for any use, at home or at work. Datrix is free and open source software under the [GNU GPL](LICENSE), version 3 or later. Versions up to 0.1.1 were released under the PolyForm Noncommercial license.
+</details>
+
+<details>
+<summary><b>Where is the source code?</b></summary>
+
+Here, in this repository. See [Build from source](#build-from-source).
+</details>
+
+<details>
+<summary><b>Is there a Flatpak?</b></summary>
+
+Not yet. Use the `.deb`, `.rpm` or AppImage for now.
+</details>
+
+<details>
+<summary><b>Linux: Datrix cannot save my password</b></summary>
+
+Datrix needs a running Secret Service, such as GNOME Keyring or KWallet. GNOME and KDE include one. On a minimal desktop, install `gnome-keyring`.
+</details>
+
+<details>
+<summary><b>Linux: the AppImage does not start</b></summary>
+
+If it complains about FUSE, run it with `--appimage-extract-and-run`.
+</details>
+
+<details>
+<summary><b>How do I update?</b></summary>
+
+Datrix shows a button in the toolbar when a new version is out. With the `.deb` or `.rpm`, and for versions up to 0.1.1, download the new version and install it over the old one. Your connections and settings are kept.
+</details>
+
+## Help and feedback
+
+Found a bug or missing something? [Open an issue](https://github.com/oabdallat/Datrix/issues/new). Please include your operating system, the Datrix version, and the database and version you connected to. **Never paste passwords or connection strings that contain them.**
+
+## Build from source
 
 You need the stable Rust toolchain, plus:
 
@@ -34,51 +197,7 @@ cargo build -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic
 cargo run -p datrix-plugins --example dev_install -- target/debug postgres mysql redis elastic mongodb odbc jdbc
 ```
 
-## Back up and restore
-
-Right-click a connection or one of its databases: **Back up database...** and **Restore database...**. SQLite needs nothing
-else. The others use the vendor's own tools, found on `PATH` or in their usual folders:
-
-| Database | Tools | Version |
-|---|---|---|
-| PostgreSQL | `pg_dump`, `pg_restore`, `psql` | The server's major version or newer |
-| MySQL | `mysqldump`, `mysql` from MySQL, not MariaDB's | The server's major version or newer |
-| MariaDB | `mariadb-dump`, `mariadb` | The server's major version or newer |
-| MongoDB | [MongoDB Database Tools](https://www.mongodb.com/docs/database-tools/) | Any |
-
-The files are the tools' own formats, so they also work without Datrix. Accounts and permissions are not part of a backup.
-A restore into PostgreSQL or SQLite that fails leaves the old data as it was; into MySQL, MariaDB or MongoDB it leaves the
-database incomplete.
-
-What the tools do not copy exactly:
-
-- MySQL and MariaDB: values in `FLOAT` columns are rounded to six digits (`DOUBLE` is exact), and triggers or routines the
-  account has no right to see are left out. Datrix says so after such a backup.
-- PostgreSQL: settings made with `ALTER DATABASE ... SET`, publications and subscriptions are left out, and tables go to the
-  default tablespace.
-
-### Oracle and Db2
-
-For these, right-click a **schema**: **Back up schema...** and **Restore schema...**. They need a JDBC connection and no
-tool. The file is a zip, for Datrix only. The schema must exist on the target; its password and rights stay as they are.
-
-- **Oracle** (18 and newer): Oracle's Data Pump writes its file to a folder on the server, and Datrix fetches it and deletes it
-  there. The account needs `READ` and `WRITE` on a `DIRECTORY`, and to back up or restore another account's schema also
-  the roles `DATAPUMP_EXP_FULL_DATABASE` or `DATAPUMP_IMP_FULL_DATABASE`. Scheduled jobs, and the programs, schedules
-  and rules for them, are not restored. Schemas with `REF` columns are refused. A restore names the accounts that lost
-  rights on the objects it replaced, as far as the account may read the catalog (`SELECT_CATALOG_ROLE`).
-- **Db2** (11.5 and newer): the account needs `DBADM`. The schema keeps its name. A restore removes the rights that accounts
-  had on the tables and other objects it replaces, and names those accounts. Schemas with modules, own column types, XML
-  schemas, row or column rules, system-period tables or query tables `MAINTAINED BY USER` are refused.
-
-A restore replaces the whole schema. Foreign keys and triggers of other schemas on its tables (on Db2 also query tables made
-from them) go with it: the dialog names them before you confirm, and the result again. A restore that fails or is stopped
-leaves the schema incomplete. The backup says what it leaves out.
-
-One table of about 1 GB, on one computer: Oracle 1.5 minutes to back up and 5 to restore, Db2 40 seconds and 5 minutes. The
-JDBC bridge (Java) used up to 700 MB of memory meanwhile.
-
-## Test
+### Test
 
 ```sh
 cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -88,7 +207,7 @@ cargo test --workspace --locked
 Tests that need a real database skip themselves unless you set their `DATRIX_TEST_*` variables, listed in
 [CLAUDE.md](CLAUDE.md). `scripts/version-matrix.sh` runs them in Docker against every supported server version.
 
-## Layout
+### Layout
 
 | Crate | Role |
 |---|---|
@@ -101,7 +220,7 @@ Tests that need a real database skip themselves unless you set their `DATRIX_TES
 | `datrix-backup` | Backup and restore through the vendors' tools |
 | `datrix-contract` | One test suite every driver must pass, and the layering test |
 
-## Docs
+### Docs
 
 - [Architecture](docs/ARCHITECTURE.md): layers, rules, adding a use case or a driver
 - [Releasing](docs/RELEASING.md): versions, the signed driver catalog, packages
@@ -110,4 +229,12 @@ Tests that need a real database skip themselves unless you set their `DATRIX_TES
 
 ## License
 
-[PolyForm Noncommercial 1.0.0](LICENSE). Third-party notices: [THIRD_PARTY.md](THIRD_PARTY.md).
+Copyright (C) 2026 Osama Abdallat.
+
+Datrix is free software: you can redistribute it and/or modify it under the terms of the
+[GNU General Public License](LICENSE) as published by the Free Software Foundation, either version 3 of the License, or
+(at your option) any later version. It comes without any warranty.
+
+An [additional permission](THIRD_PARTY.md#database-drivers-additional-permission) allows combining it with database
+drivers under other licenses. Third-party notices: [THIRD_PARTY.md](THIRD_PARTY.md). Database names and logos are trademarks of their
+owners.
