@@ -367,7 +367,7 @@ impl App {
         let conn = self.restore_target().unwrap_or_default().to_string();
         // The restore would wait for it, and it for the user.
         if let Some(s) = self.pending_sessions(&conn).first() {
-            self.status = format!("{s} has uncommitted changes: commit or roll them back first");
+            self.status = format!("{} has uncommitted changes: commit or roll them back first", self.conn_title(s));
             return Task::none();
         }
         let Some(d) = self.backup.dialog.take() else { return Task::none() };

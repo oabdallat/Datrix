@@ -290,12 +290,12 @@ pub(crate) struct Session {
     pub(crate) pending: bool,
 }
 
-/// Why nothing ran in a tab of connection `sess`.
-pub(crate) fn not_connected(sess: Option<&str>) -> String {
-    sess.map_or_else(|| "Not connected. Click a connection in the sidebar first.".into(), |s| format!("Not connected to {s}. Click it in the sidebar first."))
-}
-
 impl App {
+    /// Why nothing ran in a tab of connection `sess`.
+    pub(crate) fn not_connected(&self, sess: Option<&str>) -> String {
+        sess.map_or_else(|| "Not connected. Click a connection in the sidebar first.".into(), |s| format!("Not connected to {}. Click it in the sidebar first.", self.conn_title(s)))
+    }
+
     pub(crate) fn update_sessions(&mut self, msg: SessionsMsg) -> Task<Msg> {
         match msg {
             SessionsMsg::RefreshConn(name) => self.refresh(&name),
@@ -315,7 +315,7 @@ impl App {
             SessionsMsg::Disconnect(name) => self.disconnect(name),
             SessionsMsg::DisconnectNow(name) => self.disconnect_now(name),
             SessionsMsg::Refreshed(name, Err(e)) => {
-                self.status = format!("Could not refresh {name}: {e}");
+                self.status = format!("Could not refresh {}: {e}", self.conn_title(&name));
                 Task::none()
             }
             SessionsMsg::Refreshed(name, r) => self.refreshed(name, r),

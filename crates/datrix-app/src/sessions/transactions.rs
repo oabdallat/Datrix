@@ -11,7 +11,7 @@ impl App {
     pub(super) fn tx_mode(&mut self, sess: String, manual: bool) -> Task<Msg> {
         let driver = self.saved_of(&sess).map(|c| c.driver.clone()).unwrap_or_default();
         if manual && self.registry.get(&driver).is_some_and(|d| !d.capabilities().transactions) {
-            self.status = format!("{sess} has no transactions: every command takes effect at once");
+            self.status = format!("{} has no transactions: every command takes effect at once", self.conn_title(&sess));
             return Task::none();
         }
         let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) else { return Task::none() };
@@ -19,7 +19,7 @@ impl App {
         if !manual && s.pending {
             return self.update(Msg::Sessions(SessionsMsg::Commit(sess))); // leaving manual mode commits, like DBeaver
         }
-        self.status = format!("{sess}: {} commit", if manual { "manual" } else { "auto" });
+        self.status = format!("{}: {} commit", self.conn_title(&sess), if manual { "manual" } else { "auto" });
         Task::none()
     }
 
@@ -39,7 +39,7 @@ impl App {
                 if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
                     s.pending = false;
                 }
-                self.status = format!("{what} ({sess})");
+                self.status = format!("{what} ({})", self.conn_title(&sess));
             }
             Err(e) => self.status = format!("{what} failed: {e}"),
         }

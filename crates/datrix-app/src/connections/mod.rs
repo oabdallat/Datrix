@@ -240,6 +240,6 @@ impl App {
         if !f.ssh_on {
             options.retain(|k, _| !k.starts_with("ssh_"));
         }
-        Some(ConnectionConfig { name: f.name.trim().to_string(), driver: f.driver.clone(), options })
+        Some(ConnectionConfig { name: self.own_name(f.name.trim(), f.original.as_deref()), driver: f.driver.clone(), options })
     }
 }

@@ -102,7 +102,7 @@ impl App {
         let what = sqlsplit::destructive(text, lang);
         let prod = self.tab(id).and_then(|t| t.session.clone()).filter(|s| self.saved_of(s).is_some_and(|c| c.environment() == Environment::Prod));
         match prod {
-            Some(s) if what.is_some() || read_only::destroys(text, lang, self.dialect(&s)) => Some(format!("{} '{s}' is a production connection.", what.unwrap_or("This changes or removes existing data."))),
+            Some(s) if what.is_some() || read_only::destroys(text, lang, self.dialect(&s)) => Some(format!("{} '{}' is a production connection.", what.unwrap_or("This changes or removes existing data."), self.conn_title(&s))),
             _ => what.map(str::to_string),
         }
     }
@@ -170,7 +170,7 @@ impl App {
     pub(crate) fn refuse_busy(&mut self, sess: &str) -> bool {
         let Some(conn) = self.session(sess).map(|s| Arc::as_ptr(&s.conn)) else { return false };
         let Some(t) = self.tabs.iter().find(|t| t.running && t.table.is_none() && std::ptr::addr_eq(t.ran_on.as_ptr(), conn)) else { return false };
-        self.status = format!("Not run: '{}' is still running on {sess}. Wait for it or press Stop", t.title);
+        self.status = format!("Not run: '{}' is still running on {}. Wait for it or press Stop", t.title, self.conn_title(sess));
         true
     }
 

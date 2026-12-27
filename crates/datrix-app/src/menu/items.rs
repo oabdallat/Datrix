@@ -168,7 +168,7 @@ impl App {
         v.push(danger(
             Ico::Trash,
             "Delete connection",
-            Msg::Menu(MenuMsg::Ask(format!("Delete the connection '{n}'? Its saved password is removed too."), "Delete connection", Box::new(Msg::Connections(ConnectionsMsg::DeleteConn(n.to_string()))))),
+            Msg::Menu(MenuMsg::Ask(format!("Delete the connection '{}'? Its saved password is removed too.", self.conn_title(n)), "Delete connection", Box::new(Msg::Connections(ConnectionsMsg::DeleteConn(n.to_string()))))),
         ));
         v
     }
@@ -236,7 +236,7 @@ impl App {
     pub(crate) fn flush_msg(&self, s: &str) -> Option<Msg> {
         let db = self.session(s).filter(|_| self.caps(s).keys)?.objects.iter().find(|o| o.kind == "database" && o.detail.contains("current"))?;
         let keys = db.detail.rsplit(" \u{b7} ").next().unwrap_or_default();
-        let text = format!("Delete every key in {} of '{}' ({keys} when last listed)? This cannot be undone.", db.name, self.saved_of(s)?.name);
+        let text = format!("Delete every key in {} of '{}' ({keys} when last listed)? This cannot be undone.", db.name, self.conn_title(&self.saved_of(s)?.name));
         Some(Msg::Menu(MenuMsg::Ask(text, "Flush database", Box::new(Msg::Objects(ObjectsMsg::KeyRun(s.to_string(), key_commands::FLUSH.into()))))))
     }
 

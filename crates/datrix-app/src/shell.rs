@@ -21,7 +21,7 @@ impl App {
     pub(crate) fn title(&self) -> String {
         let t = self.active_tab();
         let Some(s) = (if self.home { None } else { t.session.as_deref() }) else { return "Datrix".into() };
-        let mut title = s.to_string();
+        let mut title = self.conn_title(s);
         if let Some(tb) = &t.table {
             title = format!("{tb} \u{b7} {title}");
         }
@@ -54,7 +54,7 @@ impl App {
         if let Some(s) = &sess {
             t = t
                 .push(container(Space::new()).width(7).height(7).style(th::dot(true)))
-                .push(one_line(text(s.clone()).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 }))
+                .push(one_line(text(self.conn_title(s)).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 }))
                 .push(small(Ico::Refresh, "Refresh the schema", Msg::Sessions(SessionsMsg::RefreshConn(s.clone())), false))
                 .push(small(Ico::Unplug, "Disconnect", Msg::Sessions(SessionsMsg::Disconnect(s.clone())), true));
             if !self.console(s) {
@@ -95,7 +95,7 @@ impl App {
         let sess = if self.home { None } else { t.session.as_deref() };
         let mut left = row![].spacing(8).align_y(Center);
         if let Some(s) = sess {
-            left = left.push(container(Space::new()).width(7).height(7).style(th::dot(self.session(s).is_some()))).push(text(s).size(11.5).style(th::t_dim));
+            left = left.push(container(Space::new()).width(7).height(7).style(th::dot(self.session(s).is_some()))).push(text(self.conn_title(s)).size(11.5).style(th::t_dim));
             if let Some(c) = self.saved_of(s) {
                 let name = datrix_core::KNOWN_DRIVERS.iter().find(|k| k.id == c.driver).map(|k| k.name.to_string()).unwrap_or_else(|| c.driver.clone());
                 left = left.push(text(name).size(11.5).style(th::t_faint));
