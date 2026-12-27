@@ -88,7 +88,7 @@ impl App {
             tabs = tabs.push(self.strip_tab(marker, t.title.clone(), on, Some(Msg::Tabs(TabsMsg::SelectTab(t.id))), Msg::Tabs(TabsMsg::CloseTab(t.id)), Msg::Menu(MenuMsg::Open(Target::Tab(t.id)))));
         }
         if let Some(e) = &self.er {
-            tabs = tabs.push(self.strip_tab(icon(Ico::Er, 13.0, Tone::Accent).into(), format!("ER \u{b7} {}", e.session), true, None, Msg::Er(ErMsg::Close), Msg::Menu(MenuMsg::Open(Target::Page))));
+            tabs = tabs.push(self.strip_tab(icon(Ico::Er, 13.0, Tone::Accent).into(), format!("ER \u{b7} {}", self.conn_title(&e.session)), true, None, Msg::Er(ErMsg::Close), Msg::Menu(MenuMsg::Open(Target::Page))));
         } else if self.drivers.open {
             tabs = tabs.push(self.strip_tab(icon(Ico::Plugins, 13.0, Tone::Accent).into(), "Drivers & plugins".into(), true, None, Msg::Drivers(DriversMsg::Close), Msg::Menu(MenuMsg::Open(Target::Page))));
         }

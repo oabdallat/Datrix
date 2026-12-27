@@ -225,7 +225,7 @@ impl App {
         if !known {
             self.status = format!("This ran on {}, which is gone. Click a connection in the sidebar to run it there", e.conn);
         } else if !open {
-            self.status = format!("This ran on {}, which is not open. Connect to run it", e.conn);
+            self.status = format!("This ran on {}, which is not open. Connect to run it", self.conn_title(&e.conn));
         }
         self.add_tab(format!("Query {}", self.tabs.len() + 1), &e.sql, known.then_some(e.conn));
         iced::widget::operation::focus(EDITOR_ID)
@@ -234,8 +234,10 @@ impl App {
     pub(crate) fn history_view(&self) -> El<'_> {
         let h = &self.history;
         let conns: BTreeSet<&str> = h.entries.iter().map(|e| e.conn.as_str()).collect();
-        let options = std::iter::once(ALL).chain(conns).map(str::to_string).collect();
-        let choice = pick(options, h.conn.clone().unwrap_or_else(|| ALL.into()), |c| Msg::History(HistoryMsg::Conn((c != ALL).then_some(c))));
+        let conns: Vec<(String, String)> = conns.into_iter().map(|c| (self.conn_title(c), c.to_string())).collect();
+        let options = std::iter::once(ALL.to_string()).chain(conns.iter().map(|(title, _)| title.clone())).collect();
+        let picked = h.conn.as_ref().map_or_else(|| ALL.into(), |c| self.conn_title(c));
+        let choice = pick(options, picked, move |t| Msg::History(HistoryMsg::Conn(conns.iter().find(|(title, _)| *title == t).map(|(_, c)| c.clone()))));
         let mut bar = row![
             container(input("Find in the statements", &h.find).on_input(|s| Msg::History(HistoryMsg::Find(s)))).max_width(300).width(Fill),
             container(choice).width(if self.narrow_page() { 130.0 } else { 200.0 }),
@@ -252,7 +254,7 @@ impl App {
         let list: El = if total > 0 {
             let mut col = Column::new().padding([4, 8]);
             for (i, e) in h.matching().take(SHOWN) {
-                col = col.push(entry_row(i, e));
+                col = col.push(entry_row(i, e, self.conn_title(&e.conn)));
             }
             if total > SHOWN {
                 col = col.push(container(meta(format!("The newest {SHOWN} of {total}. Use the filters to find older ones."))).padding([8, 8]));
@@ -269,7 +271,7 @@ impl App {
     }
 }
 
-fn entry_row(i: usize, e: &HistoryEntry) -> El<'_> {
+fn entry_row(i: usize, e: &HistoryEntry, conn: String) -> El<'_> {
     let went = match (&e.error, e.rows) {
         (Some(_), _) => text(format!("Failed \u{b7} {} ms", e.ms)).style(th::t_danger),
         (None, Some(n)) => text(format!("{n} {} \u{b7} {} ms", if n == 1 { "row" } else { "rows" }, e.ms)).style(th::t_dim),
@@ -281,7 +283,7 @@ fn entry_row(i: usize, e: &HistoryEntry) -> El<'_> {
     }
     let line = row![
         container(text(when(e.at)).size(11.5).font(th::mono()).style(th::t_faint)).width(140),
-        container(one_line(text(&e.conn).size(12).style(th::t_dim), 120.0)).width(120),
+        container(one_line(text(conn).size(12).style(th::t_dim), 120.0)).width(120),
         container(one_line(went.size(11.5), 130.0)).width(130),
         container(what).width(Fill).clip(true),
     ]

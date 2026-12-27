@@ -86,7 +86,7 @@ impl App {
         }
         let go = dbtn("Choose file...", a.ready().then(|| msg(BackupMsg::Pick)), th::primary);
         let foot = row![Space::new().width(Fill), dbtn("Cancel", Some(msg(BackupMsg::Cancel)), th::subtle), go].spacing(8).align_y(Center);
-        dialog(dlg_title(format!("Back up schema \"{}\"", a.schema), a.conn.as_str(), msg(BackupMsg::Cancel)), None, body, foot, 520.0, self.window.size.height, 52.0)
+        dialog(dlg_title(format!("Back up schema \"{}\"", a.schema), self.conn_title(&a.conn), msg(BackupMsg::Cancel)), None, body, foot, 520.0, self.window.size.height, 52.0)
     }
 
     pub(crate) fn restore_view<'a>(&'a self, d: &'a Dialog) -> El<'a> {
@@ -141,6 +141,6 @@ impl App {
             _ => dbtn("Check", (!d.looking && !d.db.is_empty()).then(|| msg(BackupMsg::LookAgain)), th::primary),
         };
         let foot = row![Space::new().width(Fill), dbtn("Cancel", Some(msg(BackupMsg::Cancel)), th::subtle), go].spacing(8).align_y(Center);
-        dialog(dlg_title(format!("Restore into \"{}\"", d.conn), "", msg(BackupMsg::Cancel)), None, body, foot, 520.0, self.window.size.height, 52.0)
+        dialog(dlg_title(format!("Restore into \"{}\"", self.conn_title(&d.conn)), "", msg(BackupMsg::Cancel)), None, body, foot, 520.0, self.window.size.height, 52.0)
     }
 }

@@ -102,7 +102,7 @@ impl App {
         let who: El = match tab.session.as_deref() {
             Some(s) => {
                 let open = self.session(s).is_some();
-                let name = one_line(text(s).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 });
+                let name = one_line(text(self.conn_title(s)).size(12).style(th::t_dim), if narrow { 120.0 } else { 200.0 });
                 let who = tip(row![container(Space::new()).width(7).height(7).style(th::dot(open)), name].spacing(6).align_y(Center), "The connection this tab belongs to");
                 if open {
                     who

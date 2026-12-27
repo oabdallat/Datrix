@@ -165,7 +165,17 @@ impl App {
             }
             SidebarMsg::FolderOk => self.save_folder(),
             SidebarMsg::DeleteFolder(path) => {
-                self.sidebar.layout.delete(&path);
+                // Its connections move up one level, where their names may be taken.
+                let mut after = self.sidebar.layout.clone();
+                after.delete(&path);
+                let now = &self.sidebar.layout;
+                // (Two that share a folder already are no reason to keep this one.)
+                let meet = |a: &str, b: &str| after.label_of(a) == after.label_of(b) && after.folder_of(a) == after.folder_of(b) && now.folder_of(a) != now.folder_of(b);
+                if let Some(c) = self.saved.iter().find(|c| self.saved.iter().any(|o| meet(&c.name, &o.name))) {
+                    self.status = format!("Not deleted: there would be two connections named '{}' in {}. Rename one first", after.label_of(&c.name), place_label(after.folder_of(&c.name)));
+                    return Task::none();
+                }
+                self.sidebar.layout = after;
                 self.sidebar.collapsed.remove(&path);
                 self.save_layout();
                 Task::none()
@@ -198,8 +208,13 @@ impl App {
         if self.sidebar.layout.folder_of(name) == dest {
             return;
         }
+        let label = self.sidebar.layout.label_of(name).to_string();
+        if self.name_taken(&label, dest, Some(name)) {
+            self.status = format!("Not moved: {} already has a connection named '{label}'", place_label(dest));
+            return;
+        }
         self.sidebar.layout.place(name, dest);
-        self.status = format!("Moved {name} to {}", place_label(dest));
+        self.status = format!("Moved {label} to {}", place_label(dest));
         self.reveal_folder(dest);
         self.save_layout();
     }

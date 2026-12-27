@@ -24,8 +24,8 @@ impl App {
         let ssh_on = full.options.get("ssh_host").is_some_and(|h| !h.trim().is_empty());
         self.form = Some(Form {
             folder: self.sidebar.layout.folder_of(&name).to_string(),
-            original: Some(name.clone()),
-            name,
+            name: self.sidebar.layout.label_of(&name).to_string(),
+            original: Some(name),
             driver: cfg.driver,
             values: full.options,
             note: None,
@@ -45,13 +45,15 @@ impl App {
 
     pub(super) fn duplicate_connection(&mut self, name: String) -> Task<Msg> {
         let t = self.edit_connection(name.clone());
-        let free = std::iter::once(format!("{name} copy")).chain((2..).map(|n| format!("{name} copy {n}"))).find(|n| self.saved.iter().all(|c| c.name != *n));
+        let (label, folder) = (self.sidebar.layout.label_of(&name), self.sidebar.layout.folder_of(&name));
+        let free = std::iter::once(format!("{label} copy")).chain((2..).map(|n| format!("{label} copy {n}"))).find(|n| !self.name_taken(n, folder, None));
+        let title = self.conn_title(&name);
         if let Some(f) = self.form.as_mut().filter(|f| f.original.as_ref() == Some(&name)) {
             f.original = None;
             f.name = free.unwrap_or_default();
             // There is no saved password to keep under the new name.
             if f.pw_note.take().is_some() {
-                f.note = Some(Err(format!("The password of '{name}' could not be read: type it again.")));
+                f.note = Some(Err(format!("The password of '{title}' could not be read: type it again.")));
             }
         }
         t
@@ -114,7 +116,7 @@ impl App {
         if self.form.as_ref().is_none_or(|f| f.busy) {
             return Task::none();
         }
-        let bad = self.form_config().and_then(|c| self.name_problem(&c.name));
+        let bad = self.name_problem();
         let t = if bad.is_some() { Task::none() } else { self.test_connection() };
         if let Some(f) = &mut self.form {
             f.save_after = f.busy;

@@ -87,7 +87,7 @@ impl App {
 
     pub(crate) fn er_view<'a>(&'a self, e: &'a ErState) -> El<'a> {
         let mut col = Column::new().spacing(10).padding(16);
-        col = col.push(row![heading(format!("ER diagram \u{b7} {}", e.session)), Space::new().width(Fill), btn("Close", Some(Msg::Er(ErMsg::Close)), th::subtle)].align_y(Center));
+        col = col.push(row![heading(format!("ER diagram \u{b7} {}", self.conn_title(&e.session))), Space::new().width(Fill), btn("Close", Some(Msg::Er(ErMsg::Close)), th::subtle)].align_y(Center));
         let body: El = match &e.data {
             None => text("Reading schema...").size(12.5).style(th::t_dim).into(),
             Some(Err(m)) => notice(m.clone(), false),

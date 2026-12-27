@@ -9,6 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub struct Layout {
     pub folders: BTreeSet<String>,
     pub placement: BTreeMap<String, String>,
+    /// Shown names of the connections whose own name differs, because another folder had that name first.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
 }
 
 fn parent_of(path: &str) -> &str {
@@ -23,6 +26,19 @@ impl Layout {
     /// Folder of a connection; a placement pointing at a missing folder counts as top level.
     pub fn folder_of(&self, conn: &str) -> &str {
         self.placement.get(conn).map(String::as_str).filter(|f| self.folders.contains(*f)).unwrap_or("")
+    }
+
+    /// The name a connection is shown under: unique within its folder, while its own name is unique everywhere.
+    pub fn label_of<'a>(&'a self, conn: &'a str) -> &'a str {
+        self.labels.get(conn).map_or(conn, String::as_str)
+    }
+
+    pub fn set_label(&mut self, conn: &str, label: &str) {
+        if conn == label {
+            self.labels.remove(conn);
+        } else {
+            self.labels.insert(conn.to_string(), label.to_string());
+        }
     }
 
     /// Direct child folders of `parent` ("" = top level), sorted case-insensitively.
@@ -115,12 +131,14 @@ impl Layout {
     }
 
     pub fn rename_conn(&mut self, old: &str, new: &str) {
+        self.labels.remove(old);
         if let Some(f) = self.placement.remove(old) {
             self.placement.insert(new.to_string(), f);
         }
     }
 
     pub fn forget_conn(&mut self, conn: &str) {
+        self.labels.remove(conn);
         self.placement.remove(conn);
     }
 }

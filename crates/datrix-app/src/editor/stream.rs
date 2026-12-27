@@ -4,7 +4,7 @@ use crate::widgets::count_of;
 use crate::app::{App, Msg};
 use crate::editor::{EditorMsg, sqlsplit};
 use crate::results::grid;
-use crate::sessions::{Held, Stop, not_connected, take_in_tx};
+use crate::sessions::{Held, Stop, take_in_tx};
 use crate::tabs::model::Load;
 use datrix_application::commands::transaction;
 use datrix_application::queries::fetch_more;
@@ -235,7 +235,7 @@ impl App {
         let sql = run_sql;
         let sess = self.tab(tab_id).and_then(|t| t.session.clone());
         let Some((sess, conn)) = sess.as_deref().and_then(|n| self.session(n)).map(|s| (s.name.clone(), s.conn.clone())) else {
-            self.status = not_connected(sess.as_deref());
+            self.status = self.not_connected(sess.as_deref());
             let why = self.status.clone();
             if let Some(t) = self.tab(tab_id) {
                 t.running = false;

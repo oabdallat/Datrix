@@ -88,7 +88,7 @@ impl App {
         } else {
             // A filter flattens the tree: every matching connection and the matching tables of live ones.
             let needle = self.sidebar.filter.trim().to_lowercase();
-            for c in self.saved.iter().filter(|c| c.name.to_lowercase().contains(&needle) || self.found_in(&c.name, &needle)) {
+            for c in self.saved.iter().filter(|c| self.sidebar.layout.label_of(&c.name).to_lowercase().contains(&needle) || self.found_in(&c.name, &needle)) {
                 col = self.conn_row(col, c, 0, active_sess);
             }
         }
@@ -165,14 +165,16 @@ impl App {
         let chips = guard_chips(c);
         let chips_w = if chips.is_some() { 50.0 } else { 0.0 };
         let state: Option<El> = if self.connecting.contains(&c.name) { Some(spinner(12.0).into()) } else { connected.map(|s| meta(count(s).to_string())) };
+        // A filtered list has no folders to tell two of the same name apart.
+        let shown = if needle.is_empty() { self.sidebar.layout.label_of(&c.name).to_string() } else { self.conn_title(&c.name) };
         let body = trow(
             8.0 + f32::from(depth) * 14.0,
             connected.is_some().then_some(!shut),
             monogram(&self.pick(c), connected.is_some()), // a catalog JDBC or ODBC connection shows its database's logo
-            text(c.name.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
+            text(shown.clone()).size(12.5).style(if connected.is_some() { th::t_ink } else { th::t_dim }).wrapping(text::Wrapping::None).into(),
             (chips.is_some() || state.is_some()).then(|| row![].push(chips).push(state).spacing(6).align_y(Center).into()),
         );
-        let body = self.row_tip(body, &c.name, self.sidebar.width - f32::from(depth) * 14.0 - 100.0 - chips_w);
+        let body = self.row_tip(body, &shown, self.sidebar.width - f32::from(depth) * 14.0 - 100.0 - chips_w);
         col = col.push(self.rowbox(format!("c:{}", c.name), Target::Conn(c.name.clone()), body, is_active, false));
         if let Some(s) = connected.filter(|_| !shut) {
             col = self.session_rows(col, s, &c.name, depth, false);
@@ -223,7 +225,7 @@ impl App {
     pub(crate) fn ghost_layer<'a>(&'a self, d: &Drag) -> El<'a> {
         let (ico, name) = match d.key.split_once(':') {
             Some(("f", p)) => (Ico::Folder, p.rsplit('/').next().unwrap_or(p).to_string()),
-            Some((_, n)) => (Ico::Database, n.to_string()),
+            Some((_, n)) => (Ico::Database, self.conn_title(n)),
             None => (Ico::Database, d.key.clone()),
         };
         let pill = container(row![icon(ico, 14.0, Tone::Accent), text(name).size(12)].spacing(6).align_y(Center)).padding([4, 10]).style(th::ghost_pill);

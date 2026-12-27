@@ -183,7 +183,7 @@ impl App {
     }
 
     pub(crate) fn ask_quit(&mut self) -> Task<Msg> {
-        let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| s.name.clone()).collect();
+        let pending: Vec<String> = self.sessions.iter().filter(|s| s.pending).map(|s| self.conn_title(&s.name)).collect();
         let mut text = vec![];
         if !pending.is_empty() {
             text.push(format!("{} has uncommitted changes. Quitting rolls them back. Cancel, then use Commit in the toolbar to keep them.", pending.join(", ")));

@@ -207,8 +207,8 @@ impl App {
         let home = self.home;
         let Some(t) = self.tab(tab).filter(|t| t.session.as_deref() != Some(name)) else { return };
         if !home && (t.session.is_some() || t.table.is_some()) {
-            let own = t.session.as_deref().unwrap_or("another connection");
-            self.status = format!("This tab belongs to {own}; a new tab (Ctrl+T) uses {name}");
+            let own = t.session.clone().unwrap_or_else(|| "another connection".into());
+            self.status = format!("This tab belongs to {}; a new tab (Ctrl+T) uses {}", self.conn_title(&own), self.conn_title(name));
             self.wanted = Some(name.to_string());
             return;
         }

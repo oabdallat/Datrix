@@ -6,17 +6,61 @@ use crate::sessions::SessionsMsg;
 use datrix_core::FieldKind;
 use iced::Task;
 
+/// `sess` is connection `conn` or one of its databases.
+fn nested(sess: &str, conn: &str) -> bool {
+    sess == conn || sess.strip_prefix(conn).is_some_and(|r| r.starts_with(" / "))
+}
+
 impl App {
-    /// Why the form's connection cannot be saved under `name`.
-    pub(super) fn name_problem(&self, name: &str) -> Option<String> {
-        let original = self.form.as_ref().and_then(|f| f.original.as_deref());
+    /// Why the form's connection cannot be saved under its name.
+    pub(super) fn name_problem(&self) -> Option<String> {
+        let f = self.form.as_ref()?;
+        let name = f.name.trim();
         if name.is_empty() {
             Some("Give the connection a name".into())
-        } else if original != Some(name) && self.saved.iter().any(|c| c.name == name) {
-            Some("A connection with that name already exists".into())
+        } else if self.name_taken(name, &f.folder, f.original.as_deref()) {
+            Some("A connection with that name already exists in this folder".into())
         } else {
             None
         }
+    }
+
+    /// Another connection than `except` is shown as `label` in `folder`.
+    pub(crate) fn name_taken(&self, label: &str, folder: &str, except: Option<&str>) -> bool {
+        let l = &self.sidebar.layout;
+        self.saved.iter().any(|c| Some(c.name.as_str()) != except && l.label_of(&c.name) == label && l.folder_of(&c.name) == folder)
+    }
+
+    /// The name to save a connection shown as `label` under. Its password, tabs and history hang on that name, so it is
+    /// unique in all folders ("prod (2)"), and stays the same until the label changes. A name something else still goes by is
+    /// not free: a connection another window saved, a session open or being opened, or the history of a deleted connection.
+    pub(super) fn own_name(&self, label: &str, original: Option<&str>) -> String {
+        if let Some(o) = original.filter(|o| self.sidebar.layout.label_of(o) == label) {
+            return o.to_string();
+        }
+        let store = self.store.as_ref();
+        // (When the list cannot be read, saving fails too.)
+        let stored = store.and_then(|s| s.list().ok()).unwrap_or_default();
+        let history = store.and_then(|s| s.history().ok()).unwrap_or_default();
+        let sessions = self.connecting.iter().chain(self.sessions.iter().map(|s| &s.name)).chain(history.iter().map(|e| &e.conn));
+        let used: std::collections::BTreeSet<&String> = sessions.collect();
+        let free = |n: &String| Some(n.as_str()) == original || (self.saved.iter().chain(&stored).all(|c| c.name != *n) && !used.iter().any(|s| nested(s, n)));
+        std::iter::once(label.to_string()).chain((2..).map(|i| format!("{label} ({i})"))).find(free).unwrap_or_default()
+    }
+
+    /// What to call a session in messages: its connection's shown name, with the folder when another has the same.
+    pub(crate) fn conn_title(&self, sess: &str) -> String {
+        let l = &self.sidebar.layout;
+        let Some(c) = self.saved_of(sess) else {
+            // In the history: not to be taken for the connection that has the name now.
+            let base = sess.split_once(" / ").map_or(sess, |(b, _)| b);
+            let again = self.saved.iter().any(|o| l.label_of(&o.name) == base);
+            return if again { format!("{sess} (no longer saved)") } else { sess.to_string() };
+        };
+        let (label, folder) = (l.label_of(&c.name), l.folder_of(&c.name));
+        let db = &sess[c.name.len()..];
+        let shared = self.saved.iter().any(|o| o.name != c.name && l.label_of(&o.name) == label);
+        if shared && !folder.is_empty() { format!("{folder}/{label}{db}") } else { format!("{label}{db}") }
     }
 
     pub(super) fn save_connection(&mut self) -> Task<Msg> {
@@ -66,7 +110,6 @@ impl App {
         let renaming_pending = original.as_deref().filter(|o| *o != cfg.name).is_some_and(|o| !self.pending_sessions(o).is_empty());
         // An open session keeps the mode it was opened with, so the switch closes it.
         let relock = self.saved.iter().find(|c| Some(&c.name) == original.as_ref()).filter(|c| c.read_only() != cfg.read_only()).map(|c| c.name.clone());
-        let nested = |n: &str, of: &str| n == of || n.strip_prefix(of).is_some_and(|r| r.starts_with(" / "));
         let err = if let Some(e) = carry_err {
             Some(e)
         } else if renaming_pending {
@@ -78,7 +121,7 @@ impl App {
         } else if let Some(running) = original.as_deref().filter(|o| *o != cfg.name || relock.is_some()).and_then(|o| self.queries_on(o)) {
             // Both close the connection, which stops what runs on it.
             Some(format!("Still running on this connection: {running}. Wait for it or stop it before changing the name or Read-only"))
-        } else if let Some(e) = self.name_problem(&cfg.name) {
+        } else if let Some(e) = self.name_problem() {
             Some(e)
         } else {
             match &self.store {
@@ -114,10 +157,11 @@ impl App {
                 }
                 if let Some(f) = self.form.take() {
                     self.sidebar.layout.place(&cfg.name, &f.folder);
+                    self.sidebar.layout.set_label(&cfg.name, f.name.trim());
                     self.reveal_folder(&f.folder);
                 }
                 self.save_layout();
-                self.status = format!("Saved {}{closed}", cfg.name);
+                self.status = format!("Saved {}{closed}", self.conn_title(&cfg.name));
             }
         }
         Task::none()

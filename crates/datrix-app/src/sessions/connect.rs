@@ -62,7 +62,7 @@ impl App {
             return Task::none();
         }
         self.connect_tab.insert(name.clone(), self.active);
-        self.status = format!("Connecting to {name}...");
+        self.status = format!("Connecting to {}...", self.conn_title(&name));
         let reg = self.registry.clone();
         let lock = full.read_only().then(|| (self.caps(&name), self.dialect(&name)));
         Task::perform(
@@ -86,14 +86,14 @@ impl App {
     pub(crate) fn ask_connect(&mut self, name: String, msg: Msg) -> Task<Msg> {
         let tab = self.active;
         if self.connecting.contains(&name) {
-            self.status = format!("Connecting to {name}; this goes on when it is open");
+            self.status = format!("Connecting to {}; this goes on when it is open", self.conn_title(&name));
             self.resume.insert(name, Asked { tab, input: self.active_tab().input(), then: Box::new(msg) });
             return Task::none();
         }
         self.open_confirm(Confirm {
             title: "Not connected".into(),
             icon: (Ico::Unplug, Tone::Accent),
-            text: format!("This tab uses '{name}', which is not connected. Connect now and continue?"),
+            text: format!("This tab uses '{}', which is not connected. Connect now and continue?", self.conn_title(&name)),
             ok: "Connect",
             danger: false,
             then: Msg::Sessions(SessionsMsg::ConnectThen(name, tab, Box::new(msg))),
@@ -128,7 +128,7 @@ impl App {
             Ok((c, tables, (objects, objects_note), tunnel, dialect)) => {
                 let (n, what) = tree::summary(&tables, &objects, self.sidebar.show_system, self.caps(&name));
                 let what = if n == 1 { what.strip_suffix("ices").map_or_else(|| what.trim_end_matches('s').to_string(), |w| format!("{w}ex")) } else { what.to_string() };
-                self.status = format!("Connected to {name} · {n} {what}");
+                self.status = format!("Connected to {} · {n} {what}", self.conn_title(&name));
                 if let Some(n) = objects_note {
                     self.status.push_str(&format!(" · {n}"));
                 }
@@ -169,7 +169,7 @@ impl App {
                 }
             }
             Err(e) => {
-                self.status = format!("Connection to {name} failed");
+                self.status = format!("Connection to {} failed", self.conn_title(&name));
                 // Not over a dialog the user has opened meanwhile.
                 if self.dialog_open() {
                     self.status.push_str(&format!(": {e}"));
@@ -179,7 +179,7 @@ impl App {
                 self.open_confirm(Confirm {
                     title: "Could not connect".into(),
                     icon: (Ico::Alert, Tone::Danger),
-                    text: format!("{name}: {e}"),
+                    text: format!("{}: {e}", self.conn_title(&name)),
                     ok: "Edit connection",
                     danger: false,
                     then: Msg::Connections(ConnectionsMsg::EditConn(edit)),
@@ -190,13 +190,13 @@ impl App {
     }
 
     pub(super) fn disconnect(&mut self, name: String) -> Task<Msg> {
-        let mut text = vec![];
+        let (mut text, title) = (vec![], self.conn_title(&name));
         if let Some(running) = self.queries_on(&name) {
-            text.push(format!("Still running on {name}, and stopped when you disconnect: {running}."));
+            text.push(format!("Still running on {title}, and stopped when you disconnect: {running}."));
         }
         let pending = !self.pending_sessions(&name).is_empty();
         if pending {
-            text.push(format!("{name} has uncommitted changes. Disconnecting rolls them back. Cancel, then use Commit in the toolbar to keep them."));
+            text.push(format!("{title} has uncommitted changes. Disconnecting rolls them back. Cancel, then use Commit in the toolbar to keep them."));
         }
         let now = Msg::Sessions(SessionsMsg::DisconnectNow(name));
         if text.is_empty() {
@@ -224,7 +224,7 @@ impl App {
         let nested = format!("{name} / ");
         let gone = self.sessions.iter().filter(|s| s.name == name || s.name.starts_with(&nested)).map(|s| s.name.clone()).collect();
         let running = self.running_on(&name).iter().map(|t| t.id).collect();
-        self.status = format!("Disconnected from {name}");
+        self.status = format!("Disconnected from {}", self.conn_title(&name));
         self.close_sessions(gone, running);
         self.sidebar.shut_conns.remove(&name);
         Task::none()
@@ -239,13 +239,14 @@ impl App {
             return Task::none();
         };
         let (manual, pending) = self.session(&name).map_or((false, false), |s| (s.manual, s.pending));
+        let title = self.conn_title(&name);
         if manual {
             self.lost_manual.insert(name.clone());
         }
         let ask = (!quiet || pending) && !self.dialog_open();
         if !ask {
             let gone = if pending { " \u{b7} uncommitted changes were rolled back" } else { "" };
-            self.status = format!("The connection to {name} was lost{gone}");
+            self.status = format!("The connection to {title} was lost{gone}");
         }
         // Not its other databases: each has a connection of its own.
         self.close_sessions(vec![name.clone()], vec![]);
@@ -255,7 +256,7 @@ impl App {
         self.open_confirm(Confirm {
             title: "Connection lost".into(),
             icon: (Ico::Unplug, Tone::Danger),
-            text: format!("The connection to '{name}' was closed by the server or the network. Uncommitted changes were rolled back.\n\nThe last statement may or may not have taken effect: check that before you run it again."),
+            text: format!("The connection to '{title}' was closed by the server or the network. Uncommitted changes were rolled back.\n\nThe last statement may or may not have taken effect: check that before you run it again."),
             ok: "Reconnect",
             danger: false,
             then: Msg::Sessions(SessionsMsg::Reconnect(name)),

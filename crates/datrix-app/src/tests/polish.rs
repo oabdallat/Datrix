@@ -178,6 +178,124 @@ fn a_connection_is_duplicated_and_moved_from_its_menu() {
 }
 
 #[test]
+fn a_connection_name_is_unique_only_within_its_folder() {
+    let mut t = Saving::new("same-name");
+    let add = |t: &mut Saving, folder: &str, name: &str, path: &str| {
+        t.form(C::NewConnIn(folder.into()));
+        t.form(C::PickDriver("sqlite".into()));
+        t.form(C::FormField("path".into(), path.into()));
+        t.form(C::FormName(name.into()));
+        t.form(C::FormSave);
+    };
+    let refused = |t: &mut Saving| {
+        let note = t.app.form.as_ref().and_then(|f| f.note.clone());
+        assert_eq!(note, Some(Err("A connection with that name already exists in this folder".into())));
+        t.form(C::FormCancel);
+    };
+    for f in ["eu", "us"] {
+        t.app.sidebar.layout.add("", f).unwrap();
+    }
+    add(&mut t, "", "prod", "/tmp/top.db");
+    add(&mut t, "eu", "prod", "/tmp/eu.db");
+    assert!(t.app.form.is_none());
+    add(&mut t, "eu", "prod", "/tmp/again.db");
+    refused(&mut t);
+
+    // Both are there, each with its own settings, also after a restart.
+    let app = App::with_store(Ok(Saving::store(&t.dir)));
+    let got: Vec<_> = app.saved.iter().map(|c| (app.sidebar.layout.label_of(&c.name), app.conn_title(&c.name), c.options["path"].as_str())).collect();
+    assert_eq!(got, [("prod", "prod".to_string(), "/tmp/top.db"), ("prod", "eu/prod".to_string(), "/tmp/eu.db")]);
+    let eu = app.saved[1].name.clone();
+    assert_eq!(app.conn_title(&format!("{eu} / db")), "eu/prod / db");
+
+    // Editing shows the plain name and keeps the identity; no way of moving may make two of a name in one folder.
+    t.form(C::EditConn(eu.clone()));
+    assert_eq!(t.app.form.as_ref().unwrap().name, "prod");
+    t.form(C::FormField("path".into(), "/tmp/eu2.db".into()));
+    t.form(C::FormSave);
+    assert_eq!((t.app.saved.len(), t.app.saved[1].name.as_str(), t.app.saved[1].options["path"].as_str()), (2, eu.as_str(), "/tmp/eu2.db"));
+    t.form(C::EditConn(eu.clone()));
+    t.form(C::FormFolder(crate::connections::FolderOpt(String::new())));
+    t.form(C::FormSave);
+    refused(&mut t);
+    t.send(Msg::Sidebar(SidebarMsg::MoveConn(eu.clone(), String::new())));
+    assert_eq!(t.app.sidebar.layout.folder_of(&eu), "eu");
+    t.send(Msg::Sidebar(SidebarMsg::DeleteFolder("eu".into())));
+    assert_eq!(t.app.sidebar.layout.folder_of(&eu), "eu", "its connection would land beside the other 'prod'");
+    t.send(Msg::Sidebar(SidebarMsg::MoveConn(eu.clone(), "us".into())));
+    assert_eq!(t.app.sidebar.layout.folder_of(&eu), "us");
+
+    // A new name replaces the old one, and deleting one leaves the other.
+    t.form(C::EditConn(eu));
+    t.form(C::FormName("live".into()));
+    t.form(C::FormSave);
+    t.form(C::DeleteConn("prod".into()));
+    let left: Vec<_> = t.app.saved.iter().map(|c| (t.app.conn_title(&c.name), t.app.sidebar.layout.folder_of(&c.name))).collect();
+    assert_eq!(left, [("live".to_string(), "us")]);
+    assert!(t.app.sidebar.layout.labels.is_empty());
+}
+
+#[test]
+fn a_new_connection_takes_no_name_that_is_still_in_use() {
+    let add = |t: &mut Saving, name: &str| {
+        t.form(C::NewConn);
+        t.form(C::PickDriver("sqlite".into()));
+        t.form(C::FormField("path".into(), "/tmp/new.db".into()));
+        t.form(C::FormName(name.into()));
+        t.form(C::FormSave);
+        assert!(t.app.form.is_none(), "{name}");
+        t.app.saved.iter().find(|c| t.app.sidebar.layout.label_of(&c.name) == name && c.options["path"] == "/tmp/new.db").unwrap().name.clone()
+    };
+    let mut t = Saving::new("name-in-use");
+    // Saved by another window, which this one has not read yet.
+    let other = datrix_core::ConnectionConfig { name: "window".into(), driver: "sqlite".into(), options: [("path".to_string(), "/tmp/other.db".to_string())].into() };
+    Saving::store(&t.dir).save(&other, &[]).unwrap();
+    assert_eq!(add(&mut t, "window"), "window (2)");
+    assert_eq!(t.app.saved.iter().find(|c| c.name == "window").unwrap().options["path"], "/tmp/other.db");
+    // Deleted while it was being opened.
+    t.app.connecting.insert("slow / db".into());
+    assert_eq!(add(&mut t, "slow"), "slow (2)");
+    // Deleted, with statements in the history.
+    let e = datrix_store::HistoryEntry { at: 0, conn: "old".into(), sql: "SELECT 1".into(), ms: 1, rows: None, error: None };
+    t.app.store.as_ref().unwrap().add_history(&e).unwrap();
+    assert_eq!(add(&mut t, "old"), "old (2)");
+    assert_eq!((t.app.conn_title("old (2)"), t.app.conn_title("old")), ("old".into(), "old (no longer saved)".into()));
+    assert_eq!(add(&mut t, "free"), "free");
+}
+
+#[test]
+fn only_a_new_name_clash_keeps_a_folder() {
+    let mut t = Saving::new("folder-clash");
+    let l = &mut t.app.sidebar.layout;
+    for f in ["x", "y", "z"] {
+        l.add("", f).unwrap();
+    }
+    // Two of a name in "x" already, as another window can leave them; "z" would bring a second "b" to the top.
+    for (name, label, folder) in [("a", "a", "x"), ("a (2)", "a", "x"), ("b", "b", ""), ("b (2)", "b", "z"), ("c", "c", "y")] {
+        l.place(name, folder);
+        l.set_label(name, label);
+        t.app.saved.push(datrix_core::ConnectionConfig { name: name.into(), driver: "sqlite".into(), options: Default::default() });
+    }
+    for f in ["x", "y", "z"] {
+        t.send(Msg::Sidebar(SidebarMsg::DeleteFolder(f.into())));
+    }
+    assert_eq!(t.app.sidebar.layout.folders.iter().collect::<Vec<_>>(), ["z"]);
+    assert!(t.app.status.contains("two connections named 'b'"), "{}", t.app.status);
+}
+
+#[test]
+fn messages_show_the_name_and_not_the_key() {
+    let mut app = browsing(&["CREATE TABLE t(a INT)"], "t");
+    app.sidebar.layout.set_label("m", "shown");
+    let options = [(datrix_core::OPT_ENVIRONMENT.to_string(), "prod".to_string())].into();
+    app.saved.push(datrix_core::ConnectionConfig { name: "m".into(), driver: "sqlite".into(), options });
+    app.add_tab("q".into(), "DELETE FROM t", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert!(app.confirm.as_ref().unwrap().text.contains("'shown' is a production connection"));
+    assert!(app.not_connected(Some("m")).starts_with("Not connected to shown."));
+}
+
+#[test]
 fn the_sidebar_width_is_remembered() {
     let mut t = Saving::new("width");
     t.send(Msg::Sidebar(SidebarMsg::SideStart));
