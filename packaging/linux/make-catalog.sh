@@ -8,14 +8,14 @@ out=$1; here=$(cd "$(dirname "$0")" && pwd)
 appstreamcli validate --no-net "$here/io.github.oabdallat.Datrix.metainfo.xml"
 appstreamcli convert "$here/io.github.oabdallat.Datrix.metainfo.xml" "$out"
 # Neither store finds the icon by its theme name: Discover takes the installed file, App Center (a sandboxed snap that
-# cannot see it) the URL. Installed copies keep using that URL: never move or rename the file in datrix-releases.
+# cannot see it) the URL. Installed copies keep using that URL: never move or rename that file.
 sed -i -e '/^Version:/a Origin: datrix' -e '/^ID:/a Package: datrix' -e '/^  stock: datrix$/c\
   local:\
   - name: /usr/share/icons/hicolor/scalable/apps/datrix.svg\
     width: 128\
     height: 128\
   remote:\
-  - url: https://raw.githubusercontent.com/oabdallat/datrix-releases/main/icons/datrix-512.png\
+  - url: https://raw.githubusercontent.com/oabdallat/Datrix/main/crates/datrix-app/assets/brand/kit/png/icon-512.png\
     width: 512\
     height: 512' "$out"
 # App Center drops its whole Debian package list over one bad catalog: stop if a line above no longer matched.

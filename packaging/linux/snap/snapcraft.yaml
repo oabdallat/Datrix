@@ -13,10 +13,10 @@ description: |
   * saving passwords in the system keyring: `sudo snap connect datrix:password-manager-service`
   * SSH tunnels with the keys in `~/.ssh`: `sudo snap connect datrix:ssh-keys`
 
-  Datrix is free for noncommercial use.
-license: PolyForm-Noncommercial-1.0.0
-website: https://github.com/oabdallat/datrix-releases
-issues: https://github.com/oabdallat/datrix-releases/issues
+  Datrix is free and open source software, under the GNU GPL version 3 or later.
+license: GPL-3.0-or-later
+website: https://github.com/oabdallat/Datrix
+issues: https://github.com/oabdallat/Datrix/issues
 icon: files/usr/share/icons/hicolor/512x512/apps/datrix.png
 grade: stable
 confinement: strict

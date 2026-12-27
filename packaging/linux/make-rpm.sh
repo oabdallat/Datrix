@@ -25,8 +25,8 @@ Name:           datrix
 Version:        $rv
 Release:        1
 Summary:        A database client
-License:        PolyForm-Noncommercial-1.0.0
-URL:            https://github.com/oabdallat/datrix-releases
+License:        GPL-3.0-or-later
+URL:            https://github.com/oabdallat/Datrix
 ExclusiveArch:  x86_64
 # rpmbuild only sees the libraries the binary links (glibc). The GPU, windowing and keyring libraries are
 # dlopen()ed at runtime (wgpu, winit, keyring), so require them by soname: a minimal install has none of them.

@@ -1,5 +1,19 @@
 # Third-party notices
 
+Datrix itself is Copyright (C) 2026 Osama Abdallat, under the GNU General Public License, version 3 or (at your option)
+any later version; see `LICENSE`.
+
+## Database drivers (additional permission)
+
+Additional permission under GNU GPL version 3 section 7:
+
+If you modify Datrix, or any covered work, by linking or combining it with a database driver or database client library
+(such as a JDBC driver, an ODBC driver or driver manager, or a database vendor's client library), or a modified version
+of one, containing parts covered by the terms of that driver's or library's license, the licensors of Datrix grant you
+additional permission to convey the resulting work.
+
+This does not change the license of the driver or library itself.
+
 ## Lucide icons (ISC)
 
 The SVG icons in `crates/datrix-app/assets/icons/` are from [Lucide](https://lucide.dev)

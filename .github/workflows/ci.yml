@@ -1,6 +1,6 @@
 name: ci
 
-# Private repo: minutes are billed (Windows x2, macOS x10). Runs once, on the merge to main, on Linux only.
+# Runs once, on the merge to main, on Linux only.
 # Other branches, Windows and macOS run by hand (Actions > ci > Run workflow); release.yml builds for them but runs no tests.
 on:
   push:

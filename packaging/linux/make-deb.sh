@@ -40,7 +40,7 @@ Maintainer: Osama Abdallat <12846284+oabdallat@users.noreply.github.com>
 Installed-Size: $(du -sk "$d/usr" | cut -f1)
 Section: database
 Priority: optional
-Homepage: https://github.com/oabdallat/datrix-releases
+Homepage: https://github.com/oabdallat/Datrix
 Depends: libc6 (>= $glibc), libgcc-s1, libvulkan1, libegl1, libwayland-client0, libwayland-egl1, libxkbcommon0, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxkbcommon-x11-0, libdbus-1-3
 Recommends: mesa-vulkan-drivers, libgl1-mesa-dri, libodbc2, openssh-client, xdg-desktop-portal
 Description: Desktop database client
