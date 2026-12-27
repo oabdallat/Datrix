@@ -30,7 +30,8 @@ Get the files from the **[latest release](https://github.com/oabdallat/Datrix/re
 | **Windows** 10/11, x64 | `datrix-<version>-windows-x64-setup.exe` | Run it. No admin rights needed. |
 | | `datrix-<version>-windows-x64.zip` | Portable: unzip and run `Datrix.exe` |
 | **Debian 13+, Ubuntu 24.04+**, x64 | `datrix-<version>-linux-amd64.deb` | `sudo apt install ./datrix-<version>-linux-amd64.deb` |
-| **Fedora 42+**, x64 | `datrix-<version>-linux-x86_64.rpm` | `sudo dnf install ./datrix-<version>-linux-x86_64.rpm` |
+| **Fedora 43+**, x64 | Nothing to download | `sudo dnf copr enable oabdallat/datrix`, then `sudo dnf install datrix` |
+| **Fedora 42+**, x64, without COPR | `datrix-<version>-linux-x86_64.rpm` | `sudo dnf install ./datrix-<version>-linux-x86_64.rpm` |
 | **Other Linux** (glibc 2.39+), x64 | `datrix-<version>-linux-x86_64.AppImage` | `chmod +x` the file, then run it |
 | | `datrix-<version>-linux-x64.tar.gz` | Portable: unpack and run `datrix` |
 | **macOS** 11+, Apple silicon | `datrix-<version>-macos-arm64.dmg` | Drag Datrix to Applications |
@@ -148,7 +149,7 @@ Here, in this repository. See [Build from source](#build-from-source).
 <details>
 <summary><b>Is there a Flatpak?</b></summary>
 
-Not yet. Use the `.deb`, `.rpm` or AppImage for now.
+Not yet. Use COPR, the `.deb`, `.rpm` or AppImage for now.
 </details>
 
 <details>
@@ -166,7 +167,7 @@ If it complains about FUSE, run it with `--appimage-extract-and-run`.
 <details>
 <summary><b>How do I update?</b></summary>
 
-Datrix shows a button in the toolbar when a new version is out. With the `.deb` or `.rpm`, and for versions up to 0.1.1, download the new version and install it over the old one. Your connections and settings are kept.
+Datrix shows a button in the toolbar when a new version is out. If you installed from COPR, `sudo dnf upgrade` brings it. With a downloaded `.deb` or `.rpm`, and for versions up to 0.1.1, download the new version and install it over the old one. Your connections and settings are kept.
 </details>
 
 ## Help and feedback
