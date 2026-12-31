@@ -10,8 +10,8 @@ description: |
 
   Two things need your permission first:
 
-  * saving passwords in the system keyring: `sudo snap connect datrix:password-manager-service`
-  * SSH tunnels with the keys in `~/.ssh`: `sudo snap connect datrix:ssh-keys`
+  * saving passwords in the system keyring: `sudo snap connect datrix:password-manager-service`, then restart Datrix
+  * SSH tunnels, which use the keys and known servers in `~/.ssh`: `sudo snap connect datrix:ssh-keys`
 
   Datrix is free and open source software, under the GNU GPL version 3 or later.
 license: GPL-3.0-or-later

@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -38,6 +39,51 @@ fn forward_spec(local_port: u16, db_host: &str, db_port: u16) -> String {
     if db_host.contains(':') { format!("127.0.0.1:{local_port}:[{db_host}]:{db_port}") } else { format!("127.0.0.1:{local_port}:{db_host}:{db_port}") }
 }
 
+/// The snap's own folder, if this is one. The variable alone proves nothing: a program started from another snap's
+/// terminal inherits it.
+fn snap_common() -> Option<String> {
+    let snap = cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|p| p.starts_with("/snap"));
+    std::env::var("SNAP_USER_COMMON").ok().filter(|_| snap)
+}
+
+/// Until the user allows `ssh-keys`, ssh cannot see the servers and settings in `~/.ssh`. It would take a changed host
+/// key for a new server, and keep trusting it afterwards.
+fn ssh_dir_allowed(dir: &Path) -> Result<(), String> {
+    match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(format!("Datrix may not read {}. To use SSH tunnels, run: sudo snap connect datrix:ssh-keys", dir.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A snap may read `~/.ssh` but not write there, so ssh could never remember a server and `accept-new` would accept a
+/// changed host key every time. New servers go to a file of the snap's own; the files ssh would use anyway
+/// (`configured`, from `ssh -G`) are still checked, as the option replaces them.
+fn snap_known_hosts(common: &str, configured: &str) -> String {
+    let mut files = vec![format!("{common}/known_hosts")];
+    for (i, word) in configured.split(' ').filter(|_| configured != "none").enumerate() {
+        // `ssh -G` does not quote: a word that starts no path belongs to the one before it.
+        match files.last_mut() {
+            Some(last) if i > 0 && !word.starts_with('/') => *last = format!("{last} {word}"),
+            _ => files.push(word.into()),
+        }
+    }
+    // The paths are already expanded, so a `%` left in one is a real one.
+    let files: Vec<String> = files.iter().map(|f| format!("\"{}\"", f.replace('%', "%%"))).collect();
+    format!("UserKnownHostsFile={}", files.join(" "))
+}
+
+/// The known-hosts files ssh would use for this connection, `~/.ssh/config` included.
+fn configured_known_hosts(ssh_port: u16, target: &str) -> Result<String, String> {
+    let out = Command::new("ssh").args(["-G", "-p", &ssh_port.to_string(), target]).stdin(Stdio::null()).output().map_err(|e| format!("cannot run ssh: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    match text.lines().find_map(|l| l.strip_prefix("userknownhostsfile ")) {
+        Some(files) if out.status.success() => Ok(files.into()),
+        _ => Err(format!("cannot read the SSH settings: {}", String::from_utf8_lossy(&out.stderr).trim())),
+    }
+}
+
 /// ssh prints this (at `-v`) once it is authenticated and every forward is established.
 const READY_MARKER: &str = "Entering interactive session";
 
@@ -45,8 +91,13 @@ pub fn open(ssh_host: &str, ssh_port: u16, user: &str, key: Option<&str>, db_hos
     if !safe(ssh_host, &[':']) || !safe(db_host, &[':']) || (!user.is_empty() && !safe(user, &[])) {
         return Err("SSH host or user contains characters that are not allowed".into());
     }
+    let snap = snap_common();
+    if snap.is_some() {
+        let home = std::env::var("SNAP_REAL_HOME").map_err(|_| "cannot find the home folder: SNAP_REAL_HOME is not set")?;
+        ssh_dir_allowed(&Path::new(&home).join(".ssh"))?;
+    }
     if let Some(k) = key
-        && !std::path::Path::new(k).is_file() {
+        && !Path::new(k).is_file() {
             return Err(format!("SSH key file not found: {k}"));
         }
     // Reserve a free local port; ExitOnForwardFailure catches the (tiny) race before ssh binds it.
@@ -62,7 +113,11 @@ pub fn open(ssh_host: &str, ssh_port: u16, user: &str, key: Option<&str>, db_hos
     if let Some(k) = key {
         cmd.arg("-i").arg(k).args(["-o", "IdentitiesOnly=yes"]);
     }
-    cmd.arg(if user.is_empty() { ssh_host.to_string() } else { format!("{user}@{ssh_host}") });
+    let target = if user.is_empty() { ssh_host.to_string() } else { format!("{user}@{ssh_host}") };
+    if let Some(common) = snap {
+        cmd.arg("-o").arg(snap_known_hosts(&common, &configured_known_hosts(ssh_port, &target)?));
+    }
+    cmd.arg(target);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     #[cfg(windows)]
     {
@@ -195,6 +250,29 @@ mod tests {
         drop(t);
         std::thread::sleep(Duration::from_millis(500));
         assert!(TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, o["port"].parse().unwrap())), Duration::from_millis(500)).is_err(), "tunnel must close on drop");
+    }
+
+    #[test]
+    fn a_snap_adds_its_known_hosts_to_the_configured_ones() {
+        let o = |configured| snap_known_hosts("/c", configured);
+        assert_eq!(o("/h/.ssh/known_hosts /h/.ssh/known_hosts2"), r#"UserKnownHostsFile="/c/known_hosts" "/h/.ssh/known_hosts" "/h/.ssh/known_hosts2""#);
+        assert_eq!(o("/h/my pins/a%b /h/c"), r#"UserKnownHostsFile="/c/known_hosts" "/h/my pins/a%%b" "/h/c""#);
+        assert_eq!(o("pins"), r#"UserKnownHostsFile="/c/known_hosts" "pins""#);
+        assert_eq!(o("none"), r#"UserKnownHostsFile="/c/known_hosts""#);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn an_unreadable_ssh_folder_is_refused_and_a_missing_one_is_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("datrix-ssh-dir-{}", std::process::id()));
+        assert!(ssh_dir_allowed(&dir).is_ok());
+        std::fs::create_dir(&dir).unwrap();
+        assert!(ssh_dir_allowed(&dir).is_ok());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let (root, refused) = (std::fs::read_dir(&dir).is_ok(), ssh_dir_allowed(&dir));
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(root || refused.unwrap_err().contains("snap connect datrix:ssh-keys"));
     }
 
     #[test]

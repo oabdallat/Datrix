@@ -29,9 +29,10 @@ pub trait SecretStore {
 pub struct OsKeyring;
 
 fn keyring_error(e: keyring::Error) -> StoreError {
-    // A snap reaches the keyring only after the user allows it.
+    // A snap reaches the keyring only after the user allows it, and the keyring crate remembers its first failure until
+    // the program ends.
     let snap = cfg!(target_os = "linux") && std::env::current_exe().is_ok_and(|p| p.starts_with("/snap"));
-    StoreError::Keyring(if snap { format!("{e}. To let Datrix use it, run: sudo snap connect datrix:password-manager-service") } else { e.to_string() })
+    StoreError::Keyring(if snap { format!("{e}. To let Datrix use it, run: sudo snap connect datrix:password-manager-service, then restart Datrix") } else { e.to_string() })
 }
 
 impl OsKeyring {
