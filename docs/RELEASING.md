@@ -91,7 +91,9 @@ copr-cli buildscm oabdallat/datrix --clone-url https://github.com/oabdallat/Datr
 `snapcraft upload --release=stable datrix-<version>-linux-amd64.snap`.
 
 * The keyring and `~/.ssh` stay closed until the user runs `sudo snap connect datrix:password-manager-service` and
-  `sudo snap connect datrix:ssh-keys`.
+  `sudo snap connect datrix:ssh-keys`. Datrix must be restarted after the first one, and
+  opens no SSH tunnel before the second.
+* A snap cannot write `~/.ssh/known_hosts`: SSH servers it meets are remembered in `~/snap/datrix/common/known_hosts`.
 * A Snap or Flatpak copy does not look for updates: its store brings them.
 
 ## JDBC drivers

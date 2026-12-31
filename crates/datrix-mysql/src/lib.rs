@@ -34,7 +34,9 @@ impl Driver for MysqlDriver {
         let opts: mysql::Opts = b.into();
         let conn = Conn::new(opts.clone()).map_err(|e| Error::Connect(e.to_string()))?;
         let id = conn.connection_id();
-        // KILL QUERY must come from a second connection; the first is busy inside the driver.
+        // KILL QUERY must come from a second connection; the first is busy inside the driver. Without a database: opening
+        // one waits as well while the statement to stop is a DROP DATABASE.
+        let opts: mysql::Opts = OptsBuilder::from_opts(opts).db_name(None::<String>).into();
         let cancel: Canceller = std::sync::Arc::new(move || {
             if let Ok(mut c) = Conn::new(opts.clone()) {
                 let _ = c.query_drop(format!("KILL QUERY {id}"));

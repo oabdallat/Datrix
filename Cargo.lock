@@ -1124,7 +1124,7 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "datrix-app"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-application",
  "datrix-backup",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-application"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "datrix-mysql",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-backup"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-application",
  "datrix-core",
@@ -1177,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-contract"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "datrix-elastic",
@@ -1190,7 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -1198,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-elastic"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "datrix-core",
@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-jdbc"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-application",
  "datrix-core",
@@ -1218,7 +1218,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-mongodb"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "aws-lc-sys",
  "datrix-core",
@@ -1229,7 +1229,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-mysql"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "datrix-plugin-api",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-odbc"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "datrix-plugin-api",
@@ -1247,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-plugin-api"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "postcard",
@@ -1256,7 +1256,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-plugins"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "datrix-plugin-api",
@@ -1278,7 +1278,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-postgres"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "datrix-plugin-api",
@@ -1289,7 +1289,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-redis"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "datrix-plugin-api",
@@ -1299,7 +1299,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-sqlite"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "rusqlite",
@@ -1307,7 +1307,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-store"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "datrix-core",
  "dirs",
@@ -1319,7 +1319,7 @@ dependencies = [
 
 [[package]]
 name = "datrix-tunnel"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "deranged"

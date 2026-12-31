@@ -433,7 +433,8 @@ fn stop_ends_the_wait_for_a_mysql_lock() {
         std::thread::sleep(std::time::Duration::from_secs(1));
         stop.stop();
     });
-    let mut c = l.open("");
+    // On the target itself, as the app is: a second connection to it would wait for the DROP too.
+    let mut c = l.open(db);
     // So that the test ends without the fix too.
     run(c.as_mut(), &["SET SESSION lock_wait_timeout = 15"]);
     let holds = l.holds(db);
