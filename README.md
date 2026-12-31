@@ -23,7 +23,7 @@ MongoDB, Redis, Elasticsearch and more. Written in Rust. No browser engine insid
 
 ## Download
 
-Get the files from the **[latest release](https://github.com/oabdallat/Datrix/releases/latest)**. `<version>` is the release number, such as `0.1.0`.
+Get the files from the **[latest release](https://github.com/oabdallat/Datrix/releases/latest)**. `<version>` is the release number, such as `0.1.4`.
 
 | System | File | Install |
 |---|---|---|
@@ -97,6 +97,7 @@ Change as many cells as you like. Edits stay tinted in the grid until you **Save
 
 ### More than SQL
 
+- **MongoDB:** browse collections, create, edit and delete documents from the results grid, and run commands from a JSON console
 - **Redis and Valkey:** browse keys in folders, edit them, and use a command console that asks before it runs something like `FLUSHALL`
 - **Elasticsearch and OpenSearch:** browse indices and documents, and send REST requests from a console
 
@@ -106,7 +107,7 @@ Right-click a connection, database or schema to back it up or restore it. SQLite
 
 ### Make it yours
 
-Dark and light themes that follow your system, a choice of accent colours, three interface sizes, and folders to organise your connections.
+Dark and light themes that follow your system, a choice of accent colours, three interface sizes, and folders to organise your connections. Mark a connection **Read-only** and Datrix refuses everything that is not a known read.
 
 ## Keyboard shortcuts
 
@@ -130,7 +131,7 @@ On macOS, use <kbd>⌘</kbd> instead of <kbd>Ctrl</kbd>.
 - **Passwords go to your system keyring** (Windows Credential Manager, macOS Keychain, or the Secret Service on Linux). If no keyring is available, Datrix refuses to save the password instead of writing it to a file.
 - **Drivers are verified.** The driver catalog is signed, the public key is built into the app, and every driver file must match its pinned SHA-256 before Datrix runs it.
 - **Drivers are isolated.** Each one runs as its own process, so a driver crash does not take Datrix down.
-- **SSH tunnels** use your own `ssh` client, with your keys, agent and config.
+- **SSH tunnels** use your own `ssh` client, with your keys, agent and config. A server whose host key has changed is refused.
 
 ## FAQ
 
@@ -147,7 +148,7 @@ Here, in this repository. See [Build from source](#build-from-source).
 </details>
 
 <details>
-<summary><b>Is there a Flatpak?</b></summary>
+<summary><b>Is there a Flatpak or a Snap?</b></summary>
 
 Not yet. Use COPR, the `.deb`, `.rpm` or AppImage for now.
 </details>
@@ -167,7 +168,9 @@ If it complains about FUSE, run it with `--appimage-extract-and-run`.
 <details>
 <summary><b>How do I update?</b></summary>
 
-Datrix shows a button in the toolbar when a new version is out. If you installed from COPR, `sudo dnf upgrade` brings it. With a downloaded `.deb` or `.rpm`, and for versions up to 0.1.1, download the new version and install it over the old one. Your connections and settings are kept.
+Datrix shows a button in the toolbar when a new version is out. If you installed from COPR, `sudo dnf upgrade` brings it. With a downloaded `.deb` or `.rpm`, download the new version and install it over the old one. Your connections and settings are kept.
+
+Versions up to 0.1.1 came from the old `datrix-releases` repository and do not look for updates: install the latest version from here once.
 </details>
 
 ## Help and feedback
