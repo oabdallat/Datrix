@@ -1,17 +1,19 @@
 //! The work itself, on a worker thread and on connections of its own.
 
-use crate::sessions::connect::open_fresh;
+use crate::sessions::{Conn, connect::open_fresh, take};
 use datrix_application::commands::prepare_target;
 use datrix_application::queries::backup_target::{self, Holds, Product};
-use datrix_backup::{Control, Engine, FileInfo, Server, Version, db2, engine_of, oracle};
+use datrix_backup::{Control, Engine, FileInfo, Server, Version, db2, duckdb, engine_of, oracle};
 use datrix_core::{Connection, ConnectionConfig, Registry};
 use std::path::Path;
+use std::sync::TryLockError;
+use std::time::Duration;
 
 /// What the restore dialog has to know before it can offer to go on.
 #[derive(Debug, Clone)]
 pub(crate) struct Found {
     pub(crate) info: FileInfo,
-    /// Of the target's server; None for SQLite.
+    /// Of the target's server; None for a file.
     pub(crate) version: Option<Version>,
     pub(crate) holds: Holds,
     /// Things of other schemas that go with those in the target.
@@ -29,13 +31,13 @@ pub(crate) struct How {
     pub(crate) block: bool,
 }
 
-/// None for SQLite, which has no server.
+/// None for SQLite and DuckDB, which have no server.
 pub(super) fn product(e: Engine) -> Option<Product> {
     match e {
         Engine::Postgres => Some(Product::Postgres),
         Engine::MySql => Some(Product::MySql),
         Engine::Mongo => Some(Product::Mongo),
-        Engine::Sqlite => None,
+        Engine::Sqlite | Engine::DuckDb => None,
         Engine::Oracle => Some(Product::Oracle),
         Engine::Db2 => Some(Product::Db2),
     }
@@ -47,6 +49,26 @@ fn engine(cfg: &ConnectionConfig) -> Result<Engine, String> {
 
 fn version(c: &mut dyn Connection, p: Product) -> Result<Version, String> {
     backup_target::version(c, p).map(|(major, mariadb)| Version { major, mariadb }).map_err(|e| e.to_string())
+}
+
+/// Runs `work` on the session that has the DuckDB file open, once it is free, or on a connection to no file at all, which can
+/// attach that one.
+fn with_duckdb<T>(reg: &Registry, mut full: ConnectionConfig, open: Option<&Conn>, ctl: &Control, work: impl FnOnce(&mut dyn Connection) -> Result<T, String>) -> Result<T, String> {
+    let Some(c) = open else {
+        full.options.insert("path".into(), ":memory:".into());
+        return work(open_fresh(reg, full)?.0.as_mut());
+    };
+    while matches!(c.try_lock(), Err(TryLockError::WouldBlock)) {
+        if ctl.stopped() {
+            return Err(datrix_backup::STOPPED.into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    work(take(c)?.as_mut())
+}
+
+fn duckdb_holds(n: Option<u64>) -> Holds {
+    n.map_or(Holds::Missing, |n| if n > 0 { Holds::Objects(n) } else { Holds::Empty })
 }
 
 fn sqlite_holds(db: &str) -> Result<Holds, String> {
@@ -70,12 +92,13 @@ fn holds(reg: &Registry, full: &ConnectionConfig, c: &mut dyn Connection, p: Pro
     backup_target::holds(c.as_mut(), p, db).map_err(text)
 }
 
-pub(super) fn look(reg: &Registry, full: &ConnectionConfig, file: &Path, db: &str) -> Result<Found, String> {
+pub(super) fn look(reg: &Registry, full: &ConnectionConfig, open: Option<&Conn>, file: &Path, db: &str) -> Result<Found, String> {
     let info = datrix_backup::inspect(file)?;
     let e = engine(full)?;
     let Some(p) = product(e) else {
         info.fits(e, false)?;
-        return Ok(Found { info, version: None, holds: sqlite_holds(db)?, others: vec![], folders: vec![] });
+        let holds = if e == Engine::DuckDb { with_duckdb(reg, full.clone(), open, &Control::default(), |c| duckdb::objects(c, Path::new(db)).map(duckdb_holds))? } else { sqlite_holds(db)? };
+        return Ok(Found { info, version: None, holds, others: vec![], folders: vec![] });
     };
     let (mut c, _, _hold) = open_fresh(reg, full.clone())?;
     let v = version(c.as_mut(), p)?;
@@ -139,7 +162,7 @@ fn mysql_limits(c: &mut dyn Connection, db: &str) -> datrix_application::Result<
 }
 
 /// `full` names the database `db`, unless that is a schema.
-pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, how: &How, to: &Path, ctl: &Control) -> Result<String, String> {
+pub(super) fn backup(reg: &Registry, full: ConnectionConfig, open: Option<&Conn>, db: &str, how: &How, to: &Path, ctl: &Control) -> Result<String, String> {
     let mut note = String::new();
     let e = engine(&full)?;
     if let Some(p) = product(e) {
@@ -159,6 +182,8 @@ pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, how: &How
                 datrix_backup::backup(&Server::new(&cfg)?, v, db, to, ctl)?;
             }
         }
+    } else if e == Engine::DuckDb {
+        with_duckdb(reg, full, open, ctl, |c| duckdb::backup(c, Path::new(db), to, ctl))?;
     } else {
         sqlite(ctl, |step| datrix_sqlite::copy::backup(Path::new(db), to, step))?;
     }
@@ -167,7 +192,8 @@ pub(super) fn backup(reg: &Registry, full: ConnectionConfig, db: &str, how: &How
 }
 
 /// `folder`: on an Oracle server. `shown`: what the user was told is in `db`, and agreed to replace.
-pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, folder: Option<&str>, from: &Path, shown: Holds, ctl: &Control) -> Result<String, String> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn restore(reg: &Registry, full: ConnectionConfig, open: Option<&Conn>, db: &str, folder: Option<&str>, from: &Path, shown: Holds, ctl: &Control) -> Result<String, String> {
     if full.read_only() {
         return Err(crate::widgets::READ_ONLY.into());
     }
@@ -216,6 +242,8 @@ pub(super) fn restore(reg: &Registry, full: ConnectionConfig, db: &str, folder: 
         };
         // (PostgreSQL undoes everything.)
         limits = r.map_err(|e| if touched && p != Product::Postgres { format!("{e}\n\n{db} is incomplete now: restore it again.") } else { e })?;
+    } else if e == Engine::DuckDb {
+        with_duckdb(reg, full, open, ctl, |c| duckdb::restore(c, Path::new(db), from, ctl, &|n| same(duckdb_holds(n))))?;
     } else {
         same(sqlite_holds(db)?)?;
         sqlite(ctl, |step| datrix_sqlite::copy::restore(from, Path::new(db), step))?;

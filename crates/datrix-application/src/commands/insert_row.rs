@@ -10,7 +10,7 @@ pub fn sql(table: &TableRef, vals: &BTreeMap<String, String>, d: Dialect) -> Str
     if set.is_empty() {
         return match d {
             Dialect::MySql => format!("INSERT INTO {} () VALUES ()", d.quote_table(table)),
-            Dialect::Ansi | Dialect::Postgres | Dialect::SqlServer | Dialect::Fetch | Dialect::ClickHouse => format!("INSERT INTO {} DEFAULT VALUES", d.quote_table(table)),
+            Dialect::Ansi | Dialect::Postgres | Dialect::DuckDb | Dialect::SqlServer | Dialect::Fetch | Dialect::ClickHouse => format!("INSERT INTO {} DEFAULT VALUES", d.quote_table(table)),
         };
     }
     let cols = set.iter().map(|(k, _)| d.quote_ident(k)).collect::<Vec<_>>().join(", ");

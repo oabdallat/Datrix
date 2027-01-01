@@ -240,6 +240,9 @@ pub enum Dialect {
     Ansi,
     /// Like [`Dialect::Ansi`], but binary literals are `'\x..'` (bytea): `X'..'` would read as a bit string.
     Postgres,
+    /// Like [`Dialect::Ansi`], but there are no savepoints and any error ends the transaction: COMMIT then rolls back, and
+    /// says nothing about it (DuckDB).
+    DuckDb,
     /// Backtick identifiers; backslash is an escape character inside strings.
     MySql,
     /// `SELECT TOP n`, and paging needs `OFFSET .. FETCH` behind an `ORDER BY` (SQL Server).
@@ -256,6 +259,7 @@ impl Dialect {
         match id {
             "mysql" => Dialect::MySql,
             "postgres" => Dialect::Postgres,
+            "duckdb" => Dialect::DuckDb,
             _ => Dialect::Ansi,
         }
     }
@@ -273,6 +277,8 @@ impl Dialect {
             Some(Dialect::Postgres)
         } else if b.contains("clickhouse") {
             Some(Dialect::ClickHouse)
+        } else if b.contains("duckdb") {
+            Some(Dialect::DuckDb)
         } else if b.contains("sqlite") {
             Some(Dialect::Ansi)
         } else {
@@ -322,7 +328,7 @@ impl Dialect {
     pub fn quote_ident(self, s: &str) -> String {
         match self {
             Dialect::MySql => format!("`{}`", s.replace('`', "``")),
-            Dialect::Ansi | Dialect::Postgres | Dialect::SqlServer | Dialect::Fetch => format!("\"{}\"", s.replace('"', "\"\"")),
+            Dialect::Ansi | Dialect::Postgres | Dialect::DuckDb | Dialect::SqlServer | Dialect::Fetch => format!("\"{}\"", s.replace('"', "\"\"")),
             // Backslash escapes inside quoted names too.
             Dialect::ClickHouse => format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\"\"")),
         }
@@ -588,6 +594,7 @@ pub struct KnownDriver {
 
 pub const KNOWN_DRIVERS: &[KnownDriver] = &[
     KnownDriver { id: "sqlite", name: "SQLite", blurb: "A single file, or in memory" },
+    KnownDriver { id: "duckdb", name: "DuckDB", blurb: "A single file for analytics, or in memory" },
     KnownDriver { id: "postgres", name: "PostgreSQL", blurb: "Server over the network" },
     KnownDriver { id: "mysql", name: "MySQL / MariaDB", blurb: "Server over the network" },
     KnownDriver { id: "redis", name: "Redis / Valkey", blurb: "Key-value server, command console" },
@@ -612,7 +619,7 @@ pub fn known_fields(id: &str) -> Vec<FieldSpec> {
         ]
     };
     match id {
-        "sqlite" => vec![FieldSpec::new("path", "Database file (:memory: = throwaway)", File, "")],
+        "sqlite" | "duckdb" => vec![FieldSpec::new("path", "Database file (:memory: = throwaway)", File, "")],
         "postgres" => server("5432", "postgres", "postgres"),
         "mysql" => server("3306", "", "root"),
         // `database` is the database number (0-15 by default); `user` only for ACL users (Redis 6+).
@@ -740,6 +747,7 @@ mod tests {
         assert_eq!(Dialect::from_server("Microsoft SQL Server 2022"), Some(Dialect::SqlServer));
         assert_eq!(Dialect::from_server("PostgreSQL 17"), Some(Dialect::Postgres));
         assert_eq!(Dialect::for_driver("postgres"), Dialect::Postgres);
+        assert_eq!((Dialect::for_driver("duckdb"), Dialect::from_server("DuckDB v2.0.1")), (Dialect::DuckDb, Some(Dialect::DuckDb)));
         assert_eq!(Dialect::from_server("whatever"), None);
         assert_eq!([Dialect::for_jdbc("mariadb"), Dialect::for_jdbc("sqlserver"), Dialect::for_jdbc("oracle"), Dialect::for_jdbc("clickhouse")], [Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::ClickHouse]);
         assert_eq!(Dialect::Ansi.limited("FROM t", 5), "SELECT * FROM t LIMIT 5;");

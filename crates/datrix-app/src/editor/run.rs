@@ -60,13 +60,13 @@ impl App {
         }
         if explain {
             let Some(prefix) = self.explain_prefix(self.active_tab().session.as_deref()) else {
-                self.status = "Explain plan is available for SQLite, PostgreSQL and MySQL connections".into();
+                self.status = "Explain plan is available for SQLite, DuckDB, PostgreSQL and MySQL connections".into();
                 return Task::none();
             };
             sql = format!("{prefix}{}", sql.trim());
         }
         self.show_outcome();
-        if self.refuse_write(id, &sql, lang) {
+        if self.refuse_write(id, &sql, lang) || self.refuse_move(&sql, lang) {
             return Task::none();
         }
         // Asked before the tab changes, so Cancel leaves it as it was.
@@ -97,6 +97,19 @@ impl App {
         true
     }
 
+    /// True, with the reason in the status, for a `USE` or the like while cells of the connection wait to be saved: they would go to the
+    /// table of the same name in the other database.
+    fn refuse_move(&mut self, text: &str, lang: &str) -> bool {
+        let sess = self.active_tab().session.clone();
+        let d = sess.as_deref().map(|s| self.dialect(s)).unwrap_or_default();
+        let Some(t) = self.tabs.iter().find(|t| t.table.is_some() && t.session == sess && (!t.pending.is_empty() || t.editing.is_some() || t.inserting.is_some())) else { return false };
+        if !sqlsplit::moves(text, lang, d) {
+            return false;
+        }
+        self.status = format!("Not run: this would send the unsaved changes in '{}' to another database. Save or cancel them first", t.title);
+        true
+    }
+
     /// What to ask before `text` runs, if anything. On a production connection the question names it.
     fn warning(&mut self, id: u64, text: &str, lang: &str) -> Option<String> {
         let what = sqlsplit::destructive(text, lang);
@@ -115,7 +128,7 @@ impl App {
         let text = t.editor.selection().filter(|s| !s.trim().is_empty()).unwrap_or_else(|| t.editor.text());
         self.show_outcome();
         // The whole script, before its first statement runs.
-        if self.refuse_write(id, &text, lang) {
+        if self.refuse_write(id, &text, lang) || self.refuse_move(&text, lang) {
             return Task::none();
         }
         if let Some(what) = self.warning(id, &text, lang)

@@ -2,6 +2,12 @@
 
 use datrix_core::{Connection, ConnectionConfig, Dialect, Driver};
 
+/// DuckDB needs no server.
+pub(crate) fn duckdb() -> (Box<dyn Connection>, Dialect) {
+    let cfg = ConnectionConfig { name: "t".into(), driver: "duckdb".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+    (datrix_duckdb::DuckDbDriver.connect(&cfg).unwrap(), Dialect::DuckDb)
+}
+
 pub(crate) fn servers() -> Vec<(Box<dyn Connection>, Dialect)> {
     let cfg = |driver: &str, env: &str, user: &str| {
         let hp = std::env::var(env).ok()?;

@@ -38,7 +38,7 @@
       "id": "crate",
       "type": "pickString",
       "description": "Crate to debug tests for",
-      "options": ["datrix-core", "datrix-sqlite", "datrix-postgres", "datrix-mysql", "datrix-odbc", "datrix-jdbc", "datrix-store", "datrix-plugins", "datrix-plugin-api"]
+      "options": ["datrix-core", "datrix-sqlite", "datrix-duckdb", "datrix-postgres", "datrix-mysql", "datrix-odbc", "datrix-jdbc", "datrix-store", "datrix-plugins", "datrix-plugin-api"]
     }
   ]
 }

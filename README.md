@@ -50,6 +50,7 @@ SQLite works out of the box. For anything else, choose the database in **New con
 | Database | Native | JDBC | ODBC | Tested versions |
 |---|:---:|:---:|:---:|---|
 | SQLite | ✅ built in | | | 3 |
+| DuckDB | ✅ | | | 2.0 |
 | PostgreSQL | ✅ | ✅ | ✅ | 11 to 18 |
 | MySQL | ✅ | ✅ | ✅ | 5.7, 8.0, 8.4, 9 |
 | MariaDB | ✅ | ✅ | ✅ | 10.6, 10.11, 11.4, 11.8, 12 |
@@ -103,7 +104,7 @@ Change as many cells as you like. Edits stay tinted in the grid until you **Save
 
 ### Back up and restore
 
-Right-click a connection, database or schema to back it up or restore it. SQLite, Oracle and Db2 need no extra tools; PostgreSQL, MySQL, MariaDB and MongoDB use the vendor's own. See [Back up and restore](docs/BACKUP.md) for what each one needs and leaves out.
+Right-click a connection, database or schema to back it up or restore it. SQLite, DuckDB, Oracle and Db2 need no extra tools; PostgreSQL, MySQL, MariaDB and MongoDB use the vendor's own. See [Back up and restore](docs/BACKUP.md) for what each one needs and leaves out.
 
 ### Make it yours
 
@@ -188,7 +189,7 @@ You need the stable Rust toolchain, plus:
 | macOS | `brew install unixodbc` |
 | Windows | Visual Studio's C++ tools, or the GNU toolchain with MSYS2 (see [CLAUDE.md](CLAUDE.md)) |
 
-A JDK 11+ is optional: it precompiles the JDBC driver's Java part, so users need only a Java runtime.
+The first build of the DuckDB driver compiles DuckDB itself, which takes some minutes. A JDK 11+ is optional: it precompiles the JDBC driver's Java part, so users need only a Java runtime.
 
 ```sh
 cargo run -p datrix-app
@@ -197,8 +198,8 @@ cargo run -p datrix-app
 Only SQLite is built in. To use the other drivers from a local build (close Datrix first):
 
 ```sh
-cargo build -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic -p datrix-mongodb -p datrix-odbc -p datrix-jdbc
-cargo run -p datrix-plugins --example dev_install -- target/debug postgres mysql redis elastic mongodb odbc jdbc
+cargo build -p datrix-duckdb -p datrix-postgres -p datrix-mysql -p datrix-redis -p datrix-elastic -p datrix-mongodb -p datrix-odbc -p datrix-jdbc
+cargo run -p datrix-plugins --example dev_install -- target/debug duckdb postgres mysql redis elastic mongodb odbc jdbc
 ```
 
 ### Test
@@ -218,7 +219,7 @@ Tests that need a real database skip themselves unless you set their `DATRIX_TES
 | `datrix-app` | The iced user interface |
 | `datrix-application` | Use cases: queries and commands |
 | `datrix-core` | Domain types and the driver traits |
-| `datrix-sqlite`, `-postgres`, `-mysql`, `-redis`, `-elastic`, `-mongodb`, `-odbc`, `-jdbc` | Drivers; all but SQLite run as separate plugin processes |
+| `datrix-sqlite`, `-duckdb`, `-postgres`, `-mysql`, `-redis`, `-elastic`, `-mongodb`, `-odbc`, `-jdbc` | Drivers; all but SQLite run as separate plugin processes |
 | `datrix-plugins`, `datrix-plugin-api` | Plugin host, signed catalog and wire protocol |
 | `datrix-store`, `datrix-tunnel` | Saved connections and keyring; SSH tunnels |
 | `datrix-backup` | Backup and restore through the vendors' tools |

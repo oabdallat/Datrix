@@ -48,6 +48,45 @@ fn rows(p: &Path) -> Vec<String> {
     open(p).execute("SELECT a FROM t ORDER BY a", 100).unwrap().rows.iter().map(|r| r[0].to_string()).collect()
 }
 
+/// DuckDB lets nobody in beside a session that may write, so both go through it; and through none where none is open.
+#[test]
+fn duckdb_is_backed_up_and_restored_beside_its_open_session() {
+    let d = Dir::new("duck");
+    let (db, file) = (d.0.join("a.duckdb"), d.0.join("a.backup"));
+    let duck = |options: &[(&str, &str)]| ConnectionConfig { driver: "duckdb".into(), ..cfg("duck", &db, options) };
+    let mut c = datrix_duckdb::DuckDbDriver.connect(&duck(&[])).unwrap();
+    c.execute("CREATE TABLE t AS SELECT 1 AS a", 1).unwrap();
+    let mut app = super::browsing(&["CREATE TABLE t(a)"], "t");
+    let mut reg = datrix_core::Registry::default();
+    reg.register(Box::new(datrix_duckdb::DuckDbDriver));
+    app.registry = std::sync::Arc::new(reg);
+    app.saved = vec![duck(&[])];
+    let path = db.to_string_lossy().into_owned();
+    let conn = std::sync::Arc::new(std::sync::Mutex::new(crate::sessions::Held::new(c)));
+    let other = app.sessions.remove(0);
+    app.sessions.push(crate::sessions::Session { name: "duck".into(), conn: conn.clone(), ..other });
+    let count = |sql: &str| conn.lock().unwrap().execute(sql, 9).unwrap().rows.len();
+
+    msg(&mut app, BackupTo("duck".into(), path.clone(), Some(file.clone())));
+    assert!(file.exists() && app.confirm.is_none(), "{} {:?}", app.status, app.confirm.as_ref().map(|c| &c.text));
+    count("INSERT INTO t VALUES (2)");
+    assert_eq!(count("FROM t"), 2);
+    msg(&mut app, RestoreFrom("duck".into(), path.clone(), Some(file.clone())));
+    let found = app.backup.dialog.as_ref().unwrap().found.clone();
+    assert!(matches!(found, Some(Ok(Found { holds: Holds::Objects(1), .. }))), "{found:?}");
+    msg(&mut app, Typed("a.duckdb".into()));
+    msg(&mut app, Go);
+    assert!(app.status.starts_with("Restored a.backup into a.duckdb"), "{}", app.status);
+    assert_eq!(count("FROM t"), 1);
+
+    app.sessions.clear();
+    drop(conn);
+    app.saved = vec![duck(&[(OPT_READ_ONLY, "on")])];
+    let again = d.0.join("b.backup");
+    msg(&mut app, BackupTo("duck".into(), path, Some(again.clone())));
+    assert!(again.exists(), "{}", app.status);
+}
+
 /// Connections `from` (rows 1, 2) and `to` (row 9), and the backup file of `from`.
 fn setup(d: &Dir, options: &[(&str, &str)]) -> (App, String, PathBuf, PathBuf) {
     let (from, to) = (d.db("from.db", &[1, 2]), d.db("to.db", &[9]));

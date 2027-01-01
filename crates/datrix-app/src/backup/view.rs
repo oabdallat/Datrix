@@ -32,7 +32,9 @@ impl Job {
     pub(crate) fn view(&self) -> El<'_> {
         let s = self.since.elapsed().as_secs();
         let time = if s < 3600 { format!("{}:{:02}", s / 60, s % 60) } else { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) };
-        let label = format!("{} \u{b7} {} \u{b7} {time}", self.what, size(self.ctl.bytes()));
+        // (DuckDB does not tell how far it is.)
+        let bytes = Some(self.ctl.bytes()).filter(|b| *b > 0).map_or_else(String::new, |b| format!(" \u{b7} {}", size(b)));
+        let label = format!("{}{bytes} \u{b7} {time}", self.what);
         let stop: El = if self.ctl.stopped() {
             text("Stopping...").size(11.5).style(th::t_dim).into()
         } else {
@@ -104,8 +106,8 @@ impl App {
         }
         let label = container(text("File").size(12).style(th::t_dim)).width(80);
         let mut body = Column::new().spacing(12).push(row![label, of_file].spacing(8));
-        // The file of a SQLite connection is the connection's own.
-        let name: El = if d.engine == Engine::Sqlite {
+        // The file of a SQLite or DuckDB connection is the connection's own.
+        let name: El = if d.engine.is_file() {
             text(d.db.as_str()).size(12.5).wrapping(iced::widget::text::Wrapping::WordOrGlyph).into()
         } else {
             dinput(if d.engine.by_schema() { "name of the schema" } else { "name of the database" }, &d.db).on_input(move |t| msg(BackupMsg::Name(t))).on_submit(msg(BackupMsg::LookAgain)).into()

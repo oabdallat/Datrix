@@ -12,6 +12,7 @@ thiserror = "2.0.21"
 tracing = "0.1"
 
 [dev-dependencies]
+datrix-duckdb = { path = "../datrix-duckdb" }
 datrix-sqlite = { path = "../datrix-sqlite" }
 datrix-postgres = { path = "../datrix-postgres" }
 datrix-mysql = { path = "../datrix-mysql" }

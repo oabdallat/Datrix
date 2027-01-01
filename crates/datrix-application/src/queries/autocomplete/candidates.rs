@@ -168,7 +168,9 @@ impl Build<'_> {
                 }
             }
             let routine = matches!(o.kind.as_str(), "function" | "procedure" | "aggregate");
-            let own = !o.schema.is_empty() && !o.schema.eq_ignore_ascii_case("public") && !o.schema.eq_ignore_ascii_case("dbo");
+            // (On DuckDB these are schemas like any other.)
+            let usual = self.d != Dialect::DuckDb && (o.schema.eq_ignore_ascii_case("public") || o.schema.eq_ignore_ascii_case("dbo"));
+            let own = !o.schema.is_empty() && !usual;
             let mut insert = if own { format!("{}.{}", self.name(&o.schema), self.name(name)) } else { self.name(name) };
             if routine && !self.paren && !(self.d == Dialect::SqlServer && o.kind == "procedure") {
                 insert.push('(');

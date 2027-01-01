@@ -53,8 +53,8 @@ Recommends:     xdg-desktop-portal
 %global debug_package %{nil}
 
 %description
-Datrix is a desktop database client. SQLite is built in; drivers for PostgreSQL, MySQL/MariaDB,
-Redis/Valkey, Elasticsearch/OpenSearch, MongoDB, ODBC and JDBC are installed from inside the app.
+Datrix is a desktop database client. SQLite is built in; drivers for DuckDB, PostgreSQL,
+MySQL/MariaDB, Redis/Valkey, Elasticsearch/OpenSearch, MongoDB, ODBC and JDBC are installed from inside the app.
 
 %install
 install -Dm755 $src/datrix %{buildroot}%{_bindir}/datrix

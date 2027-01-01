@@ -13,7 +13,7 @@ use crate::sidebar::tree;
 use crate::theme as th;
 use crate::theme::txt as text;
 use crate::widgets::{El, READ_ONLY, scrim, tip};
-use datrix_core::{DbObject, TableRef};
+use datrix_core::{DbObject, Dialect, TableRef};
 use iced::widget::{Space, button, column, container, mouse_area, row};
 use iced::{Center, Element, Fill, Padding, Point, Task};
 
@@ -134,8 +134,11 @@ fn exports(f: impl Fn(Fmt) -> Msg) -> Vec<Mi> {
         .collect()
 }
 
-/// Name a table-like object is opened by: the table list leaves `public` off.
-fn table_name(o: &DbObject) -> TableRef {
+/// Name a table-like object is opened by: the table list leaves `public` off, but on DuckDB that is not the schema of bare names.
+fn table_name(o: &DbObject, d: Dialect) -> TableRef {
+    if d == Dialect::DuckDb {
+        return TableRef { schema: Some(o.schema.clone()), name: o.name.clone() };
+    }
     TableRef::new(&o.schema, o.name.as_str())
 }
 
@@ -384,5 +387,12 @@ mod tests {
     fn a_long_line_is_cut_to_the_menu() {
         assert_eq!(fit("short", 100.0, 7.0), "short");
         assert_eq!(fit("0123456789", 50.0, 10.0), "0123\u{2026}");
+    }
+
+    #[test]
+    fn a_duckdb_table_keeps_the_schema_public() {
+        let o = DbObject::new("table", "public", "t", "", "");
+        let named = |d: Dialect| d.quote_table(&table_name(&o, d));
+        assert_eq!((named(Dialect::DuckDb), named(Dialect::Postgres)), ("\"public\".\"t\"".to_string(), "\"t\"".to_string()));
     }
 }

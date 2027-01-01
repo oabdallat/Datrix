@@ -22,6 +22,12 @@ fn sqlite() {
 }
 
 #[test]
+fn duckdb() {
+    let cfg = ConnectionConfig { name: "contract".into(), driver: "duckdb".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+    datrix_contract::run(&datrix_duckdb::DuckDbDriver, &cfg);
+}
+
+#[test]
 fn postgres() {
     if let Some(cfg) = live("postgres", "DATRIX_TEST_PG", "postgres") {
         datrix_contract::run(&datrix_postgres::PostgresDriver, &cfg);

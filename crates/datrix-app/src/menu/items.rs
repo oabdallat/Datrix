@@ -338,7 +338,7 @@ impl App {
             v.push(item(Ico::Edit, "Rename...", script("Rename", sql)));
         }
         if o.kind == "table" {
-            v.push(danger(Ico::Trash, "Truncate...", script("Truncate", admin_sql::sql(Admin::Truncate, fl, d, "", Some(&table_name(o))))));
+            v.push(danger(Ico::Trash, "Truncate...", script("Truncate", admin_sql::sql(Admin::Truncate, fl, d, "", Some(&table_name(o, d))))));
         }
         if let Some((what, sql)) = admin_sql::drop_sql(fl, d, o) {
             v.push(danger(Ico::Trash, format!("Drop {}...", what.to_lowercase()), script("Drop", sql)));

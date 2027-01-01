@@ -163,6 +163,7 @@ impl App {
     /// `start`: how many rows were there before this run, when it added to or replaced them.
     fn run_succeeded(&mut self, id: u64, end: StreamEnd, start: Option<usize>, cancelled: bool) -> Task<Msg> {
         let lang = self.tabs.iter().find(|t| t.id == id).map_or("SQL", |t| self.lang(t.session.as_deref()));
+        let d = self.tabs.iter().find(|t| t.id == id).and_then(|t| t.session.as_deref()).map(|s| self.dialect(s)).unwrap_or_default();
         let Some(t) = self.tab(id) else { return Task::none() };
         let n = t.row_count();
         // A page is cut by the LIMIT in its SQL, so a full page means "maybe more".
@@ -188,6 +189,8 @@ impl App {
         };
         // Only a schema change needs the (expensive) metadata crawl; plain DML does not.
         let changed = t.session.clone().filter(|_| (end.affected.is_some() || matches!(lang, "CMD" | "JSON")) && sqlsplit::changes_schema(&t.sql, lang));
+        // After USE and the like the open tables are others, of the same name: they show those before anybody edits them.
+        let moved = t.session.clone().filter(|_| end.affected.is_some() && sqlsplit::moves(&t.sql, lang, d));
         // The next statement of a running script: (its number, how many there are, its text).
         let mut next = None;
         if cancelled {
@@ -205,7 +208,7 @@ impl App {
             }
         }
         self.status = status;
-        let refreshed = changed.map_or_else(Task::none, |s| self.refresh(&s));
+        let refreshed = Task::batch([changed.or_else(|| moved.clone()).map_or_else(Task::none, |s| self.refresh(&s)), moved.map_or_else(Task::none, |s| self.reload_tables(&s))]);
         let Some((k, total, sql)) = next else { return refreshed };
         let run = self.run_for_user(id, sql);
         self.status = format!("Script: running statement {k} of {total}...");

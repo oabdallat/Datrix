@@ -80,7 +80,7 @@ fn dump_with(t: &Tools, s: &Server, db: &str, ca: Option<&Path>) -> Result<Prepa
         Engine::Mongo => {
             p.cmd.args([format!("--db={}", mongo_name(db)?).as_str(), "--archive", "--gzip"]);
         }
-        Engine::Sqlite | Engine::Oracle | Engine::Db2 => return Err("no tool is needed".into()),
+        Engine::Sqlite | Engine::DuckDb | Engine::Oracle | Engine::Db2 => return Err("no tool is needed".into()),
     }
     Ok(p)
 }
@@ -105,7 +105,7 @@ pub(crate) fn load(t: &Tools, s: &Server, db: &str) -> Result<Prepared, String> 
         Engine::Mongo => {
             p.cmd.args(["--archive", "--gzip", "--stopOnError", "--nsFrom=$db$.$c$", &format!("--nsTo={}.$c$", mongo_name(db)?)]);
         }
-        Engine::Sqlite | Engine::Oracle | Engine::Db2 => return Err("no tool is needed".into()),
+        Engine::Sqlite | Engine::DuckDb | Engine::Oracle | Engine::Db2 => return Err("no tool is needed".into()),
     }
     Ok(p)
 }
@@ -163,7 +163,7 @@ fn connect(t: &Tools, name: &str, s: &Server, ca: Option<&Path>) -> Result<Prepa
             cmd.arg(format!("--config={}", file.0.display()));
             secret = Some(file);
         }
-        Engine::Sqlite | Engine::Oracle | Engine::Db2 => return Err("no tool is needed".into()),
+        Engine::Sqlite | Engine::DuckDb | Engine::Oracle | Engine::Db2 => return Err("no tool is needed".into()),
     }
     Ok(Prepared { cmd, secret })
 }

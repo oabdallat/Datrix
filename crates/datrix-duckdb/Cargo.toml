@@ -1,0 +1,17 @@
+[package]
+name = "datrix-duckdb"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+datrix-core = { path = "../datrix-core" }
+datrix-plugin-api = { path = "../datrix-plugin-api" }
+duckdb = { version = "1.20001.0", features = ["bundled", "json", "parquet"] }
+
+[[bin]]
+name = "datrix-plugin-duckdb"
+path = "src/main.rs"
+
+[lints]
+workspace = true

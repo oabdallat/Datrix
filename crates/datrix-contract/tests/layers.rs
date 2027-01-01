@@ -39,7 +39,7 @@ fn application_depends_only_on_the_domain() {
 
 #[test]
 fn adapters_depend_only_on_the_domain_or_plugin_api() {
-    for c in ["datrix-sqlite", "datrix-postgres", "datrix-mysql", "datrix-redis", "datrix-elastic", "datrix-mongodb", "datrix-odbc", "datrix-jdbc", "datrix-store"] {
+    for c in ["datrix-sqlite", "datrix-duckdb", "datrix-postgres", "datrix-mysql", "datrix-redis", "datrix-elastic", "datrix-mongodb", "datrix-odbc", "datrix-jdbc", "datrix-store"] {
         only(c, &["datrix-core", "datrix-plugin-api"]);
     }
     only("datrix-tunnel", &[]);
