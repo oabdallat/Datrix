@@ -19,3 +19,8 @@ strip = true
 # Optimize dependencies even in dev builds (hashing, rendering, drivers); our own crates stay debuggable.
 [profile.dev.package."*"]
 opt-level = 2
+
+# DuckDB's C++ built in 8 minutes optimized and 2 without on a fast machine; tests only need it to be right.
+[profile.dev.package.libduckdb-sys]
+opt-level = 0
+debug = false

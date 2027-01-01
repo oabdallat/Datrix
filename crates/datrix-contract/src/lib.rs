@@ -121,14 +121,14 @@ fn dotted_name(driver: &dyn Driver, c: &mut dyn Connection) {
     let (id, d) = (driver.id(), driver.dialect());
     let q = d.quote_ident("v1.0_ct");
     let _ = c.execute(&format!("DROP TABLE IF EXISTS {q}"), 1);
-    for s in [format!("CREATE TABLE {q}(id INTEGER PRIMARY KEY, up INTEGER, FOREIGN KEY (up) REFERENCES {q}(id))"), format!("INSERT INTO {q} VALUES (1, NULL)")] {
+    for s in [format!("CREATE TABLE {q}(id INTEGER PRIMARY KEY, up INTEGER, FOREIGN KEY (up) REFERENCES {q}(id))"), format!("INSERT INTO {q} VALUES (1, NULL), (2, NULL)")] {
         c.execute(&s, 1).unwrap_or_else(|e| panic!("{id}: `{s}`: {e}"));
     }
-    let name = c.tables().unwrap().into_iter().map(|t| t.name).find(|n| n.to_string() == "v1.0_ct").unwrap_or_else(|| panic!("{id}: tables() lists v1.0_ct"));
+    let name = c.tables().unwrap().into_iter().map(|t| t.name).find(|n| n.name == "v1.0_ct").unwrap_or_else(|| panic!("{id}: tables() lists v1.0_ct"));
     let cols = c.columns(&name).unwrap();
     assert!(cols.len() == 2 && cols[0].primary_key, "{id}: columns() of a dotted name: {cols:?}");
     let table = d.quote_table(&name);
-    let rs = c.execute(&format!("UPDATE {table} SET up = 1 WHERE id = 1"), 1).unwrap_or_else(|e| panic!("{id}: write {table}: {e}"));
+    let rs = c.execute(&format!("UPDATE {table} SET up = 1 WHERE id = 2"), 1).unwrap_or_else(|e| panic!("{id}: write {table}: {e}"));
     assert_eq!(rs.affected, Some(1), "{id}: write {table}");
     if driver.capabilities().foreign_keys {
         assert!(c.foreign_keys().unwrap().iter().any(|k| k.table == name && k.ref_table == name), "{id}: foreign_keys() spells v1.0_ct as tables() does");
@@ -193,6 +193,7 @@ fn cancelling(id: &str, mut c: Box<dyn Connection>) {
         "sqlite" => "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c) SELECT count(*) FROM c",
         "postgres" => "SELECT pg_sleep(60)",
         "mysql" => "SELECT SLEEP(60)",
+        "duckdb" => "SELECT count(*) FROM range(10000000) a(i), range(10000000) b(j) WHERE hash(i, j) = 1",
         _ => return,
     };
     let t = Instant::now();

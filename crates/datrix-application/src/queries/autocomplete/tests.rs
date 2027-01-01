@@ -339,7 +339,7 @@ fn mysql_accounts_keep_their_host() {
 
 #[test]
 fn reserved_words_are_quoted_per_dialect() {
-    for (d, w) in [(Dialect::MySql, "rows"), (Dialect::MySql, "condition"), (Dialect::Fetch, "LEVEL"), (Dialect::SqlServer, "percent"), (Dialect::Postgres, "window"), (Dialect::Ansi, "order")] {
+    for (d, w) in [(Dialect::MySql, "rows"), (Dialect::MySql, "condition"), (Dialect::Fetch, "LEVEL"), (Dialect::SqlServer, "percent"), (Dialect::Postgres, "window"), (Dialect::DuckDb, "pivot"), (Dialect::Ansi, "order")] {
         assert_ne!(quoted(d, w), w, "{d:?}");
     }
     for (d, w) in [(Dialect::Postgres, "rows"), (Dialect::Postgres, "date"), (Dialect::MySql, "status"), (Dialect::SqlServer, "name")] {
@@ -373,7 +373,7 @@ fn asks_for_the_columns_it_lacks() {
 #[test]
 fn every_prefix_of_real_queries_is_safe() {
     let q = "WITH a AS (SELECT \"x y\", 'it''s' FROM users u LEFT JOIN orders o ON o.user_id = u.id -- c\n WHERE u.id IN (SELECT 1) /* é */ )\nUPDATE t SET a = $1, b = $$ body; $$ WHERE [x] = `y`; INSERT INTO sales.invoices (id) VALUES (1::int) ON CONFLICT (id) DO UPDATE SET id = excluded.id;";
-    for d in [Dialect::Ansi, Dialect::Postgres, Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::ClickHouse] {
+    for d in [Dialect::Ansi, Dialect::Postgres, Dialect::DuckDb, Dialect::MySql, Dialect::SqlServer, Dialect::Fetch, Dialect::ClickHouse] {
         let db = db(d);
         for i in (0..=q.len()).filter(|i| q.is_char_boundary(*i)) {
             for text in [q, &q[..i]] {
@@ -394,6 +394,16 @@ fn a_dot_in_a_table_name_is_not_a_schema() {
     assert!(got("SELECT * FROM qa.|").iter().any(|i| i == name), "{:?}", got("SELECT * FROM qa.|"));
     assert!(got("SELECT * FROM odd|").iter().any(|i| *i == format!("qa.{name}")), "{:?}", got("SELECT * FROM odd|"));
     assert!(!got("SELECT * FROM |").iter().any(|i| i.contains("\"qa.Odd\"")));
+}
+
+#[test]
+fn a_schema_called_public_is_named_on_duckdb() {
+    for (d, want) in [(Dialect::DuckDb, "public.only_here"), (Dialect::Postgres, "only_here")] {
+        let mut db = db(d);
+        db.objects.push(DbObject::new("sequence", "public", "only_here", "", ""));
+        let got: Vec<_> = at(&db, "DROP SEQUENCE only|").items.into_iter().map(|i| i.insert).collect();
+        assert!(got.iter().any(|i| i == want), "{d:?}: {got:?}");
+    }
 }
 
 #[test]

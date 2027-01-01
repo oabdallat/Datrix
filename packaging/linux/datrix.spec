@@ -43,8 +43,8 @@ Recommends:     openssh-clients
 Recommends:     xdg-desktop-portal
 
 %description
-Datrix is a desktop database client. SQLite is built in; drivers for PostgreSQL, MySQL/MariaDB,
-Redis/Valkey, Elasticsearch/OpenSearch, MongoDB, ODBC and JDBC are installed from inside the app.
+Datrix is a desktop database client. SQLite is built in; drivers for DuckDB, PostgreSQL,
+MySQL/MariaDB, Redis/Valkey, Elasticsearch/OpenSearch, MongoDB, ODBC and JDBC are installed from inside the app.
 
 %prep
 %autosetup -a1

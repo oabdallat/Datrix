@@ -1,7 +1,7 @@
 # Back up and restore
 
-Right-click a connection or one of its databases: **Back up database...** and **Restore database...**. SQLite needs nothing
-else. The others use the vendor's own tools, found on `PATH` or in their usual folders:
+Right-click a connection or one of its databases: **Back up database...** and **Restore database...**. SQLite and DuckDB need
+nothing else. The others use the vendor's own tools, found on `PATH` or in their usual folders:
 
 | Database | Tools | Version |
 |---|---|---|
@@ -11,8 +11,11 @@ else. The others use the vendor's own tools, found on `PATH` or in their usual f
 | MongoDB | [MongoDB Database Tools](https://www.mongodb.com/docs/database-tools/) | Any |
 
 The files are the tools' own formats, so they also work without Datrix. Accounts and permissions are not part of a backup.
-A restore into PostgreSQL or SQLite that fails leaves the old data as it was; into MySQL, MariaDB or MongoDB it leaves the
+A restore into PostgreSQL, SQLite or DuckDB that fails leaves the old data as it was; into MySQL, MariaDB or MongoDB it leaves the
 database incomplete.
+
+The backup of a DuckDB file is a DuckDB file itself. Commit or roll back an open transaction first. Another program that has
+the file open to write must close it.
 
 What the tools do not copy exactly:
 

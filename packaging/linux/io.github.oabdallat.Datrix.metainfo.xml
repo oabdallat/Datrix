@@ -13,7 +13,7 @@
   <description>
     <p>Datrix is a native desktop database client. One window to browse schemas, run SQL and edit data across relational databases, key-value stores and search engines.</p>
     <ul>
-      <li>SQLite built in; PostgreSQL, MySQL, MariaDB, Redis, Valkey, Elasticsearch and OpenSearch through native drivers</li>
+      <li>SQLite built in; DuckDB, PostgreSQL, MySQL, MariaDB, Redis, Valkey, Elasticsearch and OpenSearch through native drivers</li>
       <li>SQL Server, Oracle, ClickHouse and IBM Db2 through JDBC or ODBC, and any other database that has such a driver</li>
       <li>Data grid with staged edits: review the changes, then save or cancel them together</li>
       <li>Drivers are installed from inside the app and checked against a signed catalog</li>

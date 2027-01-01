@@ -1,7 +1,7 @@
 //! Starter statements for the sidebar's right-click menus (Create, Maintenance, Rename, Drop...). Like [`super::generate_sql`] they
 //! open in a new editor tab and are never run automatically, so the user reads before anything changes.
 //!
-//! `flavor` is the database family: `sqlite`, `postgres`, `mysql`, `sqlserver`, `oracle`, `clickhouse`,
+//! `flavor` is the database family: `sqlite`, `duckdb`, `postgres`, `mysql`, `sqlserver`, `oracle`, `clickhouse`,
 //! `db2` (anything else gets generic ANSI text).
 
 use crate::Result;
@@ -57,6 +57,7 @@ pub fn create_on_connection(flavor: &str) -> Vec<Admin> {
     let mut v = vec![Admin::Table, Admin::View];
     match flavor {
         "sqlite" => v.push(Admin::Database), // ATTACH
+        "duckdb" => v.extend([Admin::Database, Admin::Schema, Admin::Sequence]),
         "postgres" => v.extend([Admin::Database, Admin::Schema, Admin::Sequence, Admin::User, Admin::Extension]),
         "mysql" | "clickhouse" => v.extend([Admin::Database, Admin::User]),
         "sqlserver" | "db2" => v.extend([Admin::Database, Admin::Schema, Admin::Sequence, Admin::User]),
@@ -74,7 +75,7 @@ pub fn create_in_schema(flavor: &str) -> Vec<Admin> {
 /// Create entries on a table.
 pub fn create_on_table(flavor: &str) -> Vec<Admin> {
     let mut v = vec![Admin::Column, Admin::Index];
-    if !matches!(flavor, "sqlite" | "clickhouse") {
+    if !matches!(flavor, "sqlite" | "duckdb" | "clickhouse") {
         v.push(Admin::ForeignKey);
     }
     if flavor != "clickhouse" {
@@ -92,7 +93,7 @@ pub fn tools_on_table(flavor: &str) -> Vec<Admin> {
         "sqlite" => v.extend([Admin::Analyze, Admin::Vacuum, Admin::Check]),
         "mysql" => v.extend([Admin::Analyze, Admin::Optimize, Admin::Check]),
         "sqlserver" => v.extend([Admin::Analyze, Admin::Optimize]),
-        "oracle" | "db2" => v.push(Admin::Analyze),
+        "oracle" | "db2" | "duckdb" => v.push(Admin::Analyze),
         "clickhouse" => v.push(Admin::Optimize),
         _ => {}
     }
@@ -160,6 +161,7 @@ pub fn sql(kind: Admin, flavor: &str, d: Dialect, schema: &str, table: Option<&T
                 ),
                 "mysql" => format!("CREATE TRIGGER {n}\nBEFORE INSERT ON {t}\nFOR EACH ROW SET @last_insert_trigger = 1;\n"),
                 "sqlserver" => format!("CREATE TRIGGER {n}\nON {t}\nAFTER INSERT, UPDATE\nAS\nBEGIN\n  SET NOCOUNT ON;\nEND;\n"),
+                "duckdb" => format!("CREATE TRIGGER {n}\nAFTER INSERT ON {t}\nREFERENCING NEW TABLE AS new_rows\nFOR EACH STATEMENT\nINSERT INTO <log_table> SELECT * FROM new_rows;\n"),
                 "oracle" => format!("CREATE OR REPLACE TRIGGER {n}\nBEFORE INSERT OR UPDATE ON {t}\nFOR EACH ROW\nBEGIN\n  NULL;\nEND;\n"),
                 "db2" => format!("CREATE TRIGGER {n}\nAFTER INSERT ON {t}\nREFERENCING NEW AS n\nFOR EACH ROW\nBEGIN ATOMIC\n  VALUES 1;\nEND\n"),
                 _ => format!("CREATE TRIGGER {n}\nAFTER INSERT ON {t}\nBEGIN\n  SELECT 1;\nEND;\n"),
@@ -168,6 +170,7 @@ pub fn sql(kind: Admin, flavor: &str, d: Dialect, schema: &str, table: Option<&T
         Admin::Schema => format!("CREATE SCHEMA {};\n", id("new_schema")),
         Admin::Database => match flavor {
             "sqlite" => "ATTACH DATABASE 'other.db' AS other;\n".into(),
+            "duckdb" => "ATTACH 'other.duckdb' AS other;\n".into(),
             "postgres" => format!("CREATE DATABASE {}\n  ENCODING 'UTF8';\n", id("new_database")),
             _ => format!("CREATE DATABASE {};\n", id("new_database")),
         },
@@ -281,6 +284,8 @@ fn target(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static str, Strin
         "dictionary" => ("DICTIONARY", full),
         "package" => ("PACKAGE", full),
         "event" => ("EVENT", full),
+        // One that gives a table is a kind of its own; the driver starts its detail with that word.
+        "function" if flavor == "duckdb" => (if o.detail.starts_with("table ") { "MACRO TABLE" } else { "MACRO" }, full),
         "function" | "procedure" | "aggregate" => {
             let kw = match o.kind.as_str() {
                 "function" => "FUNCTION",
@@ -299,11 +304,12 @@ fn target(flavor: &str, d: Dialect, o: &DbObject) -> Option<(&'static str, Strin
         "index" if flavor == "mysql" && o.name == "PRIMARY" => return None,
         "index" if matches!(flavor, "mysql" | "sqlserver") => ("INDEX", format!("{} ON {}", d.quote_ident(&o.name), parent_table(d, o))),
         "index" if flavor != "clickhouse" => ("INDEX", full),
-        "trigger" if pg => ("TRIGGER", format!("{} ON {}", d.quote_ident(&o.name), parent_table(d, o))),
+        "trigger" if pg || flavor == "duckdb" => ("TRIGGER", format!("{} ON {}", d.quote_ident(&o.name), parent_table(d, o))),
         "trigger" => ("TRIGGER", full),
         // The database a session is in cannot be dropped or renamed from it, except on MySQL and ClickHouse.
         "database" if !current || matches!(flavor, "mysql" | "clickhouse") => ("DATABASE", full),
-        "schema" if matches!(flavor, "postgres" | "sqlserver" | "db2") => ("SCHEMA", full),
+        "schema" if flavor == "duckdb" && o.name == "main" => return None,
+        "schema" if matches!(flavor, "postgres" | "duckdb" | "sqlserver" | "db2") => ("SCHEMA", full),
         "role" if flavor == "sqlserver" => ("SERVER ROLE", full),
         "role" => ("ROLE", full),
         "login" => ("LOGIN", full),
@@ -340,6 +346,7 @@ pub fn rename_sql(flavor: &str, d: Dialect, o: &DbObject) -> Option<String> {
     let s = semi(d);
     Some(match flavor {
         "postgres" if kw != "EXTENSION" => format!("ALTER {kw} {name} RENAME TO {new}{s}\n"),
+        "duckdb" if relation => format!("ALTER {kw} {name} RENAME TO {new}{s}\n"),
         "mysql" if relation => format!("RENAME TABLE {name} TO {in_schema}{s}\n"),
         "clickhouse" if relation => format!("RENAME TABLE {name} TO {in_schema}{s}\n"),
         "clickhouse" if kw == "DATABASE" => format!("RENAME DATABASE {name} TO {new}{s}\n"),
@@ -391,6 +398,12 @@ pub fn source_query(flavor: &str, d: Dialect, o: &DbObject) -> Option<String> {
     Some(match flavor {
         // The table first, then its indexes and triggers.
         "sqlite" => format!("SELECT sql FROM sqlite_master WHERE tbl_name = {name} AND sql IS NOT NULL ORDER BY type NOT IN ('table', 'view'), type, name"),
+        // Likewise, but the text of a trigger needs its table's rows to be there first, so it comes last.
+        "duckdb" => {
+            let schema = if o.schema.is_empty() { "current_schema()" } else { &schema };
+            let from = |list: &str, col: &str| format!("SELECT sql FROM {list}() WHERE database_name = current_database() AND schema_name = {schema} AND {col} = {name}");
+            if view { from("duckdb_views", "view_name") } else { ["duckdb_tables", "duckdb_indexes", "duckdb_triggers"].map(|l| from(l, "table_name")).join(" UNION ALL ") }
+        }
         "mysql" => format!("SHOW CREATE {} {full}", if view { "VIEW" } else { "TABLE" }),
         "clickhouse" => format!("SHOW CREATE TABLE {full}"),
         // With its options: replacing a view without them resets them, and `security_invoker` guards rows.
@@ -420,7 +433,7 @@ mod tests {
 
     #[test]
     fn statements_are_dialect_specific_and_never_empty() {
-        for f in ["sqlite", "postgres", "mysql", "sqlserver", "oracle", "clickhouse", "db2", "other"] {
+        for f in ["sqlite", "duckdb", "postgres", "mysql", "sqlserver", "oracle", "clickhouse", "db2", "other"] {
             let d = match f {
                 "mysql" | "clickhouse" => Dialect::MySql,
                 "sqlserver" => Dialect::SqlServer,
@@ -518,8 +531,21 @@ mod tests {
             "CREATE DATABASE ctxm_db",
             "CREATE PUBLICATION ctxm_pub",
         ];
+        let duck_more = [
+            "CREATE TABLE ctxm_k(a INT, b INT)",
+            "CREATE TABLE ctxm_l(a INT)",
+            "CREATE TRIGGER ctxm_tr AFTER INSERT ON ctxm_t FOR EACH STATEMENT INSERT INTO ctxm_l VALUES (1)",
+            "CREATE SEQUENCE ctxm_s",
+            "CREATE TYPE ctxm_y AS ENUM ('a')",
+            "CREATE MACRO ctxm_f(x) AS x",
+            "CREATE MACRO ctxm_g(x) AS TABLE SELECT x AS y",
+            "CREATE SCHEMA ctxm_sch",
+            "CREATE VIEW ctxm_sch.ctxm_v AS SELECT 1 AS x",
+        ];
         type Run<'a> = (&'a str, Dialect, Box<dyn datrix_core::Connection>, Vec<&'a str>);
         let mut runs: Vec<Run> = vec![("sqlite", Dialect::Ansi, datrix_sqlite::SqliteDriver.connect(&lite).unwrap(), lite_more.to_vec())];
+        let (duck, d) = crate::live::duckdb();
+        runs.push(("duckdb", d, duck, duck_more.to_vec()));
         if let Some(c) = cfg("postgres", "DATRIX_TEST_PG", "postgres") {
             let d = datrix_postgres::PostgresDriver;
             runs.push(("postgres", d.dialect(), d.connect(&c).unwrap(), pg_more.to_vec()));
@@ -532,7 +558,9 @@ mod tests {
             let mut run = |sql: &str| c.execute(sql, 100).unwrap_or_else(|e| panic!("{fl}: {sql}\n{e}"));
             relations.iter().chain(&more).for_each(|q| drop(run(q)));
             run(&column_sql(ColumnOp::Index, fl, d, &"ctxm_t".into(), "b"));
-            run(&column_sql(ColumnOp::Rename, fl, d, &"ctxm_t".into(), "a"));
+            // DuckDB changes no table that has an index or a trigger.
+            let free = if fl == "duckdb" { "ctxm_k" } else { "ctxm_t" };
+            run(&column_sql(ColumnOp::Rename, fl, d, &free.into(), "a"));
             for (n, view) in [("ctxm_t", false), ("ctxm_v", true)] {
                 if let Some(q) = source_query(fl, d, &relation(&n.into(), view)) {
                     let rs = run(&q);
@@ -540,7 +568,7 @@ mod tests {
                 }
             }
             run(&drop_sql(fl, d, &DbObject::new("index", "", "ix_ctxm_t_b", "ctxm_t", "")).unwrap().1);
-            run(&column_sql(ColumnOp::Drop, fl, d, &"ctxm_t".into(), "b"));
+            run(&column_sql(ColumnOp::Drop, fl, d, &free.into(), "b"));
             if fl == "postgres" {
                 let ddl = run(&source_query(fl, d, &relation(&"ctxm_o".into(), true)).unwrap());
                 let Value::Text(ddl) = &ddl.rows[0][0] else { panic!("{ddl:?}") };
@@ -574,6 +602,27 @@ mod tests {
             assert!(!c.objects().unwrap().iter().any(|o| o.name.starts_with("ctxm")), "{fl}: something was left behind");
         }
         let _ = std::fs::remove_file(file);
+    }
+
+    /// What the menu offers for DuckDB runs there as it is, but for the names left to fill in.
+    #[test]
+    fn duckdb_templates_run() {
+        let (mut c, d) = crate::live::duckdb();
+        c.execute("CREATE TABLE t(id INTEGER)", 1).unwrap();
+        c.execute("CREATE TABLE log(id INTEGER)", 1).unwrap();
+        let t: TableRef = "t".into();
+        let all = create_on_connection("duckdb").into_iter().chain(create_on_table("duckdb")).chain(tools_on_table("duckdb")).chain([Admin::Truncate]);
+        for a in all.filter(|a| *a != Admin::Database) {
+            let text = sql(a, "duckdb", d, "main", Some(&t)).replace("<log_table>", "log").replace("<column>", "id");
+            c.execute(&text, 10).unwrap_or_else(|e| panic!("{a:?}: {text}\n{e}"));
+            c.execute("DROP VIEW IF EXISTS new_view", 1).unwrap();
+            c.execute("CREATE OR REPLACE TABLE t(id INTEGER)", 1).unwrap();
+        }
+        c.execute("CREATE INDEX ix ON t(id)", 1).unwrap();
+        c.execute("CREATE TRIGGER g AFTER INSERT ON t FOR EACH STATEMENT INSERT INTO log VALUES (1)", 1).unwrap();
+        let ddl = read_source(c.as_mut(), &source_query("duckdb", d, &relation(&t, false)).unwrap(), d, "t").unwrap();
+        let at = |s: &str| ddl.find(s).unwrap_or_else(|| panic!("{s}: {ddl}"));
+        assert!(at("CREATE TABLE") < at("CREATE INDEX") && at("CREATE INDEX") < at("CREATE TRIGGER"));
     }
 
     #[test]

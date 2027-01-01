@@ -9,6 +9,7 @@ description = "Contract tests every driver must pass. Run it against any Driver,
 datrix-core = { path = "../datrix-core" }
 
 [dev-dependencies]
+datrix-duckdb = { path = "../datrix-duckdb" }
 datrix-sqlite = { path = "../datrix-sqlite" }
 datrix-postgres = { path = "../datrix-postgres" }
 datrix-mysql = { path = "../datrix-mysql" }

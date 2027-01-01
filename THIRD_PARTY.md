@@ -38,3 +38,8 @@ Keep the licence files with any distribution of the app.
 
 The Linux builds of the PostgreSQL and Redis drivers include [OpenSSL](https://www.openssl.org), under the
 [Apache License 2.0](https://www.openssl.org/source/license.html).
+
+## DuckDB (MIT)
+
+The DuckDB driver includes [DuckDB](https://duckdb.org), Copyright Stichting DuckDB Foundation, under the
+[MIT License](https://github.com/duckdb/duckdb/blob/main/LICENSE).

@@ -531,3 +531,36 @@ fn a_console_offers_no_sql_to_rename_or_drop() {
         assert_eq!(app.change_count(driver, &db) == 0, console, "{driver}");
     }
 }
+
+/// A DuckDB session on a file in memory, with a second one attached that has a table of the same name.
+#[test]
+fn use_takes_the_open_tables_along_and_waits_for_edits() {
+    let cfg = ConnectionConfig { name: "m".into(), driver: "duckdb".into(), options: [("path".to_string(), ":memory:".to_string())].into() };
+    let mut db = datrix_core::Driver::connect(&datrix_duckdb::DuckDbDriver, &cfg).unwrap();
+    for q in ["CREATE TABLE w(id INTEGER PRIMARY KEY, a VARCHAR)", "INSERT INTO w VALUES (1, 'first')", "ATTACH ':memory:' AS other", "CREATE TABLE other.w(id INTEGER PRIMARY KEY, a VARCHAR)", "INSERT INTO other.w VALUES (1, 'second')"] {
+        db.execute(q, 1).unwrap();
+    }
+    let mut app = browsing(&[], "none");
+    app.saved.push(cfg);
+    app.sessions[0].conn = Arc::new(Mutex::new(Held::new(db)));
+    app.sessions[0].dialect = Some(datrix_core::Dialect::DuckDb);
+    send(&mut app, Msg::Results(crate::results::ResultsMsg::OpenTable("m".into(), "main.w".into())));
+    let table = app.active;
+    let shown = |app: &App| match &app.tabs.iter().find(|t| t.id == table).unwrap().result {
+        Some(Ok(rs)) => rs.rows[0][1].to_string(),
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(shown(&app), "first");
+    app.tab(table).unwrap().pending.insert((0, 1), Some("x".into()));
+    app.add_tab("q".into(), "SET search_path = 'other.main'", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert!(app.status.starts_with("Not run: this would send") && shown(&app) == "first", "{}", app.status);
+    let t = app.tab(table).unwrap();
+    t.pending.clear();
+    t.total = Some(5000);
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert_eq!((shown(&app).as_str(), app.tab(table).unwrap().total), ("second", None), "{}", app.status);
+    app.add_tab("q2".into(), "USE memory", Some("m".into()));
+    send(&mut app, Msg::Editor(EditorMsg::Run));
+    assert_eq!(shown(&app), "first", "{}", app.status);
+}

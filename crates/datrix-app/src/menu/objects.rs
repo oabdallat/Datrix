@@ -99,7 +99,7 @@ impl App {
     pub(super) fn object_menu(&self, s: &str, o: &DbObject, idx: usize) -> Vec<Mi> {
         let mut first = vec![];
         if matches!(o.kind.as_str(), "matview" | "foreigntable" | "externaltable" | "dictionary") {
-            first.push(item(Ico::Table, "Open data", Msg::Results(ResultsMsg::OpenTable(s.to_string(), table_name(o)))));
+            first.push(item(Ico::Table, "Open data", Msg::Results(ResultsMsg::OpenTable(s.to_string(), table_name(o, self.dialect(s))))));
         }
         if !o.ddl.is_empty() {
             let label = if runs_on_open(&o.kind) { "Open" } else { "Show definition" };

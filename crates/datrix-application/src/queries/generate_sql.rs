@@ -65,7 +65,7 @@ VALUES ({vals})
 ON DUPLICATE KEY UPDATE {};
 ", names.join(", "), if set.is_empty() { format!("{key} = {key}") } else { set.join(", ") })
                 }
-                Dialect::Ansi | Dialect::Postgres => {
+                Dialect::Ansi | Dialect::Postgres | Dialect::DuckDb => {
                     let set: Vec<_> = others.iter().map(|c| format!("{c} = EXCLUDED.{c}")).collect();
                     let act = if set.is_empty() { "DO NOTHING".to_string() } else { format!("DO UPDATE SET {}", set.join(", ")) };
                     format!("INSERT INTO {t} ({})

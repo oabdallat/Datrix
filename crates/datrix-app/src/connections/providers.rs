@@ -28,6 +28,7 @@ const ODBC: &str = "Installed system ODBC driver, no Java needed";
 
 pub const PROVIDERS: &[Provider] = &[
     Provider { id: "sqlite", name: "SQLite", variants: &[v("Native", "sqlite", "Built in")] },
+    Provider { id: "duckdb", name: "DuckDB", variants: &[v("Native", "duckdb", "DuckDB files, no Java needed")] },
     Provider {
         id: "postgres",
         name: "PostgreSQL",

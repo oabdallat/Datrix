@@ -227,6 +227,38 @@ fn redis_plugin_console_and_keys_cross_the_process_boundary() {
     c.execute("PING", 1).unwrap();
 }
 
+/// Needs: DATRIX_TEST_PLUGIN_DUCKDB=<path to datrix-plugin-duckdb exe>. (DuckDB needs no server.)
+#[test]
+fn duckdb_plugin_types_transactions_and_cancel_cross_the_process_boundary() {
+    let Ok(exe) = std::env::var("DATRIX_TEST_PLUGIN_DUCKDB") else { return };
+    let (id, name, fields) = host::probe(exe.as_ref(), std::time::Duration::from_secs(10)).unwrap();
+    assert_eq!((id.as_str(), fields.len()), ("duckdb", 1));
+    let mut reg = Registry::default();
+    reg.register(Box::new(ProcessDriver::new(&id, &name, &fields, (&exe).into())));
+    let path = std::env::temp_dir().join(format!("datrix-e2e-{}.duckdb", std::process::id()));
+    let cfg = ConnectionConfig { name: "t".into(), driver: "duckdb".into(), options: [("path".to_string(), path.to_string_lossy().into_owned())].into() };
+    let mut c = reg.connect(&cfg).unwrap();
+    c.execute("CREATE TABLE t AS SELECT 1 AS a, [1, 2] AS l", 1).unwrap();
+    assert_eq!(c.execute("FROM t", 10).unwrap().rows, vec![vec![Value::Int(1), Value::Text("[1, 2]".into())]]);
+    let e = reg.connect(&cfg).err().expect("a second process may not write").to_string();
+    assert!(e.contains("make every connection to this file Read-only"), "{e}");
+
+    // Stopped in the transaction, and the connection lives on.
+    c.execute("BEGIN", 1).unwrap();
+    let (cancel, since) = (c.canceller().unwrap(), std::time::Instant::now());
+    let t = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        cancel();
+    });
+    assert!(c.execute("SELECT count(*) FROM range(10000000) a(i), range(10000000) b(j) WHERE hash(i, j) = 1", 1).is_err());
+    t.join().unwrap();
+    assert!(since.elapsed().as_secs() < 4 && !c.closed());
+    c.execute("ROLLBACK", 1).unwrap();
+    assert_eq!(c.execute("DELETE FROM t", 1).unwrap().affected, Some(1));
+    drop(c);
+    std::fs::remove_file(path).unwrap();
+}
+
 /// Needs: DATRIX_TEST_PLUGIN_ELASTIC=<path to datrix-plugin-elastic exe> and DATRIX_TEST_ELASTIC=host:port (plain HTTP).
 #[test]
 fn elastic_plugin_console_and_indices_cross_the_process_boundary() {

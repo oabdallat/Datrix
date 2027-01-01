@@ -14,6 +14,7 @@ sha2 = "0.11.1"
 zip = { version = "9.8.1", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
+datrix-duckdb = { path = "../datrix-duckdb" }
 datrix-application = { path = "../datrix-application" }
 datrix-jdbc = { path = "../datrix-jdbc" }
 datrix-mongodb = { path = "../datrix-mongodb" }

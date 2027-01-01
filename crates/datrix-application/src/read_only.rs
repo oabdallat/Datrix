@@ -112,7 +112,7 @@ impl Connection for ReadOnly {
 /// Every statement of `text` is known to only read. Anything unrecognised counts as a write.
 ///
 /// shortcut: judged by its words, so a SELECT calling a function that writes passes; only the server's own read-only
-/// mode (PostgreSQL, MySQL, SQLite) stops that one.
+/// mode (PostgreSQL, MySQL, SQLite, DuckDB) stops that one.
 pub fn reads(text: &str, lang: &str, d: Dialect) -> bool {
     match lang {
         "CMD" => commands(text).into_iter().all(command_reads),
@@ -134,13 +134,22 @@ fn statement_reads(sql: &str, words: &[String], d: Dialect) -> bool {
         || (matches!(d, Dialect::SqlServer | Dialect::Ansi) && starts_tsql(&w));
     match *first {
         "select" | "with" | "values" | "table" | "use" => !writes,
+        "from" | "summarize" | "pivot" | "unpivot" if d == Dialect::DuckDb => !writes,
         "show" => true,
+        // DuckDB runs a COPY .. TO a file there, on a read-only database too.
+        "explain" if d == Dialect::DuckDb && !explains_read(&w) => !w.iter().any(|x| matches!(*x, "analyze" | "analyse" | "copy")),
         "explain" | "describe" | "desc" => !writes || !w.iter().any(|x| matches!(*x, "analyze" | "analyse")),
         "pragma" => pragma_reads(sql),
         // Manual commit. `BEGIN READ WRITE` and a block (`BEGIN DELETE .. END`) have other words.
         "begin" | "start" | "commit" | "rollback" | "end" => w[1..].iter().all(|x| matches!(*x, "transaction" | "tran" | "work" | "read" | "only")),
         _ => false,
     }
+}
+
+/// The statement after EXPLAIN and its options is a query.
+fn explains_read(w: &[&str]) -> bool {
+    let options = ["analyze", "analyse", "verbose", "format", "text", "json", "html", "graphviz", "yaml", "mermaid"];
+    w[1..].iter().find(|x| !options.contains(x)).is_some_and(|x| matches!(*x, "select" | "with" | "values" | "table" | "from" | "summarize" | "pivot" | "unpivot"))
 }
 
 /// The other SQL Server statements that change something. All but the pairs are reserved words there, so they cannot be
@@ -246,6 +255,8 @@ fn statement_destroys(sql: &str, mut words: Vec<String>, d: Dialect) -> bool {
     match words[0].as_str() {
         // The SQL they run is in a string or a `$$` body.
         "do" | "exec" | "execute" => return sql.split(|c: char| !c.is_alphanumeric() && c != '_').any(|w| destroying(&w.to_ascii_lowercase())),
+        // It drops the one that is there.
+        "create" if words[1..].starts_with(&["or".into(), "replace".into(), "table".into()]) => return true,
         // Only defines what would run later, and takes the rest of the batch on SQL Server.
         "create" if words.iter().skip(1).take(6).any(|w| matches!(w.as_str(), "trigger" | "function" | "procedure" | "proc" | "event" | "rule" | "policy" | "package")) => return false,
         "comment" => return false,
@@ -374,6 +385,11 @@ mod tests {
         ] {
             assert!(reads(ok, "SQL", d), "{d:?}: {ok}");
         }
+        for (text, ok) in [("FROM t", true), ("SUMMARIZE t", true), ("PIVOT t ON a USING sum(b)", true), ("SELECT E'it\\'s'", true), ("FROM t; DROP TABLE t", false), ("COPY t TO 'x.csv'", false), ("ATTACH 'x' AS y", false), ("INSTALL httpfs", false), ("EXPLAIN ANALYZE COPY t TO 'x.csv'", false), ("EXPLAIN (\"ANALYZE\") COPY t TO 'x.csv'", false), ("EXPLAIN ANALYZE SET threads = 1", false),
+            ("EXPLAIN ANALYZE SELECT copy FROM t", true), ("EXPLAIN (ANALYZE, FORMAT json) FROM t", true), ("EXPLAIN DELETE FROM t", true), ("EXPLAIN ANALYZE DELETE FROM t", false), ("SELECT $$'$$; DELETE FROM t --'", false)] {
+            assert_eq!(reads(text, "SQL", DuckDb), ok, "{text}");
+        }
+        assert!(!reads("FROM t", "SQL", Ansi));
         for text in ["POST /_plugins/_query/_datasources\n{}", "POST /logs/%5fdoc/_search\n{}", "POST /_plugins/_sql\n{\"query\": \"\\u0044ELETE FROM a\"}"] {
             assert!(!reads(text, "REST", Ansi), "{text}");
         }
@@ -381,7 +397,7 @@ mod tests {
 
         for (yes, d) in [
             ("INSERT INTO n VALUES ('it\\'s'); DELETE FROM u WHERE id = 1", MySql), ("# don't\nDELETE FROM u WHERE id = 1", MySql), ("/*!50000 DELETE FROM u WHERE id = 1 */", MySql),
-            ("DO $$ BEGIN DELETE FROM u WHERE id < 9; END $$", Postgres), ("DO 'BEGIN DROP TABLE u; END'", Postgres), ("EXEC('DELETE FROM u WHERE id = 1')", SqlServer),
+            ("DO $$ BEGIN DELETE FROM u WHERE id < 9; END $$", Postgres), ("DO 'BEGIN DROP TABLE u; END'", Postgres), ("EXEC('DELETE FROM u WHERE id = 1')", SqlServer), ("CREATE OR REPLACE TABLE function AS SELECT 1", DuckDb), ("create or replace table t(a int)", MySql),
             ("INSERT INTO a SELECT * FROM o\nDELETE FROM o WHERE y < 2020", SqlServer), ("CREATE TABLE b(a int) DROP TABLE u", SqlServer), ("GRANT SELECT ON t TO x DELETE FROM u WHERE id = 1", SqlServer),
         ] {
             assert!(destroys(yes, "SQL", d), "{d:?}: {yes}");
@@ -389,7 +405,7 @@ mod tests {
         for (no, d) in [
             ("GRANT SELECT, DELETE ON t TO x", Postgres), ("REVOKE UPDATE (a) ON t FROM x", Postgres), ("CREATE TRIGGER x AFTER DELETE ON t FOR EACH ROW EXECUTE FUNCTION f()", Postgres), ("DO $$ BEGIN PERFORM 1; END $$", Postgres),
             ("INSERT INTO t VALUES (1) ON CONFLICT (a) DO UPDATE SET a = 2", Postgres), ("INSERT INTO t VALUES (1) ON DUPLICATE KEY UPDATE a = 2", MySql), ("CREATE TABLE t(a timestamp ON UPDATE CURRENT_TIMESTAMP)", MySql),
-            ("CREATE OR ALTER PROCEDURE p AS DELETE FROM t", SqlServer), ("EXEC sp_update_stats", SqlServer),
+            ("CREATE OR ALTER PROCEDURE p AS DELETE FROM t", SqlServer), ("EXEC sp_update_stats", SqlServer), ("CREATE OR REPLACE VIEW v AS SELECT 1", DuckDb), ("CREATE TABLE t AS SELECT 1", DuckDb),
         ] {
             assert!(!destroys(no, "SQL", d), "{d:?}: {no}");
         }

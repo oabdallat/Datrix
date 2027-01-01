@@ -1,11 +1,13 @@
 //! Backup and restore of a whole database through the vendor's own tools (`pg_dump`, `mysqldump`, `mongodump`...).
 //!
-//! Files stay in the vendor's format, so they work without Datrix. SQLite needs no tool: `datrix-sqlite` copies its files.
+//! Files stay in the vendor's format, so they work without Datrix. SQLite and DuckDB need no tool: `datrix-sqlite` and [`duckdb`]
+//! copy their files.
 //! Of Oracle and Db2 one schema is backed up, over a connection and without a tool: [`oracle`], [`db2`].
 
 mod archive;
 mod command;
 pub mod db2;
+pub mod duckdb;
 pub mod oracle;
 mod file;
 mod run;
@@ -26,6 +28,7 @@ pub enum Engine {
     MySql,
     Mongo,
     Sqlite,
+    DuckDb,
     Oracle,
     Db2,
 }
@@ -38,6 +41,7 @@ impl Engine {
             Engine::MySql => "MySQL",
             Engine::Mongo => "MongoDB",
             Engine::Sqlite => "SQLite",
+            Engine::DuckDb => "DuckDB",
             Engine::Oracle => "Oracle",
             Engine::Db2 => "Db2",
         }
@@ -46,6 +50,11 @@ impl Engine {
     /// What is backed up is a schema of the database a connection opens, not a database.
     pub fn by_schema(self) -> bool {
         matches!(self, Engine::Oracle | Engine::Db2)
+    }
+
+    /// The database is a file, and its path is the name it goes by here.
+    pub fn is_file(self) -> bool {
+        matches!(self, Engine::Sqlite | Engine::DuckDb)
     }
 }
 
@@ -67,8 +76,9 @@ pub fn engine_of(cfg: &ConnectionConfig) -> Result<Engine, Option<&'static str>>
         "postgres" => Ok(Engine::Postgres),
         "mysql" => Ok(Engine::MySql),
         "mongodb" => Ok(Engine::Mongo),
-        "sqlite" if opt(cfg, "path") == ":memory:" => Err(Some("an in-memory database has no file")),
+        "sqlite" | "duckdb" if opt(cfg, "path") == ":memory:" => Err(Some("an in-memory database has no file")),
         "sqlite" => Ok(Engine::Sqlite),
+        "duckdb" => Ok(Engine::DuckDb),
         "jdbc" => {
             let e = match opt(cfg, "jdbc_driver") {
                 "postgresql" => Engine::Postgres,
@@ -103,11 +113,17 @@ fn uri_database(uri: &str) -> Option<&str> {
     (!db.is_empty()).then_some(db)
 }
 
-/// The database a connection opens; None when it names none, or a database is not what is backed up. For SQLite, its file.
+/// The database a connection opens; None when it names none, or a database is not what is backed up. For SQLite and DuckDB, its file.
 pub fn default_database(cfg: &ConnectionConfig) -> Option<String> {
     let named = Some(opt(cfg, "database")).filter(|d| !d.is_empty());
     match engine_of(cfg).ok()? {
         Engine::Sqlite => Some(opt(cfg, "path")).filter(|p| !p.is_empty()),
+        // As DuckDB reads it, for which `~` is the home folder.
+        Engine::DuckDb => {
+            let path = opt(cfg, "path").trim();
+            let home = path.strip_prefix('~').and_then(|rest| Some(format!("{}{rest}", std::env::home_dir()?.display())));
+            return home.or_else(|| Some(path.to_string())).filter(|p| !p.is_empty());
+        }
         Engine::MySql => named,
         Engine::Postgres => named.or_else(|| Some(opt(cfg, "user")).filter(|u| !u.is_empty())),
         Engine::Mongo => named.or_else(|| uri_database(opt(cfg, "uri"))).or(Some("test")),
@@ -144,7 +160,7 @@ impl Server {
             Engine::Postgres => 5432,
             Engine::MySql => 3306,
             Engine::Mongo => 27017,
-            Engine::Sqlite => return Err("SQLite has no server".into()),
+            Engine::Sqlite | Engine::DuckDb => return Err("a file has no server".into()),
             Engine::Oracle | Engine::Db2 => return Err("needs no tool".into()),
         };
         let text = |k: &str| opt(cfg, k).to_string();
@@ -172,11 +188,12 @@ pub(crate) mod tests {
     #[test]
     fn engine_follows_the_driver_and_its_options() {
         type Case = (&'static str, Vec<(&'static str, &'static str)>, Engine);
-        let cases: [Case; 8] = [
+        let cases: [Case; 9] = [
             ("postgres", vec![], Engine::Postgres),
             ("mysql", vec![], Engine::MySql),
             ("mongodb", vec![], Engine::Mongo),
             ("sqlite", vec![("path", "/a.db")], Engine::Sqlite),
+            ("duckdb", vec![("path", "/a.duckdb")], Engine::DuckDb),
             ("jdbc", vec![("jdbc_driver", "postgresql")], Engine::Postgres),
             ("jdbc", vec![("jdbc_driver", "mariadb"), ("url", " ")], Engine::MySql),
             ("jdbc", vec![("jdbc_driver", "oracle")], Engine::Oracle),
@@ -196,6 +213,7 @@ pub(crate) mod tests {
             cfg("odbc", &[("odbc_provider", "oracle")]),
             cfg("odbc", &[("odbc_provider", "db2")]),
             cfg("sqlite", &[("path", ":memory:")]),
+            cfg("duckdb", &[("path", ":memory:")]),
         ] {
             assert!(matches!(engine_of(&c), Err(Some(_))), "{c:?}");
         }
@@ -215,6 +233,8 @@ pub(crate) mod tests {
         assert_eq!(db("mongodb", &[("uri", "mongodb://h/?replicaSet=r")]).as_deref(), Some("test"));
         assert_eq!(db("mongodb", &[("uri", "mongodb://h/shop"), ("database", "other")]).as_deref(), Some("other"));
         assert_eq!(db("sqlite", &[("path", "/a.db")]).as_deref(), Some("/a.db"));
+        assert_eq!(db("duckdb", &[("path", " /a.duckdb ")]).as_deref(), Some("/a.duckdb"));
+        assert_eq!(db("duckdb", &[("path", "~/a.duckdb")]).unwrap(), format!("{}/a.duckdb", std::env::home_dir().unwrap().display()));
         assert_eq!(db("jdbc", &[("jdbc_driver", "oracle"), ("database", "FREEPDB1")]), None, "a schema is what is backed up");
     }
 

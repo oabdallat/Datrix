@@ -44,6 +44,7 @@ impl App {
         let Some(c) = self.saved_of(sess) else { return "other" };
         match providers::provider_of(&self.pick(c)).map(|p| p.id) {
             Some("sqlite") => "sqlite",
+            Some("duckdb") => "duckdb",
             Some("postgres") => "postgres",
             Some("mysql") => "mysql",
             Some("sqlserver") => "sqlserver",
@@ -73,7 +74,7 @@ impl App {
     pub(crate) fn explain_prefix(&self, sess: Option<&str>) -> Option<&'static str> {
         match sess.and_then(|s| self.saved_of(s)).map(|c| c.driver.as_str()) {
             Some("sqlite") => Some("EXPLAIN QUERY PLAN "),
-            Some("postgres" | "mysql") => Some("EXPLAIN "),
+            Some("postgres" | "mysql" | "duckdb") => Some("EXPLAIN "),
             _ => None,
         }
     }

@@ -36,6 +36,7 @@ pub(crate) fn readings(d: Dialect) -> Vec<Lexis> {
     let clickhouse = Lexis { backslash: true, backtick: true, hash: true, dollar: true, ..NONE };
     match d {
         Dialect::Postgres => vec![postgres, Lexis { backslash: true, ..postgres }],
+        Dialect::DuckDb => vec![postgres],
         Dialect::MySql => vec![mysql, Lexis { backslash: false, ..mysql }],
         Dialect::SqlServer => vec![mssql],
         Dialect::ClickHouse => vec![clickhouse, Lexis { nested: true, ..clickhouse }],
@@ -169,9 +170,24 @@ pub fn changes_schema(sql: &str, lang: &str) -> bool {
     // A script batched in one editor run can hold DDL anywhere, so look at every statement.
     statements(sql).iter().any(|(a, b)| {
         let words = code_words(&sql[*a..*b]);
-        matches!(words.first().map(String::as_str), Some("create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke"))
+        matches!(words.first().map(String::as_str), Some("create" | "alter" | "drop" | "rename" | "comment" | "grant" | "revoke" | "use"))
             || words.iter().any(|w| w == "sp_rename") // SQL Server renames through a procedure
     })
+}
+
+/// True if a statement is `USE`, or a setting that does the same on DuckDB: the names of tables that are open then mean
+/// those of another database.
+pub fn moves(sql: &str, lang: &str, d: Dialect) -> bool {
+    lang == "SQL"
+        && statements(sql).iter().any(|(a, b)| {
+            let words = code_words(&sql[*a..*b]);
+            match words.first().map(String::as_str) {
+                Some("use") => true,
+                // (A scope such as SESSION can come before the name.)
+                Some("set" | "reset" | "pragma") if d == Dialect::DuckDb => words.iter().skip(1).take(2).any(|w| w == "schema" || w == "search_path"),
+                _ => false,
+            }
+        })
 }
 
 /// The commands of a Redis / Valkey console: one per non-empty line, without `#` / `--` comment lines. A console
@@ -403,7 +419,7 @@ mod tests {
     #[test]
     fn only_ddl_triggers_a_metadata_refresh() {
         use super::changes_schema;
-        for yes in ["CREATE TABLE t(a int)", "  alter table t add b int", "DROP VIEW v", "INSERT INTO t VALUES (1); DROP TABLE t"] {
+        for yes in ["CREATE TABLE t(a int)", "  alter table t add b int", "DROP VIEW v", "INSERT INTO t VALUES (1); DROP TABLE t", "USE other"] {
             assert!(changes_schema(yes, "SQL"), "{yes}");
         }
         assert!(changes_schema("-- new table
@@ -411,6 +427,12 @@ CREATE TABLE t(a int)", "SQL"));
         assert!(changes_schema("/* x */ DROP TABLE t", "SQL"));
         assert!(!changes_schema("-- create table
 SELECT 1", "SQL"));
+        use super::{Dialect::{DuckDb, Postgres}, moves};
+        assert!(moves("SELECT 1;\n-- there\nuse other", "SQL", Postgres) && !moves("SELECT 'use' AS use", "SQL", DuckDb) && !moves("use x", "CMD", Postgres));
+        for sql in ["SET schema = 'other.main'", "set session search_path='other.main'", "RESET search_path", "PRAGMA search_path='a'"] {
+            assert!(moves(sql, "SQL", DuckDb) && !moves(sql, "SQL", Postgres), "{sql}");
+        }
+        assert!(!moves("SET threads = 2", "SQL", DuckDb) && !moves("UPDATE t SET schema = 1", "SQL", DuckDb));
         for no in ["INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "DELETE FROM t", "SELECT 1", "BEGIN", "COMMIT"] {
             assert!(!changes_schema(no, "SQL"), "{no}");
         }

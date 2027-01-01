@@ -58,6 +58,10 @@ pub fn inspect(path: &Path) -> Result<FileInfo, String> {
     if head.starts_with(b"SQLite format 3\0") {
         return Ok(info(Engine::Sqlite));
     }
+    // (After a checksum.)
+    if head.get(8..12) == Some(b"DUCK") {
+        return Ok(info(Engine::DuckDb));
+    }
     if head.starts_with(b"PK\x03\x04") {
         let m = crate::archive::manifest(path)?;
         return Ok(FileInfo { major: Some(m.major), database: Some(m.schema.clone()), made: Some(m.made.clone()), ..info(m.engine()?) });
@@ -100,7 +104,7 @@ pub(crate) fn check(path: &Path, engine: Engine, t: &Tools, stop: &dyn Fn() -> b
         }
         Engine::MySql => check_mysql(path, stop),
         Engine::Mongo => check_mongo(path, stop),
-        Engine::Sqlite | Engine::Oracle | Engine::Db2 => Ok(()),
+        Engine::Sqlite | Engine::DuckDb | Engine::Oracle | Engine::Db2 => Ok(()),
     }
 }
 
@@ -345,6 +349,7 @@ mod tests {
         let i = inspect(&d.file("c", ONE)).unwrap();
         assert_eq!((i.engine, i.major, i.database.as_deref()), (Engine::Mongo, Some(8), Some("datrix_bk_a")));
         assert_eq!(inspect(&d.file("d", b"SQLite format 3\0...")).unwrap().engine, Engine::Sqlite);
+        assert_eq!(inspect(&d.file("duck", b"\x01\x02\x03\x04\x05\x06\x07\x08DUCK\x40")).unwrap().engine, Engine::DuckDb);
         assert_eq!(inspect(&d.file("e", b"PGDMP\x01\x10")).unwrap().engine, Engine::Postgres);
         for other in [&b"hello"[..], b"", b"CREATE TABLE t(a int);\n"] {
             assert!(inspect(&d.file("f", other)).unwrap_err().contains("not a backup Datrix can restore"));

@@ -1,5 +1,6 @@
 //! CSV import into an existing table: parse, map headers to columns, insert in batches.
 
+use super::transaction::{ALL_LOST, broken, typed};
 use datrix_core::{Connection, Dialect, TableRef};
 
 pub const MAX_FILE: u64 = 128 * 1024 * 1024;
@@ -121,18 +122,20 @@ fn insert_batch(table: &TableRef, cols: &[String], rows: &[Vec<String>], first: 
 /// How an import protects itself: its own transaction, or a savepoint inside the one the user already
 /// has open (so their earlier uncommitted work is neither committed nor rolled back by the import).
 pub(super) struct Guard {
-    pub(super) begin: &'static str,
+    /// None: there is no way, and trying one would already end the user's transaction (DuckDB).
+    pub(super) begin: Option<&'static str>,
     pub(super) commit: Option<&'static str>,
     pub(super) rollback: &'static str,
 }
 
 pub(super) fn guard(in_user_tx: bool, d: Dialect) -> Guard {
     match (in_user_tx, d) {
-        (false, Dialect::SqlServer) => Guard { begin: "BEGIN TRANSACTION", commit: Some("COMMIT"), rollback: "ROLLBACK" },
-        (false, _) => Guard { begin: "BEGIN", commit: Some("COMMIT"), rollback: "ROLLBACK" },
-        (true, Dialect::SqlServer) => Guard { begin: "SAVE TRANSACTION datrix_import", commit: None, rollback: "ROLLBACK TRANSACTION datrix_import" },
-        (true, Dialect::Fetch) => Guard { begin: "SAVEPOINT datrix_import", commit: None, rollback: "ROLLBACK TO SAVEPOINT datrix_import" },
-        (true, _) => Guard { begin: "SAVEPOINT datrix_import", commit: Some("RELEASE SAVEPOINT datrix_import"), rollback: "ROLLBACK TO SAVEPOINT datrix_import" },
+        (false, Dialect::SqlServer) => Guard { begin: Some("BEGIN TRANSACTION"), commit: Some("COMMIT"), rollback: "ROLLBACK" },
+        (false, _) => Guard { begin: Some("BEGIN"), commit: Some("COMMIT"), rollback: "ROLLBACK" },
+        (true, Dialect::SqlServer) => Guard { begin: Some("SAVE TRANSACTION datrix_import"), commit: None, rollback: "ROLLBACK TRANSACTION datrix_import" },
+        (true, Dialect::DuckDb) => Guard { begin: None, commit: None, rollback: "ROLLBACK" },
+        (true, Dialect::Fetch) => Guard { begin: Some("SAVEPOINT datrix_import"), commit: None, rollback: "ROLLBACK TO SAVEPOINT datrix_import" },
+        (true, _) => Guard { begin: Some("SAVEPOINT datrix_import"), commit: Some("RELEASE SAVEPOINT datrix_import"), rollback: "ROLLBACK TO SAVEPOINT datrix_import" },
     }
 }
 
@@ -154,9 +157,11 @@ pub(super) fn rolls_back(conn: &mut dyn Connection, table: &TableRef, d: Dialect
 /// the import was all-or-nothing. When it is not, a failure says how many rows were kept.
 pub fn run(conn: &mut dyn Connection, table: &TableRef, p: &Parsed, d: Dialect, in_user_tx: bool) -> Result<(usize, bool), String> {
     tracing::info!(%table, rows = p.rows.len(), in_user_tx, "csv import");
+    let in_user_tx = in_user_tx || typed(conn, d);
     let g = guard(in_user_tx, d);
-    let began = conn.execute(g.begin, 1).is_ok();
-    let atomic = began && rolls_back(conn, table, d);
+    let began = g.begin.is_some_and(|sql| conn.execute(sql, 1).is_ok());
+    // Without a guard an error takes the user's whole transaction along, so what is inserted is never a part.
+    let atomic = g.begin.is_none() || (began && rolls_back(conn, table, d));
     let mut done = 0;
     let result = (|| {
         let (mut start, mut bytes) = (0, 0);
@@ -189,7 +194,10 @@ pub fn run(conn: &mut dyn Connection, table: &TableRef, p: &Parsed, d: Dialect, 
             if began && let Err(re) = conn.execute(g.rollback, 1) {
                 return Err(format!("{e}. Rolling back also failed ({re}): the transaction may still be open and {done} rows may have been kept"));
             }
-            Err(if atomic { e } else { format!("{e}. Nothing could be rolled back: rows inserted before the error were kept (at least {done} from earlier batches)") })
+            if in_user_tx && broken(conn, d) && !began {
+                return Err(format!("{e}{ALL_LOST}"));
+            }
+            Err(if atomic && began { e } else { format!("{e}. Nothing could be rolled back: rows inserted before the error were kept (at least {done} from earlier batches)") })
         }
     }
 }

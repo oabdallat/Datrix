@@ -148,6 +148,20 @@ impl App {
         self.load_table(id, false)
     }
 
+    /// Reads the open table tabs of a session again, with their columns.
+    pub(crate) fn reload_tables(&mut self, sess: &str) -> Task<Msg> {
+        if let Some(s) = self.sessions.iter_mut().find(|s| s.name == sess) {
+            s.cols.clear();
+        }
+        let mut ids = vec![];
+        for t in self.tabs.iter_mut().filter(|t| t.table.is_some() && t.session.as_deref() == Some(sess)) {
+            t.total = None;
+            t.count_gen += 1;
+            ids.push(t.id);
+        }
+        Task::batch(ids.into_iter().map(|id| self.load_table(id, true)).collect::<Vec<_>>())
+    }
+
     /// (Re)loads a table tab, after its column list if that is not known (or no longer, after a schema change).
     /// See [`Self::read_table`] for `keep`.
     pub(crate) fn load_table(&mut self, id: u64, keep: bool) -> Task<Msg> {

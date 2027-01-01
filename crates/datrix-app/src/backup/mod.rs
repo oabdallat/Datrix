@@ -6,7 +6,7 @@ mod view;
 use crate::app::{App, Msg};
 use crate::icons::{Ico, Tone};
 use crate::menu::Confirm;
-use crate::sessions::{blocking, with_conn};
+use crate::sessions::{Conn, blocking, with_conn};
 use datrix_application::commands::prepare_target;
 use datrix_application::queries::backup_target::Holds;
 use datrix_backup::{Control, Engine, default_database, engine_of};
@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-/// `(String, String)`: a saved connection and a database of it (for SQLite, the path of its file; for Oracle and Db2, a schema).
+/// `(String, String)`: a saved connection and a database of it (for SQLite and DuckDB, the path of its file; for Oracle and Db2, a schema).
 #[derive(Debug, Clone)]
 pub(crate) enum BackupMsg {
     Backup(String, String),
@@ -111,9 +111,9 @@ pub(crate) struct Dialog {
     pub(crate) found: Option<Result<Found, String>>,
 }
 
-/// How a database is called on screen: a SQLite one by its file name.
+/// How a database is called on screen: one that is a file by its name.
 fn short(engine: Engine, db: &str) -> String {
-    let file = Path::new(db).file_name().filter(|_| engine == Engine::Sqlite);
+    let file = Path::new(db).file_name().filter(|_| engine.is_file());
     file.map_or_else(|| db.to_string(), |f| f.to_string_lossy().into_owned())
 }
 
@@ -145,7 +145,7 @@ impl Dialog {
             let undo = match self.engine {
                 Engine::MySql | Engine::Mongo => " If this fails, the database is left incomplete.",
                 Engine::Oracle | Engine::Db2 => " If this fails or is stopped, the schema is left incomplete.",
-                Engine::Postgres | Engine::Sqlite => "",
+                Engine::Postgres | Engine::Sqlite | Engine::DuckDb => "",
             };
             out.push(format!("\"{}\" holds {things} (tables, views and so on). Everything in it will be replaced.{undo}", self.word()));
         }
@@ -169,7 +169,7 @@ fn suggested_name(engine: Engine, db: &str) -> String {
         Engine::MySql => (word.as_str(), "sql"),
         Engine::Mongo => (word.as_str(), "archive.gz"),
         Engine::Oracle | Engine::Db2 => (word.as_str(), "zip"),
-        Engine::Sqlite => word.rsplit_once('.').filter(|(s, _)| !s.is_empty()).unwrap_or((&word, "db")),
+        Engine::Sqlite | Engine::DuckDb => word.rsplit_once('.').filter(|(s, _)| !s.is_empty()).unwrap_or((&word, if engine == Engine::DuckDb { "duckdb" } else { "db" })),
     };
     let stem = stem.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
     let now = time::OffsetDateTime::now_local().unwrap_or_else(|_| time::OffsetDateTime::now_utc()).date();
@@ -326,8 +326,14 @@ impl App {
         (d.looking, d.found) = (true, None);
         let (conn, file, db) = (d.conn.clone(), d.file.clone(), d.db.clone());
         let full = self.with_password(&conn);
-        let reg = self.registry.clone();
-        Task::perform(blocking(move || job::look(&reg, &full?, &file, &db)), move |r| Msg::Backup(BackupMsg::Looked(n, r)))
+        let (reg, open) = (self.registry.clone(), self.open_file(&conn));
+        Task::perform(blocking(move || job::look(&reg, &full?, open.as_ref(), &file, &db)), move |r| Msg::Backup(BackupMsg::Looked(n, r)))
+    }
+
+    /// The session that has the file of a DuckDB connection open: DuckDB lets nobody else in beside one that may write.
+    fn open_file(&self, conn: &str) -> Option<Conn> {
+        self.saved_of(conn).filter(|c| engine_of(c) == Ok(Engine::DuckDb) && !c.read_only())?;
+        Some(self.session(conn)?.conn.clone())
     }
 
     /// The saved connection `name` with its password from the keyring.
@@ -349,13 +355,13 @@ impl App {
         let full = self.with_password(conn);
         let Some(engine) = self.saved_of(conn).and_then(|c| engine_of(c).ok()) else { return Task::none() };
         let how = self.backup.ask.take().map(|a| a.how).unwrap_or_default();
-        let reg = self.registry.clone();
+        let (reg, open) = (self.registry.clone(), self.open_file(conn));
         self.start_backup_job(format!("Backing up {}", short(engine, &db)), None, move |ctl| {
             let mut full = full?;
-            if engine != Engine::Sqlite && !engine.by_schema() {
+            if !engine.is_file() && !engine.by_schema() {
                 full.options.insert("database".into(), db.clone());
             }
-            job::backup(&reg, full, &db, &how, &to, ctl)
+            job::backup(&reg, full, open.as_ref(), &db, &how, &to, ctl)
         })
     }
 
@@ -372,8 +378,8 @@ impl App {
         }
         let Some(d) = self.backup.dialog.take() else { return Task::none() };
         let full = self.with_password(&conn);
-        let reg = self.registry.clone();
-        self.start_backup_job(format!("Restoring {}", d.word()), Some((conn, d.db.clone())), move |ctl| job::restore(&reg, full?, &d.db, d.folder.as_deref(), &d.file, shown, ctl))
+        let (reg, open) = (self.registry.clone(), self.open_file(&conn));
+        self.start_backup_job(format!("Restoring {}", d.word()), Some((conn, d.db.clone())), move |ctl| job::restore(&reg, full?, open.as_ref(), &d.db, d.folder.as_deref(), &d.file, shown, ctl))
     }
 
     fn job_done(&mut self, r: Result<String, String>) -> Task<Msg> {

@@ -11,7 +11,7 @@ Hexagonal (ports and adapters) in four layers, one crate per boundary. Arrows on
  Domain           datrix-core        Value, ResultSet, Dialect, Capabilities, and the ports:
       ^                              Driver, Connection, Registry.
       |
- Infrastructure   datrix-sqlite / -postgres / -mysql / -redis / -odbc / -jdbc   driver adapters
+ Infrastructure   datrix-sqlite / -duckdb / -postgres / -mysql / -redis / -odbc / -jdbc   driver adapters
                   datrix-plugins + datrix-plugin-api                   out-of-process driver host
                   datrix-store                                         saved connections + OS keyring
                   datrix-tunnel                                        SSH tunnels
@@ -172,6 +172,26 @@ command in redis-cli syntax and turns the reply into a grid (maps are key/value 
 RESP3 is used when the server speaks it (Redis 6+, Valkey), RESP2 otherwise. A dedicated key-value port with
 typed editors and paged key browsing was left for later by DTX-011 (see "Drivers that are not SQL").
 
+## DuckDB
+
+`datrix-duckdb` compiles DuckDB in and runs as a plugin like the other drivers (65 MB, about 24 MB to download).
+
+* **One writer.** DuckDB locks its file against every other process while one may write; read-only connections share it.
+  Each connection is a process of its own, so a second one to the same file is refused, with advice.
+* **Any error ends the transaction**, one of syntax too, there are no savepoints, and `COMMIT` then rolls back without an
+  error. `Dialect::DuckDb` says so: a failed edit or import inside the user's transaction tells that all of it is lost.
+  The driver itself must not try a statement that may fail: `json_serialize_sql`, which only parses, tells it whether it
+  has one query, and only then does it ask for the column types.
+* **Values.** The Rust crate cannot read every type (`VARIANT`, `TIME_NS`) and loses time zones, so a query with other
+  columns than numbers, text, booleans and blobs is wrapped, and DuckDB casts those to text itself.
+* **Backup** (`datrix-backup/src/duckdb.rs`) runs on the open session, as nobody else gets in beside it, and on a
+  connection in memory where there is none or it is read-only. `COPY FROM DATABASE (SCHEMA)` makes all but the triggers, which
+  are made again from their text at the end. The rows are copied table by table, parents first, as DuckDB does not find a
+  parent that the same statement inserts; in a table that refers to itself they go in step by step. Where two schemas have a
+  macro of the same name, a stand-in takes its place while the tables are made, and indexes are made again after the rows.
+  Backup and restore are one transaction each.
+* **Foreign keys** are read from the text of the tables: `duckdb_constraints()` fails on a check whose macro is out of reach.
+
 ## Search servers (Elasticsearch, OpenSearch)
 
 `datrix-elastic` uses the same port over the REST API (ureq). The editor is a console in Kibana Dev Tools syntax:
@@ -215,7 +235,7 @@ opened (`application::read_only::wrap`), so the console and every use case pass 
 to read run. The text is read with the quoting and comment rules of the connection's dialect (`sqlsplit::readings`);
 where a setting or an unknown database leaves more than one way to read it, every way must pass. The server refuses
 writes too where it can: MySQL and SQLite by a session setting (`Capabilities::read_only_session`, or the dialect's for
-ODBC and JDBC), PostgreSQL by a read-only transaction around each statement, because older PgBouncer versions hand a
+ODBC and JDBC), DuckDB by opening the file read-only, PostgreSQL by a read-only transaction around each statement, because older PgBouncer versions hand a
 session setting on to the pool's other clients. The UI turns its buttons off with `App::locked`, which is a
 convenience, not the guard. On a production connection the editor asks before UPDATE, DELETE, DROP and TRUNCATE.
 
