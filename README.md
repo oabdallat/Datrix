@@ -23,7 +23,7 @@ MongoDB, Redis, Elasticsearch and more. Written in Rust. No browser engine insid
 
 ## Download
 
-Get the files from the **[latest release](https://github.com/oabdallat/Datrix/releases/latest)**. `<version>` is the release number, such as `0.1.4`.
+Get the files from the **[latest release](https://github.com/oabdallat/Datrix/releases/latest)**. `<version>` is the release number, such as `0.1.5`.
 
 | System | File | Install |
 |---|---|---|
